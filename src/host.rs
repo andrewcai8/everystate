@@ -49,36 +49,44 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
-/// The host of the search: what the specification reads from files may change while the search runs (by
-/// its own writes or anyone else's), and a file written or a command run is an effect, so each makes what
-/// it evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
-/// happen again in a second run (`intern::unrepeatable`).
+/// The host of every evaluator (`model::build_model`), from the specification's constants to the last
+/// state printed: what the specification reads from files may change while the search runs (by its own
+/// writes or anyone else's), and a file written or a command run is an effect, so each makes what it
+/// evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
+/// happen again in a second run (`intern::unrepeatable`, which nothing clears). A worker thread's host
+/// refuses every effect, and the sequential search then has it (see `par`), so only effects on the main
+/// thread are noted.
 pub struct Watched(pub HostRef);
+fn note(effect: bool) {
+    if !crate::intern::is_worker() {
+        crate::intern::note_order_dependent();
+        if effect {
+            crate::intern::note_unrepeatable();
+        }
+    }
+}
 impl Host for Watched {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        crate::intern::note_order_dependent();
+        note(false);
         self.0.read_file(path)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
-        crate::intern::note_order_dependent();
-        crate::intern::note_unrepeatable();
+        note(true);
         self.0.write_file(path, data)
     }
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
-        crate::intern::note_order_dependent();
-        crate::intern::note_unrepeatable();
+        note(true);
         self.0.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        crate::intern::note_order_dependent();
+        note(false);
         self.0.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {
         self.0.env()
     }
     fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
-        crate::intern::note_order_dependent();
-        crate::intern::note_unrepeatable();
+        note(true);
         self.0.exec(command, env)
     }
     fn print(&self, s: &str) {

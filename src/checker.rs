@@ -1286,10 +1286,7 @@ impl<'a> Checker<'a> {
     }
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
-        let host = self.ev.host.borrow().clone();
-        *self.ev.host.borrow_mut() = Rc::new(crate::host::Watched(host.clone()));
         let mut r = self.search(events);
-        *self.ev.host.borrow_mut() = host;
         r.trace_dropped = r.trace.is_none() && self.trace_lost.get();
         #[cfg(feature = "memstats")]
         self.mem_report("search-end");
