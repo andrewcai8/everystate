@@ -213,13 +213,11 @@ impl SetV {
                 }
             },
             SetK::Subset(base) => {
+                // (TLC's SubsetValue.member: what it cannot enumerate, a set or not, is an error)
                 let s = match v {
-                    Value::Set(s) => s,
-                    _ => return eval_err(format!("Attempted to check if the non-set value:\n{}\nis in {}", fmt(v), fmt_set(self))),
+                    Value::Set(s) if s.enumerable() => s,
+                    _ => return eval_err(format!("Attempted to check if the non-enumerable value\n{}\nis element of\n{}", fmt(v), fmt_set(self))),
                 };
-                if !s.enumerable() {
-                    return eval_err("Attempted to check if a non-enumerable set is an element of SUBSET".into());
-                }
                 for x in s.elems()? {
                     if !base.contains(x)? {
                         return Ok(false);

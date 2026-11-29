@@ -9,9 +9,10 @@ Error: TLC threw an unexpected exception.
 This was probably caused by an error in the spec or model.
 See the User Output or TLC Console for clues to what happened.
 The exception was a java.lang.RuntimeException
-: Attempted to check if the non-set value:
+: Attempted to check if the non-enumerable value
 1
-is in SUBSET {0, 1}
+is element of
+SUBSET {0, 1}
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
 /\ x = 1100
