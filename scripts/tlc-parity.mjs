@@ -14,7 +14,9 @@
 // values.json holds the module the test runs (`spec`, whose EXPR is the expression, and `cfg`), the value kinds
 // (`values`), the expression shapes (`exprs`, A and B are the two operands; a shape in `setExprs` takes B only
 // from `sets`) and the shapes of `baseExprs` (EXCEPT, function application: A is a function or another value
-// out of `bases`, B ranges over every kind of `values` and of `baseValues`, kinds only these shapes use) and, for each `shape|A|B` of that grid, what TLC prints for `PrintT(<<"R", shape>>)` or "error"
+// out of `bases`, B ranges over every kind of `values` and of `baseValues`, kinds only these shapes use; a shape
+// that has a C runs only on the bases of `applyAt`, which gives the argument C stands for, an element of the
+// base's domain: a function of two arguments is applied to `1, "a"`) and, for each `shape|A|B` of that grid, what TLC prints for `PrintT(<<"R", shape>>)` or "error"
 // (`tlc`). Only keys with no verdict yet are run unless --all is given. --rejects rewrites `esRejects`, the keys
 // where TLC answers and everystate ($EVERYSTATE_BIN, else target/release/everystate) fails.
 //
@@ -75,13 +77,13 @@ async function sany(expr, dir) {
 const expand = (fx, key) => {
   const [e, a, b] = key.split('|');
   const kinds = { ...fx.values, ...fx.baseValues };
-  return (fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[AB]\b/g, (t) => `(${kinds[t === 'A' ? a : b]})`);
+  return (fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[ABC]\b/g, (t) => (t === 'C' ? fx.applyAt[a] : `(${kinds[t === 'A' ? a : b]})`));
 };
 const grid = (fx) => [
   ...Object.keys(fx.exprs).flatMap((e) =>
     Object.keys(fx.values).flatMap((a) => (fx.setExprs.includes(e) ? fx.sets : Object.keys(fx.values)).map((b) => `${e}|${a}|${b}`)),
   ),
-  ...Object.keys(fx.baseExprs).flatMap((e) => fx.bases.flatMap((a) => [...Object.keys(fx.values), ...Object.keys(fx.baseValues)].map((b) => `${e}|${a}|${b}`))),
+  ...Object.keys(fx.baseExprs).flatMap((e) => (/\bC\b/.test(fx.baseExprs[e]) ? Object.keys(fx.applyAt) : fx.bases).flatMap((a) => [...Object.keys(fx.values), ...Object.keys(fx.baseValues)].map((b) => `${e}|${a}|${b}`))),
 ];
 
 // What `PrintT` printed for the expression in values.json's module, or "error" when the assumption could not
@@ -160,7 +162,7 @@ if (!only || only === 'values') {
     if (wrong.length) console.log(`everystate answers differently from TLC: ${wrong.join(' ')}`);
     console.log(`values: ${fx.esRejects.length} comparisons TLC answers and everystate fails`);
   }
-  const head = ['spec', 'cfg', 'values', 'exprs', 'sets', 'setExprs', 'baseValues', 'baseExprs', 'bases'].map((k) => `${JSON.stringify(k)}: ${JSON.stringify(fx[k])}`);
+  const head = ['spec', 'cfg', 'values', 'exprs', 'sets', 'setExprs', 'baseValues', 'baseExprs', 'bases', 'applyAt'].map((k) => `${JSON.stringify(k)}: ${JSON.stringify(fx[k])}`);
   const tlc = Object.keys(fx.tlc).sort().map((k) => JSON.stringify(k) + ': ' + JSON.stringify(fx.tlc[k]));
   fs.writeFileSync(valuesFile, `{\n${head.join(',\n')},\n"tlc": {\n${tlc.join(',\n')}\n},\n"esRejects": [\n${fx.esRejects.map((k) => JSON.stringify(k)).join(',\n')}\n]\n}\n`);
 }

@@ -2359,6 +2359,16 @@ impl Evaluator {
                     None if matches!(key, Value::Fcn(_)) && matches!(fc.dom.first(), Some(Value::Tuple(_) | Value::Record(_) | Value::Fcn(_))) => {
                         return self.fail(format!("Attempted to check equality of the function\n{}\nwith an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
                     }
+                    // TLC keeps a function of several arguments, and one over a SUBSET, as a lazy value. It
+                    // compares a key outside the domain with the domain's tuples component by component, or
+                    // with its sets as a set it must enumerate, and fails on an untyped model value, a tuple
+                    // of another length or a set of sets, where a function over a literal set of the same
+                    // elements, or over `\X`, leaves f unchanged. everystate holds one value for all of them
+                    // and cannot tell them apart, so it fails on any key outside such a domain (ends of a
+                    // sorted domain are of one kind).
+                    None if [fc.dom.first(), fc.dom.last()].into_iter().flatten().any(|d| matches!(d, Value::Tuple(_) | Value::Set(_))) => {
+                        return self.fail(format!("Attempted to check equality of {} with an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
                     None => return Ok(Value::Fcn(fc)),
                 };
                 let nv = upd(fc.vals[k].clone())?;

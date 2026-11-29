@@ -49,6 +49,7 @@ interface ValueFixture {
   baseValues: Record<string, string>; // kinds only baseExprs use
   baseExprs: Record<string, string>; // A out of `bases`, B out of every kind
   bases: string[];
+  applyAt: Record<string, string>; // base -> the argument a shape's C stands for
   tlc: Record<string, string>; // "expr|A|B" -> printed result, or "error"
   esRejects: string[]; // where TLC answers and everystate fails
 }
@@ -111,7 +112,7 @@ test('values: no comparison TLC rejects gets an answer, and one TLC evaluates ge
   const got = await pool(keys, 8, (key, dir) => {
     const [e, a, b] = key.split('|');
     const kinds = { ...fx.values, ...fx.baseValues };
-    return printed((fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[AB]\b/g, (t) => `(${kinds[t === 'A' ? a : b]})`), dir);
+    return printed((fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[ABC]\b/g, (t) => (t === 'C' ? fx.applyAt[a] : `(${kinds[t === 'A' ? a : b]})`)), dir);
   });
   const rejects = new Set(fx.esRejects);
   const accepted: string[] = [];

@@ -50,5 +50,25 @@
  "ExceptInv": {
   "es": "tlc",
   "tlc": "error"
+ },
+ "ExceptMvSub": {
+  "es": "error",
+  "tlc": "ok 1"
+ },
+ "ExceptMvSubOk": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "ExceptMvTwoArg": {
+  "es": "error",
+  "tlc": "ok 1"
+ },
+ "ExceptMvTwoArgOk": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "ExceptMvCross": {
+  "es": "error",
+  "tlc": "ok 1"
  }
 }
