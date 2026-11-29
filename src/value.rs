@@ -359,15 +359,6 @@ impl SetV {
         }
     }
 
-    /// The elements, if they have been enumerated already (an explicit set, or a lazy one whose elements
-    /// were asked for): None for a lazy set that has not been enumerated, which this does not do.
-    pub fn known_elems(&self) -> Option<&[Value]> {
-        match &self.k {
-            SetK::Enum(e) => Some(e),
-            _ => self.cache.get().map(|c| &c[..]),
-        }
-    }
-
     /// Normalized (sorted, duplicate-free) elements; fails if the set is not enumerable.
     pub fn elems(&self) -> R<&[Value]> {
         if let SetK::Enum(e) = &self.k {
@@ -1152,164 +1143,265 @@ pub fn value_word(v: &Value) -> R<u64> {
         _ => composite_word(v)?,
     })
 }
-/// `value_word` from what has been evaluated already, evaluating nothing: None when `v` holds a lazy set
-/// (an interval aside) whose elements have not been enumerated, or something that is not a value. A
-/// lazy set is enumerated when the specification needs its elements, in the context of that moment: a
-/// set filter's predicate reads the level and the registers and may print or set a register, and a big
-/// SUBSET or function set takes memory. So only the search may enumerate one, when it would anyway.
-/// Where it gives a word, it is the one `value_word` gives (and caches it the same way).
-pub fn known_word(v: &Value) -> Option<u64> {
-    match v {
-        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(v).ok(),
+// A value is *plain* when every set in it, itself included, is an explicit set (`SetK::Enum`): then
+// its representation is its value, and `rep_word` and `value_word` give the same word. The hash
+// cached in a tuple, record, function or explicit set (`h`) is that of a plain value only, so either
+// function may take it. A symbolic set caches its value hash, which `rep_word` never reads.
+#[inline(never)]
+fn composite_word(v: &Value) -> R<u64> {
+    Ok(word_plain(v)?.0)
+}
+/// `value_word`, and whether `v` is plain.
+fn word_plain(v: &Value) -> R<(u64, bool)> {
+    fn part(h: &mut Hasher, plain: &mut bool, x: &Value) -> R<()> {
+        let (w, p) = word_plain(x)?;
+        h.add(w);
+        *plain &= p;
+        Ok(())
+    }
+    Ok(match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => (value_word(v)?, true),
         Value::Tuple(t) => {
             let c = t.h.get();
             if c != 0 {
-                return Some(c);
+                return Ok((c, true));
             }
-            let mut h = Hasher::new();
+            let (mut h, mut plain) = (Hasher::new(), true);
             h.add(5 ^ ((t.len() as u64) << 4));
             for x in t.iter() {
-                h.add(known_word(x)?);
+                part(&mut h, &mut plain, x)?;
             }
             let c = h.finish();
-            t.h.set(c);
-            Some(c)
+            if plain {
+                t.h.set(c);
+            }
+            (c, plain)
         }
         Value::Record(r) => {
             let c = r.h.get();
             if c != 0 {
-                return Some(c);
+                return Ok((c, true));
             }
-            let mut h = Hasher::new();
+            let (mut h, mut plain) = (Hasher::new(), true);
             h.add(6 ^ ((r.names.len() as u64) << 4));
             for i in 0..r.names.len() {
                 h.add(str_hash(r.names[i]));
-                h.add(known_word(&r.vals[i])?);
+                part(&mut h, &mut plain, &r.vals[i])?;
             }
             let c = h.finish();
-            r.h.set(c);
-            Some(c)
+            if plain {
+                r.h.set(c);
+            }
+            (c, plain)
         }
         Value::Fcn(f) => {
             let c = f.h.get();
             if c != 0 {
-                return Some(c);
+                return Ok((c, true));
             }
-            let mut h = Hasher::new();
+            let (mut h, mut plain) = (Hasher::new(), true);
             h.add(8 ^ ((f.dom.len() as u64) << 4));
             for i in 0..f.dom.len() {
-                h.add(known_word(&f.dom[i])?);
-                h.add(known_word(&f.vals[i])?);
+                part(&mut h, &mut plain, &f.dom[i])?;
+                part(&mut h, &mut plain, &f.vals[i])?;
             }
             let c = h.finish();
-            f.h.set(c);
-            Some(c)
+            if plain {
+                f.h.set(c);
+            }
+            (c, plain)
         }
         Value::Set(s) => {
+            let enumerated = matches!(s.k, SetK::Enum(_));
             let c = s.h.get();
             if c != 0 {
-                return Some(c);
+                return Ok((c, enumerated));
             }
-            let mut h = Hasher::new();
+            let (mut h, mut plain) = (Hasher::new(), enumerated);
             if let SetK::Interval(lo, hi) = &s.k {
+                // same stream as the enumerated set, without materializing it
                 let n = (hi - lo + 1).max(0);
                 h.add(7 ^ ((n as u64) << 4));
                 for i in *lo..=*hi {
                     h.add(1 ^ ((i as u64) << 4));
                 }
             } else {
-                let e = s.known_elems()?;
+                let e = s.elems()?;
                 h.add(7 ^ ((e.len() as u64) << 4));
                 for x in e {
-                    h.add(known_word(x)?);
+                    part(&mut h, &mut plain, x)?;
                 }
             }
             let c = h.finish();
+            if plain || !enumerated {
+                s.h.set(c);
+            }
+            (c, plain)
+        }
+        _ => return eval_err("Attempted to fingerprint a non-value (operator or lazy function).".into()),
+    })
+}
+
+/// The word of a value as it is represented, not as the set of what it holds: `1..3` and `{1, 2, 3}`,
+/// or `SUBSET {0, 1}` and its four subsets, are one value and print differently, so they get different
+/// words. It is a function of the representation alone, the same in every thread, before and after a
+/// state is serialized, and whatever evaluating has filled in the value's caches: it evaluates nothing
+/// and reads a cache only where that holds the word of a plain value (see `word_plain`), the word it
+/// would give anyway. None for a set filter (whose elements depend on the context of the moment it is
+/// enumerated in) or a value holding something that is not a value (an operator or a lazy function).
+/// The word of a plain value is its `value_word`.
+pub fn rep_word(v: &Value) -> Option<u64> {
+    rep_plain(v).map(|r| r.0)
+}
+fn rep_plain(v: &Value) -> Option<(u64, bool)> {
+    fn part(h: &mut Hasher, plain: &mut bool, x: &Value) -> Option<()> {
+        let (w, p) = rep_plain(x)?;
+        h.add(w);
+        *plain &= p;
+        Some(())
+    }
+    Some(match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => (value_word(v).ok()?, true),
+        Value::Tuple(t) => {
+            let c = t.h.get();
+            if c != 0 {
+                return Some((c, true));
+            }
+            let (mut h, mut plain) = (Hasher::new(), true);
+            h.add(5 ^ ((t.len() as u64) << 4));
+            for x in t.iter() {
+                part(&mut h, &mut plain, x)?;
+            }
+            let c = h.finish();
+            if plain {
+                t.h.set(c);
+            }
+            (c, plain)
+        }
+        Value::Record(r) => {
+            let c = r.h.get();
+            if c != 0 {
+                return Some((c, true));
+            }
+            let (mut h, mut plain) = (Hasher::new(), true);
+            h.add(6 ^ ((r.names.len() as u64) << 4));
+            for i in 0..r.names.len() {
+                h.add(str_hash(r.names[i]));
+                part(&mut h, &mut plain, &r.vals[i])?;
+            }
+            let c = h.finish();
+            if plain {
+                r.h.set(c);
+            }
+            (c, plain)
+        }
+        Value::Fcn(f) => {
+            let c = f.h.get();
+            if c != 0 {
+                return Some((c, true));
+            }
+            let (mut h, mut plain) = (Hasher::new(), true);
+            h.add(8 ^ ((f.dom.len() as u64) << 4));
+            for i in 0..f.dom.len() {
+                part(&mut h, &mut plain, &f.dom[i])?;
+                part(&mut h, &mut plain, &f.vals[i])?;
+            }
+            let c = h.finish();
+            if plain {
+                f.h.set(c);
+            }
+            (c, plain)
+        }
+        Value::Set(s) => rep_set(s)?,
+        _ => return None,
+    })
+}
+/// `rep_plain` of a set.
+fn rep_set(s: &SetV) -> Option<(u64, bool)> {
+    let mut h = Hasher::new();
+    if let SetK::Enum(e) = &s.k {
+        let c = s.h.get();
+        if c != 0 {
+            return Some((c, true));
+        }
+        let mut plain = true;
+        h.add(7 ^ ((e.len() as u64) << 4));
+        for x in e {
+            let (w, p) = rep_plain(x)?;
+            h.add(w);
+            plain &= p;
+        }
+        let c = h.finish();
+        if plain {
             s.h.set(c);
-            Some(c)
         }
-        _ => None,
+        return Some((c, plain));
     }
-}
-#[inline(never)]
-fn composite_word(v: &Value) -> R<u64> {
-    let mut hh = Hasher::new();
-    hh.composite(v)?;
-    Ok(hh.h)
-}
-impl Hasher {
-    /// Hashes a composite value once (the result is cached in the value) and leaves its word in `self.h`.
-    fn composite(&mut self, v: &Value) -> R<()> {
-        self.h = 0;
-        match v {
-            Value::Tuple(t) => {
-                let mut c = t.h.get();
-                if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(5 ^ ((t.len() as u64) << 4));
-                    for x in t.iter() {
-                        h.value(x)?;
-                    }
-                    c = h.finish();
-                    t.h.set(c);
-                }
-                self.h = c;
-            }
-            Value::Record(r) => {
-                let mut c = r.h.get();
-                if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(6 ^ ((r.names.len() as u64) << 4));
-                    for i in 0..r.names.len() {
-                        h.add(str_hash(r.names[i]));
-                        h.value(&r.vals[i])?;
-                    }
-                    c = h.finish();
-                    r.h.set(c);
-                }
-                self.h = c;
-            }
-            Value::Set(s) => {
-                let mut c = s.h.get();
-                if c == 0 {
-                    let mut h = Hasher::new();
-                    if let SetK::Interval(lo, hi) = &s.k {
-                        // same stream as the enumerated set, without materializing it
-                        let n = (hi - lo + 1).max(0);
-                        h.add(7 ^ ((n as u64) << 4));
-                        for i in *lo..=*hi {
-                            h.add(1 ^ ((i as u64) << 4));
-                        }
-                    } else {
-                        let e = s.elems()?;
-                        h.add(7 ^ ((e.len() as u64) << 4));
-                        for x in e {
-                            h.value(x)?;
-                        }
-                    }
-                    c = h.finish();
-                    s.h.set(c);
-                }
-                self.h = c;
-            }
-            Value::Fcn(f) => {
-                let mut c = f.h.get();
-                if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(8 ^ ((f.dom.len() as u64) << 4));
-                    for i in 0..f.dom.len() {
-                        h.value(&f.dom[i])?;
-                        h.value(&f.vals[i])?;
-                    }
-                    c = h.finish();
-                    f.h.set(c);
-                }
-                self.h = c;
-            }
-            _ => return eval_err("Attempted to fingerprint a non-value (operator or lazy function).".into()),
+    // a symbolic set: a tag of its kind (low four bits 0xF, which start no other stream), then its parts
+    fn kind(h: &mut Hasher, k: u64) {
+        h.add(0xF ^ (k << 4));
+    }
+    fn part(h: &mut Hasher, s: &SetV) -> Option<()> {
+        h.add(rep_set(s)?.0);
+        Some(())
+    }
+    fn parts(h: &mut Hasher, ss: &[Rc<SetV>]) -> Option<()> {
+        h.add(ss.len() as u64);
+        ss.iter().try_for_each(|x| part(h, x))
+    }
+    match &s.k {
+        SetK::Enum(_) => unreachable!(),
+        SetK::Interval(lo, hi) => {
+            kind(&mut h, 1);
+            h.add(*lo as u64);
+            h.add(*hi as u64);
         }
-        Ok(())
+        SetK::Subset(b) => {
+            kind(&mut h, 2);
+            part(&mut h, b)?;
+        }
+        SetK::FcnSet(d, r) => {
+            kind(&mut h, 3);
+            part(&mut h, d)?;
+            part(&mut h, r)?;
+        }
+        SetK::RecSet(names, ss) => {
+            kind(&mut h, 4);
+            for n in names.iter() {
+                h.add(str_hash(*n));
+            }
+            parts(&mut h, ss)?;
+        }
+        SetK::Cross(ss) => {
+            kind(&mut h, 5);
+            parts(&mut h, ss)?;
+        }
+        SetK::Seq(b) => {
+            kind(&mut h, 6);
+            part(&mut h, b)?;
+        }
+        SetK::Inf(i) => {
+            kind(&mut h, 7);
+            h.add(*i as u64);
+        }
+        SetK::Any => kind(&mut h, 8),
+        SetK::KSubset(k, b) => {
+            kind(&mut h, 9);
+            h.add(*k as u64);
+            part(&mut h, b)?;
+        }
+        SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) => {
+            kind(&mut h, match s.k { SetK::Cup(..) => 10, SetK::Cap(..) => 11, _ => 12 });
+            part(&mut h, a)?;
+            part(&mut h, b)?;
+        }
+        SetK::Union(ss) => {
+            kind(&mut h, 13);
+            parts(&mut h, ss)?;
+        }
+        SetK::Filter(_) => return None,
     }
+    Some((h.finish(), false))
 }
 
 // ---- printing (TLC format) ----

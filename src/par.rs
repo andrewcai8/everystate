@@ -779,7 +779,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
                 if kind == CAND && flags.full {
-                    out.full.push(ck.known_full_fingerprint(t).unwrap_or(0));
+                    out.full.push(ck.rep_fingerprint(t).unwrap_or(0));
                 }
             }
         }
@@ -825,7 +825,7 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
             // the merge takes the state itself from the level
             out.ent.push(Ent { fp, act: 0, kind: CAND, len: 0 });
             if flags.full {
-                out.full.push(ck.known_full_fingerprint(s).unwrap_or(0));
+                out.full.push(ck.rep_fingerprint(s).unwrap_or(0));
             }
         }
     }
