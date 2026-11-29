@@ -590,21 +590,20 @@ fn eq_fail<X>(a: &Value, b: &Value) -> R<X> {
 }
 
 
+/// TLC's `compareTo` on a model value never fails, typed or not: `Cardinality({a_x, b_y, 1})` is 3. Only `equals`
+/// rejects a typed model value beside a value it cannot be equal to (see `model_eq`).
 fn model_cmp(m: StrId, o: &Value) -> R<Ordering> {
     if let Value::Model(x) = o {
-        if m != *x && any_typed() {
-            if let (Some(t1), Some(t2)) = (model_type(m), model_type(*x)) {
-                if t1 != t2 {
-                    return eval_err(format!("Attempted to compare the differently-typed model values {} and {}", str_of(m), str_of(*x)));
-                }
-            }
-        }
         return Ok(m.0.cmp(&x.0));
     }
-    if any_typed() && model_type(m).is_some() {
-        return eval_err(format!("Attempted to compare the typed model value {} with the non-model value\n{}", str_of(m), fmt(o)));
-    }
-    Ok(Ordering::Less) // an untyped model value is smaller than every non-model value
+    Ok(Ordering::Less) // a model value is smaller than every non-model value
+}
+
+/// TLC reads a string as the tuple of its characters wherever a tuple meets it (`<<"a", "b">> = "ab"` is TRUE,
+/// and `"none"` sorts beside `<<"snap", "default">>` by length first), but only with the tuple as the
+/// receiver of `equals`: `"ab" = <<"a", "b">>` is an error.
+fn chars_of(s: StrId) -> Value {
+    Value::Tuple(TupleV::rc(str_of(s).chars().map(|c| Value::Str(str_id(c.encode_utf8(&mut [0; 4])))).collect()))
 }
 
 /// Total order used for set normalization. Mirrors TLC's compareTo.
@@ -615,6 +614,8 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
         (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
         (Value::Model(m), _) => model_cmp(*m, b),
         (_, Value::Model(m)) => Ok(model_cmp(*m, a)?.reverse()),
+        (Value::Str(s), Value::Tuple(_)) => compare(&chars_of(*s), b),
+        (Value::Tuple(_), Value::Str(s)) => compare(a, &chars_of(*s)),
         (Value::Int(_), _) | (Value::Str(_), _) | (Value::Bool(_), _) => cmp_fail(a, b),
         (Value::Set(x), Value::Set(y)) => {
             if let (SetK::Inf(i), SetK::Inf(j)) = (&x.k, &y.k) {
@@ -741,8 +742,11 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
         (Value::Int(x), Value::Int(y)) => Ok(x == y),
         (Value::Str(x), Value::Str(y)) => Ok(x == y),
         (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+        // `Nat = a_x` is FALSE, though `a_x = Nat` is an error: Nat's equals sends the model value its own way
+        (Value::Set(x), Value::Model(_)) if matches!(x.k, SetK::Inf(_)) => Ok(false),
         (Value::Model(m), _) => model_eq(*m, b),
         (_, Value::Model(m)) => model_eq(*m, a),
+        (Value::Tuple(_), Value::Str(s)) => val_eq(a, &chars_of(*s)),
         (Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Undef, _) => eq_fail(a, b),
         (_, Value::Int(_) | Value::Str(_) | Value::Bool(_) | Value::Undef) => eq_fail(a, b),
         (Value::Set(x), Value::Set(y)) => set_eq(x, y),
@@ -801,7 +805,19 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
             }
             Ok(true)
         }
-        (Value::Tuple(_) | Value::Record(_) | Value::Fcn(_), Value::Tuple(_) | Value::Record(_) | Value::Fcn(_)) => Ok(false), // canonical forms differ
+        // Canonical forms differ, so the functions are unequal. TLC first compares the sizes of the domains and
+        // then their elements, so two nonempty functions of one size whose domains hold values of different kinds
+        // (`<<1>> = [a |-> 1]`) fail on that comparison.
+        // A record compared with a nonempty tuple is an error whatever their sizes, though the tuple compared with
+        // the record is not (TLC's RecordValue.equals only accepts records and the empty function).
+        (Value::Record(_), Value::Tuple(t)) if !t.is_empty() => eq_fail(a, b),
+        (Value::Tuple(_) | Value::Record(_) | Value::Fcn(_), Value::Tuple(_) | Value::Record(_) | Value::Fcn(_)) => {
+            let (da, db) = (domain_elems(a)?, domain_elems(b)?);
+            if da.len() == db.len() && !da.is_empty() {
+                val_eq(&da[0], &db[0])?;
+            }
+            Ok(false)
+        }
         (Value::Closure(x), Value::Closure(y)) if Rc::ptr_eq(x, y) => Ok(true),
         (Value::DefRef(x), Value::DefRef(y)) if Rc::ptr_eq(x, y) => Ok(true),
         (Value::LazyFcn(x), Value::LazyFcn(y)) if Rc::ptr_eq(x, y) => Ok(true),
@@ -880,6 +896,10 @@ pub fn bsearch(arr: &[Value], v: &Value) -> R<Option<usize>> {
             Some(c) => c,
             None => compare(&arr[mid as usize], v)?,
         };
+        if c != Ordering::Equal && any_typed() && (matches!(arr[mid as usize], Value::Model(_)) || matches!(v, Value::Model(_))) {
+            // TLC orders a typed model value against anything, but a search must also tell it unequal
+            val_eq(&arr[mid as usize], v)?;
+        }
         match c {
             Ordering::Equal => return Ok(Some(mid as usize)),
             Ordering::Less => lo = mid + 1,
