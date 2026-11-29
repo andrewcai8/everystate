@@ -126,7 +126,9 @@ operators.
 counts, depth and verdict are the same as with one worker, and a violation is reported as one
 worker reports it: its counterexample, verdict and counts are printed by a new search with one
 worker (see Memory). TLC's workers, and those of everystate 0.4.1, can print another
-counterexample from one run to the next, since which worker gets where first decides it. Operators
+counterexample from one run to the next, since which worker gets where first decides it. As with
+0.4.1, a specification whose steps read how a set is written (ToString or PrintT of `1..3` against
+`{1, 2, 3}`) can be searched otherwise by workers, each of which has its own step cache. Operators
 whose effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
