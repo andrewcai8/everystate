@@ -1108,17 +1108,18 @@ impl Evaluator {
             }
         };
         let cd = self.call_depth.get() + 1;
-        self.call_depth.set(cd);
         if cd > 6000 {
-            self.call_depth.set(0);
             return self.fail(format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name), n);
         }
         if cd & 63 == 0 {
             check_stack()?;
         }
-        let v = self.eval(body, &c)?;
-        self.call_depth.set(self.call_depth.get().wrapping_sub(1));
-        Ok(v)
+        // the depth goes back down on every way out, an error included: an evaluation that follows a
+        // failed one (a trace rebuilt after an invariant failed, say) starts from the same depth
+        self.call_depth.set(cd);
+        let v = self.eval(body, &c);
+        self.call_depth.set(cd - 1);
+        v
     }
 
     #[inline]
