@@ -204,8 +204,9 @@ impl SetV {
             SetK::Enum(e) => Ok(bsearch(e, v)?.is_some()),
             SetK::Interval(lo, hi) => match v {
                 Value::Int(i) => Ok(i >= lo && i <= hi),
+                Value::Model(m) if hi >= lo => model_member(*m, self),
                 _ => {
-                    if hi < lo || matches!(v, Value::Model(_)) {
+                    if hi < lo {
                         Ok(false)
                     } else {
                         eval_err(format!("Attempted to check if the value:\n{}\nis in the integer interval {}", fmt(v), fmt_set(self)))
@@ -274,7 +275,10 @@ impl SetV {
             SetK::RecSet(names, sets) => {
                 let r = match v {
                     Value::Record(r) if r.names.len() == names.len() => r,
-                    _ => return Ok(false),
+                    Value::Record(_) => return Ok(false),
+                    Value::Tuple(t) if t.is_empty() => return Ok(false),
+                    Value::Model(m) => return model_member(*m, self),
+                    _ => return eval_err(format!("Attempted to check if non-record\n{}\nis in the set of records:\n{}", fmt(v), fmt_set(self))),
                 };
                 for i in 0..names.len() {
                     if r.names[i] != names[i] || !sets[i].contains(&r.vals[i])? {
@@ -286,7 +290,11 @@ impl SetV {
             SetK::Cross(sets) => {
                 let t = match v {
                     Value::Tuple(t) if t.len() == sets.len() => t,
-                    _ => return Ok(false),
+                    Value::Tuple(_) => return Ok(false),
+                    // TLC reads a function over integers as a tuple that is not there, and fails on any other
+                    Value::Fcn(f) if f.dom.iter().all(|d| matches!(d, Value::Int(_))) => return Ok(false),
+                    Value::Model(m) => return model_member(*m, self),
+                    _ => return eval_err(format!("Attempted to check if non-tuple\n{}\nis in the set of tuples:\n{}", fmt(v), fmt_set(self))),
                 };
                 for i in 0..sets.len() {
                     if !sets[i].contains(&t[i])? {
@@ -298,7 +306,8 @@ impl SetV {
             SetK::Seq(base) => {
                 let t = match v {
                     Value::Tuple(t) => t,
-                    _ => return Ok(false),
+                    Value::Model(m) => return model_member(*m, self),
+                    _ => return eval_err(format!("Attempted to check if the value:\n{}\nis an element of {}", fmt(v), fmt_set(self))),
                 };
                 for x in t.iter() {
                     if !base.contains(x)? {
@@ -311,7 +320,7 @@ impl SetV {
                 let ok = match (kind, v) {
                     (Inf::Nat, Value::Int(i)) => *i >= 0,
                     (Inf::Int, Value::Int(_)) | (Inf::Real, Value::Int(_)) | (Inf::String, Value::Str(_)) => true,
-                    (_, Value::Model(_)) => false,
+                    (_, Value::Model(m)) => return model_member(*m, self),
                     _ => return eval_err(format!("Attempted to check if the value:\n{}\nis in {}.", fmt(v), fmt_set(self))),
                 };
                 Ok(ok)
@@ -607,6 +616,31 @@ fn model_cmp(m: StrId, o: &Value) -> R<Ordering> {
     Ok(Ordering::Less) // an untyped model value is smaller than every non-model value
 }
 
+/// A model value is in no set but `Any`; TLC fails the check for a typed one (ModelValue.modelValueMember).
+fn model_member(m: StrId, s: &SetV) -> R<bool> {
+    if model_type(m).is_some() {
+        return eval_err(format!("Attempted to check if the typed model value {} is an element of\n{}", str_of(m), fmt_set(s)));
+    }
+    Ok(false)
+}
+
+/// TLC keeps a function over consecutive integers as an interval and fails when it meets a non-integer in the
+/// other domain, so an integer beside a non-integer at one position of two domains is an error here too.
+fn int_beside_other(x: &Value, y: &Value) -> bool {
+    matches!(x, Value::Int(_)) != matches!(y, Value::Int(_))
+}
+
+/// TLC's Nat and Int compare with themselves and with each other (Nat first); STRING and Real only with
+/// themselves.
+fn inf_cmp(i: Inf, j: Inf) -> Option<Ordering> {
+    match (i, j) {
+        _ if i == j => Some(Ordering::Equal),
+        (Inf::Nat, Inf::Int) => Some(Ordering::Less),
+        (Inf::Int, Inf::Nat) => Some(Ordering::Greater),
+        _ => None,
+    }
+}
+
 /// Total order used for set normalization. Mirrors TLC's compareTo.
 pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
     match (a, b) {
@@ -618,7 +652,7 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
         (Value::Int(_), _) | (Value::Str(_), _) | (Value::Bool(_), _) => cmp_fail(a, b),
         (Value::Set(x), Value::Set(y)) => {
             if let (SetK::Inf(i), SetK::Inf(j)) = (&x.k, &y.k) {
-                return Ok((*i as u8).cmp(&(*j as u8)));
+                return inf_cmp(*i, *j).map_or_else(|| cmp_fail(a, b), Ok);
             }
             if matches!(x.k, SetK::Inf(_)) || matches!(y.k, SetK::Inf(_)) {
                 let (u, o) = if matches!(x.k, SetK::Inf(_)) { (x, y) } else { (y, x) };
@@ -674,14 +708,12 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
             if n != y.names.len() {
                 return Ok(n.cmp(&y.names.len()));
             }
-            if !Rc::ptr_eq(&x.names, &y.names) {
-                for i in 0..n {
-                    if x.names[i] != y.names[i] {
-                        return Ok(x.names[i].0.cmp(&y.names[i].0));
-                    }
-                }
-            }
+            // field by field, the name and then its value, as TLC does
+            let same = Rc::ptr_eq(&x.names, &y.names);
             for i in 0..n {
+                if !same && x.names[i] != y.names[i] {
+                    return Ok(x.names[i].0.cmp(&y.names[i].0));
+                }
                 let c = match scalar_cmp(&x.vals[i], &y.vals[i]) {
                     Some(c) => c,
                     None => compare(&x.vals[i], &y.vals[i])?,
@@ -699,17 +731,23 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
 
 fn fcn_cmp(a: &Value, b: &Value) -> R<Ordering> {
     let (da, db) = (domain_elems(a)?, domain_elems(b)?);
+    // TLC's RecordValue.compareTo takes only a record or the empty function, and which of two values TLC
+    // calls it on depends on where they sit in a set, so a record beside any other nonempty function fails
+    if !da.is_empty() && !db.is_empty() && matches!(a, Value::Record(_)) != matches!(b, Value::Record(_)) {
+        return cmp_fail(a, b);
+    }
     if da.len() != db.len() {
         return Ok(da.len().cmp(&db.len()));
     }
     let (va, vb) = (fcn_values(a)?, fcn_values(b)?);
     for i in 0..da.len() {
+        if int_beside_other(&da[i], &db[i]) {
+            return cmp_fail(a, b);
+        }
         let c = compare(&da[i], &db[i])?;
         if c != Ordering::Equal {
             return Ok(c);
         }
-    }
-    for i in 0..da.len() {
         let c = compare(&va[i], &vb[i])?;
         if c != Ordering::Equal {
             return Ok(c);
@@ -769,10 +807,12 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
             if n != y.names.len() {
                 return Ok(false);
             }
-            if !Rc::ptr_eq(&x.names, &y.names) && x.names[..] != y.names[..] {
-                return Ok(false);
-            }
+            // field by field, the name and then its value, as TLC does
+            let same = Rc::ptr_eq(&x.names, &y.names);
             for i in 0..n {
+                if !same && x.names[i] != y.names[i] {
+                    return Ok(false);
+                }
                 if !val_eq(&x.vals[i], &y.vals[i])? {
                     return Ok(false);
                 }
@@ -787,21 +827,48 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
             if n != y.dom.len() {
                 return Ok(false);
             }
-            if !Rc::ptr_eq(&x.dom, &y.dom) {
-                for i in 0..n {
+            // point by point, the domain element and then its value, as TLC does
+            let same = Rc::ptr_eq(&x.dom, &y.dom);
+            for i in 0..n {
+                if !same {
+                    if int_beside_other(&x.dom[i], &y.dom[i]) {
+                        return eq_fail(a, b);
+                    }
                     if !val_eq(&x.dom[i], &y.dom[i])? {
                         return Ok(false);
                     }
                 }
-            }
-            for i in 0..n {
                 if !val_eq(&x.vals[i], &y.vals[i])? {
                     return Ok(false);
                 }
             }
             Ok(true)
         }
-        (Value::Tuple(_) | Value::Record(_) | Value::Fcn(_), Value::Tuple(_) | Value::Record(_) | Value::Fcn(_)) => Ok(false), // canonical forms differ
+        // Two nonempty functions of different shapes (tuple, record, other function) are unequal, but TLC's
+        // RecordValue.equals takes only a record or the empty function, and the others compare the domains
+        // point by point when the sizes agree, failing on an integer beside a non-integer.
+        (Value::Tuple(_) | Value::Record(_) | Value::Fcn(_), Value::Tuple(_) | Value::Record(_) | Value::Fcn(_)) => {
+            let (da, db) = (domain_elems(a)?, domain_elems(b)?);
+            if da.is_empty() || db.is_empty() {
+                return Ok(da.len() == db.len());
+            }
+            if matches!(a, Value::Record(_)) {
+                return eq_fail(a, b);
+            }
+            if da.len() != db.len() {
+                return Ok(false);
+            }
+            let (va, vb) = (fcn_values(a)?, fcn_values(b)?);
+            for i in 0..da.len() {
+                if int_beside_other(&da[i], &db[i]) {
+                    return eq_fail(a, b);
+                }
+                if !val_eq(&da[i], &db[i])? || !val_eq(&va[i], &vb[i])? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         (Value::Closure(x), Value::Closure(y)) if Rc::ptr_eq(x, y) => Ok(true),
         (Value::DefRef(x), Value::DefRef(y)) if Rc::ptr_eq(x, y) => Ok(true),
         (Value::LazyFcn(x), Value::LazyFcn(y)) if Rc::ptr_eq(x, y) => Ok(true),
@@ -820,7 +887,10 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
     let (ea, eb) = (a.enumerable(), b.enumerable());
     if !ea || !eb {
         if let (SetK::Inf(x), SetK::Inf(y)) = (&a.k, &b.k) {
-            return Ok(x == y);
+            return match inf_cmp(*x, *y) {
+                Some(c) => Ok(c == Ordering::Equal),
+                None => eval_err(format!("Attempted to check equality of {} with {}", fmt_set(a), fmt_set(b))),
+            };
         }
         // TLC (KSubsetValue.equals): two non-empty k-subset values are equal iff k and the base sets are
         if let (SetK::KSubset(k1, b1), SetK::KSubset(k2, b2)) = (&a.k, &b.k) {
@@ -844,7 +914,8 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
             }
         }
         if ea != eb {
-            return Ok(false);
+            // TLC enumerates both sides, so `{1} = Nat` fails
+            return eval_err(format!("Attempted to check equality of the finite set {} with the non-enumerable set {}", fmt_set(if ea { a } else { b }), fmt_set(if ea { b } else { a })));
         }
         return eval_err("Attempted to check equality of two non-enumerable sets.".into());
     }

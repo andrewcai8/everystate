@@ -2309,7 +2309,9 @@ impl Evaluator {
             Value::Tuple(mut t) => {
                 let k = match key {
                     Value::Int(k) if *k >= 1 && *k as usize <= t.len() => *k as usize - 1,
-                    _ => return Ok(Value::Tuple(t)),
+                    Value::Int(_) => return Ok(Value::Tuple(t)),
+                    // TLC compares the key with the domain 1..n and fails on a key of another kind
+                    _ => return self.fail(format!("Attempted to apply tuple\n{}\nto non-integer argument {}", fmt(&Value::Tuple(t)), fmt(key)), n),
                 };
                 let nv = upd(t[k].clone())?;
                 match Rc::get_mut(&mut t) {
@@ -2328,7 +2330,7 @@ impl Evaluator {
             Value::Record(mut r) => {
                 let k = match key {
                     Value::Str(s) => r.names.iter().position(|x| x == s),
-                    _ => None,
+                    _ => return self.fail(format!("Attempted to apply function:\n{}\nto argument {}, which is not a string", fmt(&Value::Record(r)), fmt(key)), n),
                 };
                 let k = match k {
                     Some(k) => k,
@@ -2351,6 +2353,22 @@ impl Evaluator {
             Value::Fcn(mut fc) => {
                 let k = match bsearch(&fc.dom, key)? {
                     Some(k) => k,
+                    // TLC compares a function used as a key with a domain of tuples, records or functions
+                    // by the elements of their domains, and fails where the kinds differ (for a domain built
+                    // by `\X`; everystate cannot tell it from a literal one, where TLC leaves f unchanged)
+                    None if matches!(key, Value::Fcn(_)) && matches!(fc.dom.first(), Some(Value::Tuple(_) | Value::Record(_) | Value::Fcn(_))) => {
+                        return self.fail(format!("Attempted to check equality of the function\n{}\nwith an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
+                    // TLC keeps a function of several arguments, and one over a SUBSET, as a lazy value. It
+                    // compares a key outside the domain with the domain's tuples component by component, or
+                    // with its sets as a set it must enumerate, and fails on an untyped model value, a tuple
+                    // of another length or a set of sets, where a function over a literal set of the same
+                    // elements, or over `\X`, leaves f unchanged. everystate holds one value for all of them
+                    // and cannot tell them apart, so it fails on any key outside such a domain (ends of a
+                    // sorted domain are of one kind).
+                    None if [fc.dom.first(), fc.dom.last()].into_iter().flatten().any(|d| matches!(d, Value::Tuple(_) | Value::Set(_))) => {
+                        return self.fail(format!("Attempted to check equality of {} with an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
                     None => return Ok(Value::Fcn(fc)),
                 };
                 let nv = upd(fc.vals[k].clone())?;
