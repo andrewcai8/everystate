@@ -57,23 +57,32 @@ bytes.
 - **Traces.** As TLC does, from the parent links. A state that is no longer held is rebuilt from
   its parent: the parent's successors in search order, the first one that is in the model and
   matches the state's fingerprints (below). That is the state the search found, so the trace is
-  the same shortest one with the same states and actions. A rebuild prints and writes nothing.
+  the same shortest one with the same states and actions. A rebuild prints, writes and runs nothing.
 - **The same context.** A step taken again must be taken as the search took it. Init is
   enumerated by one function for the search and the rebuild (`search_init`, at level 0, which
   TLCGet("level") reads), and whether a state is in the model (constraints at the successor's
   level, action constraints at the parent's) is one function for the search loop, the workers and
   the rebuild. Every evaluation starts at call depth 0, and a failed one no longer leaves the depth
   raised (it did, so a trace rebuilt after an invariant failed deep in a recursion hit the
-  recursion limit).
+  recursion limit). The rebuild runs with the registers, TLCCache values, random generator and stop
+  request as they were when the search started, after ASSUME, and then puts back what the search
+  left (an invariant that sets TLCSet("exit", TRUE) no longer stops the rebuild's search).
 - **The same state.** A rebuilt state must have the id in the fingerprint set. Under a VIEW or
   SYMMETRY that tells states apart by their view or orbit only, so each state also keeps the
   fingerprint of all its variables (8 bytes, in `Checker::full`, only for such models and only
   when states may be dropped), and a rebuilt state must match it too. Without one the fingerprint
-  already covers every variable.
+  already covers every variable. That full fingerprint evaluates nothing (`known_word`): it reads
+  scalars, explicit sets, intervals, lazy sets already enumerated and hashes already cached. A lazy
+  set (SUBSET S, [D -> R], a set filter, a union over such sets) is enumerated when the
+  specification first needs its elements, in that moment's context: a set filter reads the level and
+  the registers and may print. Enumerating one the VIEW leaves out at discovery ran it in another
+  context than 0.4.1 (wrong verdicts) and built sets the search never needs. A state holding a lazy
+  set not enumerated yet has no full fingerprint, so it and every later state are kept; a rebuilt
+  state that matches one holds the same evaluated values, so it prints as the search's state does.
 - **If a rebuild fails anyway**, the trace comes from a new search that keeps every state and stops
   once it has found the last one needed (`rerun`): a state is dropped only once it has been
   expanded before anything order-dependent was evaluated, so up to there that search takes the same
-  steps. Its states are checked the same way. If that fails too (no known specification does), the
+  steps. It starts after ASSUME, which is not evaluated again. Its states are checked the same way. If that fails too (no known specification does), the
   verdict is reported without its trace and a line on standard error says why; never a wrong trace
   and never a panic. `EVERYSTATE_REBUILD=rerun` skips the rebuild, for testing the fallback.
 - **Order-dependent specifications.** A rebuild must see what the search saw. Once the search
@@ -82,7 +91,8 @@ bytes.
   tested for, a command run), every state from then on is kept, and only states expanded before
   that are ever rebuilt. A file read counts because a later write, by the specification or anyone
   else, would change what a rebuild reads; a specification that reads a file in Init therefore
-  keeps every state, as 0.4.1 did.
+  keeps every state, as 0.4.1 did. ASSUME counts too: an ASSUME that sets a register, touches a
+  file or runs a command keeps every state.
 - **Liveness and `-dump`** need the whole graph, so they keep every state, serialized and spilled
   past the budget. They no longer rebuild every state as a value at the end of the search. Liveness
   decodes states through a table sized by the budget. When all decoded states fit, each is decoded
@@ -201,6 +211,65 @@ Whole outputs again byte-identical to 0.4.1, apart from times:
   worker, `-frontier-mb 0` and the rerun. The pstack statechart corpus: 33 of 33.
 - `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27, replay 17 of 17.
 
+## Exact verdicts (review round 2)
+
+A second review found two defects the first round's fixes brought in:
+
+- **The full fingerprint enumerated lazy sets.** It was taken with `value_word`, which enumerates
+  a lazy set and caches its elements. On a variable the VIEW leaves out, 0.4.1 never enumerated
+  the set at discovery, so a set filter's predicate ran at level 1 instead of when the
+  specification first asked for its elements, at another level and with other registers. Verdicts
+  went wrong both ways: `y = {s \in SUBSET {1} : TLCGet("level") = 1}` with `Inv == x = 2 => y =
+  {{}, {1}}` was reported as passing where TLC and 0.4.1 report Inv violated, and a filter that
+  sets a register failed an invariant that 0.4.1 passes. A filter's PrintT printed before the
+  search instead of with the trace, and SUBSET (1..22) took 1.2 GB where 0.4.1 takes 8 MB. Now the
+  full fingerprint evaluates nothing ("The same state" above).
+- **The exact fallback re-ran ASSUME and ran in the search's final context.** `rerun` evaluated
+  ASSUME again: a TLCSet there counted twice (an ALIAS printed the register as 2), an ASSUME that
+  read its register back, or a file the search had since overwritten, failed and the trace was
+  lost, and an IOExec ran its command twice. It also ran with the registers and the stop request as
+  the search left them: an invariant that set TLCSet("exit", TRUE) stopped it before it found the
+  states. Now the order-dependence flag is cleared before ASSUME, the rebuild runs in the context
+  saved after ASSUME, the rerun starts after ASSUME, and the muted host runs no command ("The same
+  context", "If a rebuild fails anyway" and "Order-dependent specifications" above).
+
+Looked at for the same kind of defect, the rebuild and the full fingerprint evaluate only what the
+search evaluated on the same states, at the same level and in the same context: Init, the
+successors of a rebuilt state, the constraints, and the VIEW or symmetry fingerprint. The queue,
+the workers, `-dump` and liveness serialize and decode states structurally (a set filter is never
+serialized, so a state holding one is held as a value) and size them without enumerating. A state
+decoded from the queue has lost the elements its lazy sets had cached, so a big SUBSET held in
+serialized states is enumerated again where 0.4.1 enumerated it once: the same values, more time.
+Under EVERYSTATE_CACHE_STATS the step statistics count the rebuild's evaluations too.
+
+`test/replay.mjs` runs 13 more cases (30 in all), with 3 workers instead of 4, compares what a case
+writes to `side.log`, and runs a case with a `<Case>.limit` file in that much address space on
+Linux (ViewSubsetHuge: 3 GB, in which dab87ae, the branch before this round, runs out of memory).
+All 13 fail on dab87ae; the earlier 17 still pass.
+
+Measured again (Modal xlarge copy, `-workers 8`, `-frontier-mb 2048`, dab87ae and now alternating,
+two runs each); no row with a VIEW falls back to keeping every state:
+
+| row | states | dab87ae RSS MiB, s | now RSS MiB, s | bytes/state now |
+|---|---:|---:|---:|---:|
+| cross-owner `owner_sends` | 27,293,164 | 3,543 / 3,547, 371 / 361 | 3,544 / 3,545, 360 / 361 | 136 |
+| send-once `person_gmail` (VIEW) | 1,502,697 | 349 / 352, 10.4 / 10.3 | 353 / 353, 10.4 / 10.4 | 246 |
+| send-once `gpt_mail_legacy` (VIEW) | 2,614,770 | 491 / 499, 21.3 / 21.3 | 491 / 497, 21.4 / 21.4 | 198 |
+
+Benchmark, one worker, median of 3, both orders: MCNanoMedium (VIEW) 13.11 / 13.14 s against
+dab87ae and 188 MiB in all runs (615 MiB for 0.4.1); MCbtree, MCBakery and MCLamportMutex within
+1% of dab87ae and of 0.4.1.
+
+Whole outputs again byte-identical to 0.4.1, apart from times: tlaplus/Examples 149 of 149 at one
+worker, `-frontier-mb 0`, `-workers 4 -frontier-mb 0` and the rerun; TLC's test-model directory
+419, 418, 418 and 419 of 423 in those four ways, the rest the same models as in round 1; 134 violating
+Minds rows at one worker, `-frontier-mb 0`, `-workers 4 -frontier-mb 0` and the rerun, 536 of
+536, and 30 passing rows at the first three, 90 of 90; send-once's four largest violating rows in
+four ways, 16 of 16. `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27, replay
+30 of 30. At most eight tlaplus/Examples modules (a grep of their ASSUME lines) have an ASSUME
+that evaluates something order-dependent; those now keep every state, as 0.4.1 did. No Minds
+model has one.
+
 A budget of a few megabytes makes small batches: `-frontier-mb 0` (every batch but the oldest
 spills, for testing) searches a parallel level 4 KB at a time. Spill files go to `TMPDIR`; on a
 tmpfs they take memory as well.
@@ -213,5 +282,5 @@ EVERYSTATE_MEM_STATS=1 target-mem/profiling/everystate -frontier-mb 2048 -worker
 EVERYSTATE_PAR_DEBUG=1 everystate -frontier-mb 0 -workers 4 ...   # the summary line counts spilled bytes
 RS=base/everystate RS2=new/everystate node scripts/bench.mjs --skip tlc,wasm,node,bun   # two builds, back to back
 node test/replay.mjs --bin target/release/everystate   # traces of dropped states against 0.4.1's
-node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected outputs
+node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected outputs (0.4.1 rejects -frontier-mb)
 ```
