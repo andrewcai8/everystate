@@ -78,7 +78,7 @@ pub struct ParConfig {
     pub chunk: usize,
 }
 
-/// Open-addressing hash set of 64-bit fingerprints mapping to state ids.
+/// Open-addressing hash set (linear probing) of 64-bit fingerprints mapping to state ids.
 pub struct FpSet {
     keys: Vec<u64>, // 0 = empty
     ids: Vec<u32>,
@@ -112,10 +112,11 @@ impl FpSet {
             i = (i + 1) & self.mask;
         }
     }
-    /// Returns the existing id, or None after inserting `id`.
+    /// Returns the existing id, or None after inserting `id`. The table is at most three quarters full,
+    /// so a search always meets an empty slot.
     #[inline]
     pub fn put(&mut self, fp: u64, id: u32) -> Option<u32> {
-        if self.size * 2 >= self.keys.len() {
+        if (self.size + 1) * 4 > self.keys.len() * 3 {
             self.grow();
         }
         let fp = if fp == 0 { 0x9E37_79B9_7F4A_7C15 } else { fp };
@@ -319,7 +320,8 @@ pub struct Checker<'a> {
     /// on the order of exploration, so that a state might not be rebuilt by evaluating its steps again.
     pub(crate) keep: bool,
     pub parent: Vec<u32>,
-    pub level: Vec<u32>,
+    /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
+    pub level_start: Vec<usize>,
     pub act: Vec<i32>,
     /// recorded graph: successor ids / actions per state (if record_graph)
     pub succ: Vec<Vec<u32>>,
@@ -338,7 +340,8 @@ pub struct Checker<'a> {
     perms: Vec<Vec<u32>>,
     /// memo of `permute` for compound values: (value hash, permutation index) -> (value, its image)
     perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>)>>,
-    pub(crate) outdeg: Vec<u32>,
+    /// how many expanded states found a number of new states, by that number
+    pub(crate) outdeg: Vec<u64>,
     pub(crate) cur_level: u32,
     /// Also the placeholder in `states` for a state held in serialized form only (see `state_at`).
     pub(crate) empty: StateRef,
@@ -428,7 +431,7 @@ impl<'a> Checker<'a> {
             base: 0,
             keep: opts_record,
             parent: vec![],
-            level: vec![],
+            level_start: vec![],
             act: vec![],
             succ: vec![],
             succ_act: vec![],
@@ -492,7 +495,7 @@ impl<'a> Checker<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         let n = self.count().max(1);
         let fps = self.fps.keys.capacity() * 8 + self.fps.ids.capacity() * 4;
-        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.level.capacity() + self.act.capacity() + self.outdeg.capacity() + self.inits.capacity()) * 4;
+        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
         #[cfg(not(target_arch = "wasm32"))]
         let store = self.queue.bytes();
@@ -712,16 +715,48 @@ impl<'a> Checker<'a> {
         r
     }
 
+    /// The level of state `i` (1 for an initial state).
+    #[inline]
+    pub fn level_of(&self, i: usize) -> u32 {
+        self.level_start.partition_point(|&s| s <= i) as u32
+    }
+    /// Notes that the next state found is at level `l`.
+    #[inline]
+    pub(crate) fn note_level(&mut self, l: u32) {
+        if l as usize > self.level_start.len() {
+            self.level_start.push(self.count());
+        }
+    }
+    /// Notes that an expanded state found `fresh` new states.
+    #[inline]
+    pub(crate) fn note_outdegree(&mut self, fresh: u32) {
+        let d = fresh as usize;
+        if d >= self.outdeg.len() {
+            self.outdeg.resize(d + 1, 0);
+        }
+        self.outdeg[d] += 1;
+    }
+
     fn outdegree(&self) -> Option<Outdegree> {
-        if self.outdeg.is_empty() {
+        let n: u64 = self.outdeg.iter().sum();
+        if n == 0 {
             return None;
         }
-        let mut d = self.outdeg.clone();
-        d.sort_unstable();
-        let sum: u64 = d.iter().map(|x| *x as u64).sum();
-        let avg = (sum as f64 / d.len() as f64 + 0.5).floor() as u32;
-        let p = ((d.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(d.len() - 1);
-        Some(Outdegree { min: d[0], avg, p95: d[p], max: d[d.len() - 1] })
+        let sum: u64 = self.outdeg.iter().enumerate().map(|(d, c)| d as u64 * c).sum();
+        let avg = (sum as f64 / n as f64 + 0.5).floor() as u32;
+        // the degree at a position of the sorted list of degrees
+        let at = |p: u64| -> u32 {
+            let mut seen = 0;
+            for (d, c) in self.outdeg.iter().enumerate() {
+                seen += c;
+                if seen > p {
+                    return d as u32;
+                }
+            }
+            unreachable!()
+        };
+        let p = ((n as f64 * 0.95).ceil() as u64).saturating_sub(1).min(n - 1);
+        Some(Outdegree { min: at(0), avg, p95: at(p), max: at(n - 1) })
     }
 
     /// The shortest behaviour to state `id`: the states along its parent links. A state that is no longer
@@ -748,7 +783,7 @@ impl<'a> Checker<'a> {
             let state = if i >= self.base {
                 self.state_at(i)
             } else {
-                let prev = out.last().map(|t| (&t.state, self.level[t.id as usize]));
+                let prev = out.last().map(|t| (&t.state, self.level_of(t.id as usize)));
                 self.rebuild(prev, i as u32).unwrap_or_else(|| panic!("internal error: state {} of a trace could not be rebuilt from its parent", i + 1))
             };
             out.push(TraceStep { state, action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
@@ -1048,9 +1083,9 @@ impl<'a> Checker<'a> {
                     id = nid as i64;
                     unseen = self.fps.put(fp, nid as u32).is_none();
                     if unseen {
+                        self.note_level(1);
                         self.hold(&s);
                         self.parent.push(NO_PARENT);
-                        self.level.push(1);
                         self.act.push(-1);
                         self.inits.push(nid as u32);
                         if self.opts.record_graph {
@@ -1272,8 +1307,8 @@ impl<'a> Checker<'a> {
             self.release();
             let sid = self.head;
             #[cfg(feature = "memstats")]
-            if self.level[sid] != last_lvl {
-                last_lvl = self.level[sid];
+            if self.level_of(sid) != last_lvl {
+                last_lvl = self.level_of(sid);
                 self.mem_report("level");
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1286,7 +1321,7 @@ impl<'a> Checker<'a> {
             }
             self.head += 1;
             let s = self.state_at(sid);
-            let lvl = self.level[sid];
+            let lvl = self.level_of(sid);
             self.cur_level = lvl;
             self.sync_stats();
             succs.clear();
@@ -1360,9 +1395,9 @@ impl<'a> Checker<'a> {
                         match self.fps.put(fp, nid as u32) {
                             None => {
                                 id = nid as i64;
+                                self.note_level(lvl + 1);
                                 self.hold(&t);
                                 self.parent.push(sid as u32);
-                                self.level.push(lvl + 1);
                                 self.act.push(ai as i32);
                                 if record {
                                     self.succ.push(vec![]);
@@ -1443,7 +1478,7 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.outdeg.push(fresh);
+            self.note_outdegree(fresh);
             if succ_act.is_empty() && self.opts.check_deadlock {
                 let mut r = self.result("deadlock");
                 r.trace = Some(self.trace_to(sid));

@@ -1089,9 +1089,9 @@ impl Par {
                 ei += 1;
                 let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
+                    ck.note_level(1);
                     ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
-                    ck.level.push(1);
                     ck.act.push(-1);
                     ck.inits.push(nid);
                     if record {
@@ -1182,9 +1182,9 @@ impl Par {
                             let nid = ck.count() as u32;
                             match ck.fps.put(e.fp, nid) {
                                 None => {
+                                    ck.note_level(lvl + 1);
                                     ck.states.push_back(ck.empty.clone());
                                     ck.parent.push(sid as u32);
-                                    ck.level.push(lvl + 1);
                                     ck.act.push(e.act as i32);
                                     if record {
                                         ck.succ.push(vec![]);
@@ -1212,7 +1212,7 @@ impl Par {
                         }
                     }
                 }
-                ck.outdeg.push(fresh);
+                ck.note_outdegree(fresh);
             }
             pos += upto;
         }
@@ -1230,7 +1230,7 @@ impl Par {
             // this level is searched sequentially
             return false;
         }
-        let lvl = ck.level[a];
+        let lvl = ck.level_of(a);
         let chunk = self.chunk(n);
         let mut first = true;
         while ck.head < b {
