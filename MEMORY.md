@@ -4,8 +4,9 @@ everystate used to hold every state it found, in full, until the search ended: 4
 state on large models. A model with 141 million states took 57 GB, and models that TLC finishes in
 a 6 GB heap ran out of memory at 15.5 GB and at 62 GB. Now a state is held only until it has been
 expanded. The states still to be expanded are held within a memory budget and spill to disk past
-it, and a counterexample is rebuilt the way TLC rebuilds one. Verdicts, state counts, depth and
-traces are unchanged.
+it, and a counterexample some of whose states were dropped is printed by a new search with one
+worker that keeps them all, as 0.4.1 did. Verdicts, state counts, depth and traces are unchanged.
+The sections on review rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
 
 ## Where the bytes went
 
@@ -54,51 +55,59 @@ bytes.
   a quarter of the memory available to the process (MemAvailable, capped by the cgroup limit). A
   parallel level is searched one batch at a time, so only one batch of the frontier has to be in
   memory.
-- **Traces.** As TLC does, from the parent links. A state that is no longer held is rebuilt from
-  its parent: the parent's successors in search order, the first one that is in the model and
-  matches the state's fingerprints (below). That is the state the search found, so the trace is
-  the same shortest one with the same states and actions. A rebuild prints, writes and runs nothing.
-- **The same context.** A step taken again must be taken as the search took it. Init is
-  enumerated by one function for the search and the rebuild (`search_init`, at level 0, which
-  TLCGet("level") reads), and whether a state is in the model (constraints at the successor's
-  level, action constraints at the parent's) is one function for the search loop, the workers and
-  the rebuild. Every evaluation starts at call depth 0, and a failed one no longer leaves the depth
-  raised (it did, so a trace rebuilt after an invariant failed deep in a recursion hit the
-  recursion limit). The replay and, if it fails, the rerun each start with the registers, TLCCache
-  values, random generator and stop request as they were when the search started, after ASSUME, and
-  then the rebuild puts back what the search left (an invariant that sets TLCSet("exit", TRUE) no
-  longer stops the rebuild's search, nor does a failed replay that set it).
-- **The same state.** A rebuilt state must have the id in the fingerprint set. Under a VIEW or
-  SYMMETRY that tells states apart by their view or orbit only, so each state also keeps a
-  fingerprint of all its variables (8 bytes, in `Checker::full`, only for such models and only
-  when states may be dropped), and a rebuilt state must match it too. Without one the fingerprint
-  already covers every variable. That full fingerprint is of how the variables are represented,
-  not of their values (`rep_word`): `1..3` and `{1, 2, 3}`, or `SUBSET {0, 1}` and its four
-  subsets, are one value but print differently, so a step that reads ToString of one cannot follow
-  from the other. An interval is its two bounds, SUBSET b a tag and b, a function set its domain
-  and range, an explicit set, tuple, record or function its parts. It evaluates nothing (a lazy set
-  is enumerated when the specification first needs its elements, in that moment's context: a set
-  filter reads the level and the registers and may print, so enumerating one the VIEW leaves out at
-  discovery ran it in another context than 0.4.1 and gave wrong verdicts), and it reads no cache
-  that evaluating fills, so the search, a worker, the rebuild and a state read back from the queue
-  give the same one whatever has been enumerated where. Value hashing caches a composite's hash
-  only when every set in it is explicit, where its value and its representation have one word, and
-  `rep_word` reads only those. A state holding a set filter or an operator has no full fingerprint,
-  so it and every later state are kept (a filter is never serialized either).
-- **If a rebuild fails anyway**, the trace comes from a new search that keeps every state and stops
-  once it has found the last one needed (`rerun`): a state is dropped only once it has been
-  expanded before anything order-dependent was evaluated, so up to there that search takes the same
-  steps. It starts after ASSUME, which is not evaluated again. Its states are checked the same way. If that fails too (no known specification does), the
-  verdict is reported without its trace and a line on standard error says why; never a wrong trace
-  and never a panic. `EVERYSTATE_REBUILD=rerun` skips the rebuild, for testing the fallback.
-- **Order-dependent specifications.** A rebuild must see what the search saw. Once the search
-  evaluates something whose result depends on the order of exploration or on the outside world
-  (TLCSet, TLCGet of a register or statistic, RandomElement, JavaTime, a file read, written or
-  tested for, a command run), every state from then on is kept, and only states expanded before
-  that are ever rebuilt. A file read counts because a later write, by the specification or anyone
-  else, would change what a rebuild reads; a specification that reads a file in Init therefore
-  keeps every state, as 0.4.1 did. ASSUME counts too: an ASSUME that sets a register, touches a
-  file or runs a command keeps every state.
+- **Traces.** A behaviour whose states are all still held is printed from them: they are the
+  states the search found. That is so when the search kept every state from the start (liveness,
+  `-dump`, a specification that is order-dependent from ASSUME or its initial states on, see below,
+  and the WebAssembly build, which keeps every state as 0.4.1 did) or met the violation before it
+  dropped any. Otherwise (a state on the behaviour was dropped, or workers took part in the search)
+  the report is printed by a new run of the same binary (`cli::exact_run`, the hidden flag
+  `-exact-report`): one worker, every state held as a value from the start, no spill
+  (`checker::KEEP_ALL`, an unlimited budget), which is how 0.4.1 holds them. Its caches (the
+  definitions, the function memos, the step cache, the elements of lazy sets) start empty and fill
+  as the search's own did, so what it prints is what 0.4.1 prints with one worker, by construction.
+  Evaluation is not a pure function of the state, and no rebuild inside the search's process could
+  give those caches the history they had: four reviews each found another cache that a replay of
+  the steps or an in-process rerun saw filled otherwise. The new run reads the same specification
+  (it checks a hash of the configuration and the module sources, else stops), prints nothing until
+  its report, and its report (verdict, behaviour, counts, exit status; "Finished in" counts from the
+  first run's start) is printed after the first run's own output (header, what the search printed,
+  progress). The first run frees its states before it starts the new one.
+- **When there is no new run.** If the search ran a command, wrote or appended to a file or read
+  the clock (`intern::unrepeatable`), a new run would do it again or see another time; if the new
+  run passes its memory cap (nine tenths of the memory available when it starts, or
+  EVERYSTATE_TRACE_MB) or its time limit (60 s plus three times the first run's time times its
+  workers, or EVERYSTATE_TRACE_TIMEOUT), or the specification changed meanwhile: the verdict and
+  counts are printed without the behaviour (or, when every state was held, with the behaviour the
+  workers found) and a line on standard error says why. Never a behaviour that is not the search's
+  own or the new run's. The new run stops if the first one is gone (nobody would read its report).
+- **Evaluation.** Every evaluation starts at call depth 0, and a failed one no longer leaves the
+  depth raised (it did, so an evaluation after an invariant failed deep in a recursion hit the
+  recursion limit). Whether a state is in the model (constraints at the successor's level, action
+  constraints at the parent's) is one function for the search loop and the workers.
+- **Sets read back from the queue** have lost what their elements' caches held. Only membership
+  answers differently with them and without, and only in whether a type error is reported: a union,
+  intersection or UNION answers from its elements once they are computed, as TLC's do once converted
+  (a fingerprinted state's always are), so one is written to the queue only with its elements
+  computed (a state holding one that is not is held as a value) and the reader computes them again;
+  a difference tests both its sides, as TLC's does, whatever it holds (0.4.1 answered from its
+  elements, so `1 \in y` with `y = (SUBSET {0, 1}) \ (SUBSET {0, 1})` held in a state passed under
+  0.4.1 where TLC fails, and failed once spilled). Since a difference tests its sides, membership in
+  a set of tuples, records or sequences now fails on a value of another kind where TLC's does (a set,
+  a number or a record in `S \X T`, anything but a record, a model value or `<<>>` in `[f : S]`, a
+  set, a number or a record in `Seq(S)`), where 0.4.1 answered FALSE. Everything else a cache holds
+  changes only speed.
+- **With workers**, a violation is reported as one worker reports it, but what the search printed
+  on the way (PrintT, progress) is the parallel search's, and a search that finds no violation
+  reports what the workers found. Both can differ from one worker's in the way they do with 0.4.1's
+  workers: each thread has its own step cache, which finds an entry by the values a step reads, so
+  `z' = y` gives one thread `1..3` and another `{1, 2, 3}`, and a step that reads ToString(z) is taken
+  by one and not the other. With one worker the step cache is 0.4.1's, and so is what it decides.
+- **Order-dependent specifications.** Once the search evaluates something whose result depends on
+  the order of exploration or on the outside world (TLCSet, TLCGet of a register or statistic,
+  RandomElement, JavaTime, a file read, written or tested for, a command run), every state from then
+  on is kept. ASSUME counts too, so a specification that is order-dependent from ASSUME or its first
+  states keeps every state and its behaviours are printed from them, as 0.4.1 printed them and
+  without running anything again.
 - **Liveness and `-dump`** need the whole graph, so they keep every state, serialized and spilled
   past the budget. They no longer rebuild every state as a value at the end of the search. Liveness
   decodes states through a table sized by the budget. When all decoded states fit, each is decoded
@@ -378,6 +387,117 @@ A budget of a few megabytes makes small batches: `-frontier-mb 0` (every batch b
 spills, for testing) searches a parallel level 4 KB at a time. Spill files go to `TMPDIR`; on a
 tmpfs they take memory as well.
 
+## Exact traces (review round 4)
+
+A fourth review found wrong and lost traces again, each from a cache the earlier rounds had not
+looked at: a definition holding a set filter whose predicate reads TLCGet("level") (`Def::cache`,
+`LazyFcn::memo`), filled after the first states were dropped, so the replay and the in-process rerun
+saw another `{} \in D` than the search did; 0.4.1's step cache, which finds a successor by the values
+a step reads, so `z' = y` gives `1..3` where y is `{1, 2, 3}`, a step the replay, whose cache was cold,
+could not take again; and set caches the queue drops, so that `~(1 \in y)` answered otherwise once a
+state had been spilled. Evaluation is not a pure function of the state, so no rebuild could give
+those caches the search's history. The design changed instead ("Traces" and "When there is no new
+run" above): the search decides the verdict and counts as before, and a behaviour some of whose
+states it dropped, or that workers found, is printed by a new run of the same binary with one worker
+that holds every state from the start, as 0.4.1 does. A new process starts with cold caches and
+fills them as the search did, so its report is what 0.4.1 prints with one worker. The replay, the
+in-process rerun, the representation words (`rep_word`, `known_word` and their tables), the full
+fingerprints, the saved evaluator contexts, the muted host and `EVERYSTATE_REBUILD` are gone:
+664 lines of src/ went and 491 came (value.rs is 0.4.1's again but for set membership; the new run
+is most of cli.rs's 235), and against 0.4.1 the branch now adds 945 lines net where aca0f15 added
+1,118.
+
+Two refinements came from measuring it: the first search execs the new one, so nothing of it stays
+in memory beside it, and while the states found take less than a sixteenth of the queue's budget
+(at most 256 MB) none is dropped, so a small violating model prints its behaviour from its own
+states with no new search.
+
+Set membership, the third finding, is not a trace bug: in memory 0.4.1 answered where TLC 1.7.4
+fails. TLC's verdicts, taken first (`P3a`: `(SUBSET {0, 1}) \cap {}` held in a state, `1 \in y`
+passes under TLC and 0.4.1; `P3d`: `(SUBSET {0, 1}) \ (SUBSET {0, 1})`, fails under TLC, passes
+under 0.4.1) and probes of every lazy kind, in a state and not, showed TLC testing both sides only
+for a difference; a union, an intersection, a UNION and a filter in a state answer from their
+elements once TLC has converted them, which fingerprinting a state does. So a difference now tests
+both sides whatever it holds, and a union, intersection or UNION is written to the queue only with
+its elements computed and read back with them computed again ("Sets read back from the queue"
+above). Testing a difference's sides then answered FALSE where TLC fails for a set, a number or a
+record in `S \X T`, anything but a record in `[f : S]` and a set, a number or a record in Seq(S),
+which everystate had always done; these now fail as TLC's do (probed against TLC; functions and
+strings there still answer FALSE, where TLC fails on some).
+
+Tests. `test/replay.mjs` runs its cases in four modes (one worker, `-frontier-mb 0`, 3 workers, 3
+workers with `-frontier-mb 0`), with 13 new cases, 57 in all: eleven round-4 repros, one for a
+command run after states were dropped (no behaviour printed, a line on standard error, in the modes
+that drop states) and one for membership in a set of tuples (TLC's verdict). Seven of the new
+cases fail on aca0f15, five of them its bugs. Every repro of rounds 2, 3 and 4 (130 specifications
+under `tmp/r2-verify`, `r3-verify` and `r4-verify`) gives 0.4.1's one-worker output in the four
+modes, but P3d, which gives TLC's error. `test/replay-fuzz.mjs` has three more families: a set
+filter definition, or a function of one, reading TLCGet("level"), tested for membership at one level
+and enumerated at another; z' = y across a lazy set and its elements, read with ToString, with up to
+1100 initial states so that the step cache warms; intersections, differences and unions of lazy sets
+in a state, tested for membership with values of other types, past the 1024 states at which the
+search spills. A violating specification must give 0.4.1's one-worker output in every mode; with
+`--tlc`, one printed the same in every mode but not as 0.4.1 prints it counts as TLC's when its kind
+of verdict and its counts are TLC's.
+
+On Modal copies, seeds 41 and 42, 12,500 specifications each, the final build: 0 differences in
+25,000. Counted apart, as the fuzzer's header says: 525 the same in every mode where TLC's verdict
+differs from 0.4.1's (423 with TLC's kind of verdict and counts, 102 failing as TLC does at another
+step); and with workers only, 197 passing ones as 0.4.1 with 3 workers prints them, 161 whose verdict
+with workers is 0.4.1's with workers but not its one worker's (the step cache: TLC's verdict is the
+workers' in 117, one worker's in 37, and an error in 7), 322 violating ones whose report is one worker's but whose search printed what
+0.4.1's workers print, and 27 with a definition holding a level-reading filter. On aca0f15 the first 5,000 of seed
+41: 197 differences, 50 of them traces lost ("could not be rebuilt"); with one worker 50 from a
+level-reading filter definition and 35 from the step cache, 41 only once spilled from a lazy
+intersection or difference, the rest only with workers.
+
+The whole outputs, apart from times, on Modal copies of the final build:
+
+- The Minds formal rows: the 134 violating rows at one worker, `-frontier-mb 0`, `-workers 4` and
+  `-workers 4 -frontier-mb 0`, all against 0.4.1 at one worker, 536 of 536; 30 passing rows the
+  first, second and fourth way, 90 of 90; send-once's four largest violating rows four ways, 16 of 16.
+- tlaplus/Examples (149 models up to 30 s): 149 of 149 at one worker, at `-frontier-mb 0`, at
+  `-workers 4 -frontier-mb 0` against 0.4.1 at one worker (`engine-diff.mjs --no-worker-note`, which
+  drops the line saying the search goes on with one worker) and against 0.4.1 with 4 workers.
+- TLC's test-model directory (423 configurations, 60 s): 418 identical in each of the four ways, the
+  rest the models of earlier rounds (Github710b and InfiniteStateSpace run out of memory or time,
+  EWD840 at `-workers 4 -frontier-mb 0` past 60 s, three both time out).
+- `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27, replay 57 of 57.
+
+Cost, on a Modal xlarge copy (rows-cost.ts, median of three runs, peak RSS from wait4, which a
+process keeps across exec). The 134 violating rows against 0.4.1 at one worker:
+
+| run | total s (0.4.1: 50.3) | rows over 2x and 50 ms longer | worst row | peak RSS above 0.4.1's |
+|---|---:|---:|---|---:|
+| one worker | 82.9 (1.65x) | 1 | connector-leader `mutant_take_per_run` 5.94 -> 12.02 s (2.02x) | 0 of 134 |
+| `-frontier-mb 0` | 102.4 (2.04x) | 25 | the same row 2.38x | 0 of 134 |
+| `-workers 4` | 65.3 (1.30x) | 0 | | 23 (0.4.1 with 4 workers: 28) |
+| `-workers 4 -frontier-mb 0` | 109.9 (2.19x) | 26 | the same row 2.45x | 9 |
+
+At one worker the 127 rows under a second take 1.02x to 1.15x (their states are all kept, and none
+needs a new search); the seven over a second, whose states pass the keep budget, take 1.70x in
+all. `-frontier-mb 0` drops every state, so every violation takes the new search, at its start-up
+cost on the small rows. With workers the report comes from one worker: against 0.4.1 with 4 workers
+the time is 3.51x. Before the exec and the keep budget (25b3b7c, a spawned new search and every state
+dropped) one worker took 1.81x, 16 rows over 2x, and the waiting first search added 13 to 19 MB.
+
+Passing rows, `-workers 8 -frontier-mb 2048`, aca0f15 and this branch alternating, two runs each:
+
+| row | states | aca0f15 RSS MiB, s | now RSS MiB, s |
+|---|---:|---:|---:|
+| cross-owner `owner_sends` | 27,293,164 | 3,549 / 3,546, 271 / 294 | 3,549 / 3,553, 283 / 274 |
+| send-once `person_gmail` (VIEW) | 1,502,697 | 355 / 356, 7.4 / 7.9 | 343 / 341, 8.0 / 7.8 |
+| send-once `gpt_mail_legacy` (VIEW) | 2,614,770 | 494 / 498, 15.0 / 15.1 | 480 / 482, 16.0 / 16.1 |
+
+The two VIEW rows again, run directly three times each in one copy, aca0f15 and this branch in
+turn, with EVERYSTATE_PAR_DEBUG: `gpt_mail_legacy` 15.26 / 15.12 / 15.22 s against 14.75 / 14.64 /
+15.01 s, `person_gmail` 7.47 / 7.44 / 7.70 s against 7.18 / 7.17 / 7.38 s, the same levels and states
+searched by the workers and none handed back, and about 3% less CPU in the workers; the 6% above
+was the copies, not the build.
+
+WASM: the WebAssembly build cannot start a process, so it keeps every state (`KEEP_ALL`), as 0.4.1
+did, and prints every behaviour from them.
+
 ## How to reproduce
 
 ```sh
@@ -388,6 +508,10 @@ RS=base/everystate RS2=new/everystate node scripts/bench.mjs --skip tlc,wasm,nod
 node test/replay.mjs --bin target/release/everystate   # traces of dropped states against 0.4.1's
 node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected outputs (0.4.1 rejects -frontier-mb)
 node test/replay.mjs --update --bin <0.4.1 binary> --case NewCase   # write one
-node test/replay-fuzz.mjs --base <0.4.1 binary> --bin target/release/everystate --n 25000 --seed 31 --jobs 8
-node test/replay-fuzz.mjs --base <0.4.1 binary> --seed 31 --from 6291 --n 1 --keep dir   # F31006384 again
+node test/replay-fuzz.mjs --base <0.4.1 binary> --bin target/release/everystate --n 12500 --seed 41 --jobs 8 --tlc <tlc>
+node test/replay-fuzz.mjs --base <0.4.1 binary> --seed 41 --from 6291 --n 1 --keep dir   # F41006414 again
+EVERYSTATE_TRACE_TIMEOUT=0 everystate M.tla   # a violation of dropped states without its new search
+EVERYSTATE_TRACE_MB=1 everystate M.tla        # ... the new search out of memory
 ```
+
+`<tlc>` is a command that takes TLC's arguments, such as `java -cp tla2tools.jar tlc2.TLC -workers 1`.
