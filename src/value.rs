@@ -1146,42 +1146,136 @@ pub fn value_word(v: &Value) -> R<u64> {
 // A value is *plain* when every set in it, itself included, is an explicit set (`SetK::Enum`): then
 // its representation is its value, and `rep_word` and `value_word` give the same word. The hash
 // cached in a tuple, record, function or explicit set (`h`) is that of a plain value only, so either
-// function may take it. A symbolic set caches its value hash, which `rep_word` never reads.
+// function may take it. A symbolic set caches its value hash, which `rep_word` never reads. The value
+// hash of a composite that is not plain is kept apart, in `MIXED`, which `rep_word` never reads either,
+// and its representation word in `REPS`, which `value_word` never reads.
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {
     Ok(word_plain(v)?.0)
 }
+
+/// A composite by a weak reference: while it is held, the allocation stays and its address is not
+/// given to another value.
+enum WeakComposite {
+    Tuple(#[allow(dead_code)] std::rc::Weak<TupleV>),
+    Record(#[allow(dead_code)] std::rc::Weak<RecordV>),
+    Fcn(#[allow(dead_code)] std::rc::Weak<FcnV>),
+    Set(#[allow(dead_code)] std::rc::Weak<SetV>),
+}
+#[derive(Default)]
+struct AddrHash(u64);
+impl std::hash::Hasher for AddrHash {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!()
+    }
+    #[inline]
+    fn write_usize(&mut self, x: usize) {
+        self.0 = (x as u64).wrapping_mul(K1);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+}
+/// Words of composites that are not plain, by address: value hashes (`MIXED`) and representation
+/// words (`REPS`). Bounded: a table is emptied when full.
+type AddrTable = std::cell::RefCell<std::collections::HashMap<usize, (WeakComposite, u64), std::hash::BuildHasherDefault<AddrHash>>>;
+const TABLE_MAX: usize = 1 << 12;
+/// A smaller composite is hashed again rather than looked up: that costs less than an entry.
+const TABLE_MIN_PARTS: usize = 8;
+thread_local! {
+    static MIXED: AddrTable = Default::default();
+    static REPS: AddrTable = Default::default();
+    /// Whether either table has ever held an entry in this thread: most specifications never put one,
+    /// and this costs them one read.
+    static TABLES_USED: Cell<bool> = const { Cell::new(false) };
+}
+#[inline]
+fn table_get(t: &'static std::thread::LocalKey<AddrTable>, addr: usize) -> Option<u64> {
+    if !TABLES_USED.with(|u| u.get()) {
+        return None;
+    }
+    t.with(|m| {
+        let m = m.borrow();
+        if m.is_empty() { None } else { m.get(&addr).map(|e| e.1) }
+    })
+}
+fn table_put(t: &'static std::thread::LocalKey<AddrTable>, addr: usize, w: WeakComposite, h: u64) {
+    TABLES_USED.with(|u| u.set(true));
+    t.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= TABLE_MAX {
+            m.clear();
+        }
+        m.insert(addr, (w, h));
+    })
+}
+#[inline]
+fn mixed_get(addr: usize) -> Option<u64> {
+    table_get(&MIXED, addr)
+}
+fn mixed_put(addr: usize, w: WeakComposite, h: u64) {
+    table_put(&MIXED, addr, w, h)
+}
+
 /// `value_word`, and whether `v` is plain.
 fn word_plain(v: &Value) -> R<(u64, bool)> {
+    // a part: a scalar or a cached plain composite at once (most parts), anything else by a call
+    #[inline(always)]
     fn part(h: &mut Hasher, plain: &mut bool, x: &Value) -> R<()> {
-        let (w, p) = word_plain(x)?;
+        let w = match x {
+            Value::Int(i) => 1 ^ ((*i as u64) << 4),
+            Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(x)?,
+            Value::Tuple(t) if t.h.get() != 0 => t.h.get(),
+            Value::Record(r) if r.h.get() != 0 => r.h.get(),
+            Value::Fcn(f) if f.h.get() != 0 => f.h.get(),
+            _ => {
+                let (w, p) = word_plain(x)?;
+                *plain &= p;
+                w
+            }
+        };
         h.add(w);
-        *plain &= p;
         Ok(())
+    }
+    // a cached word: in `h` for a plain value, in `MIXED` for another
+    macro_rules! cached {
+        ($rc:expr) => {{
+            let c = $rc.h.get();
+            if c != 0 {
+                return Ok((c, true));
+            }
+            let addr = Rc::as_ptr($rc) as usize;
+            if let Some(c) = mixed_get(addr) {
+                return Ok((c, false));
+            }
+            addr
+        }};
+    }
+    macro_rules! keep {
+        ($rc:expr, $addr:expr, $c:expr, $plain:expr, $weak:ident, $parts:expr) => {{
+            if $plain {
+                $rc.h.set($c);
+            } else if $parts >= TABLE_MIN_PARTS {
+                mixed_put($addr, WeakComposite::$weak(Rc::downgrade($rc)), $c);
+            }
+        }};
     }
     Ok(match v {
         Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => (value_word(v)?, true),
         Value::Tuple(t) => {
-            let c = t.h.get();
-            if c != 0 {
-                return Ok((c, true));
-            }
+            let addr = cached!(t);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(5 ^ ((t.len() as u64) << 4));
             for x in t.iter() {
                 part(&mut h, &mut plain, x)?;
             }
             let c = h.finish();
-            if plain {
-                t.h.set(c);
-            }
+            keep!(t, addr, c, plain, Tuple, t.len());
             (c, plain)
         }
         Value::Record(r) => {
-            let c = r.h.get();
-            if c != 0 {
-                return Ok((c, true));
-            }
+            let addr = cached!(r);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(6 ^ ((r.names.len() as u64) << 4));
             for i in 0..r.names.len() {
@@ -1189,16 +1283,11 @@ fn word_plain(v: &Value) -> R<(u64, bool)> {
                 part(&mut h, &mut plain, &r.vals[i])?;
             }
             let c = h.finish();
-            if plain {
-                r.h.set(c);
-            }
+            keep!(r, addr, c, plain, Record, r.vals.len());
             (c, plain)
         }
         Value::Fcn(f) => {
-            let c = f.h.get();
-            if c != 0 {
-                return Ok((c, true));
-            }
+            let addr = cached!(f);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(8 ^ ((f.dom.len() as u64) << 4));
             for i in 0..f.dom.len() {
@@ -1206,38 +1295,46 @@ fn word_plain(v: &Value) -> R<(u64, bool)> {
                 part(&mut h, &mut plain, &f.vals[i])?;
             }
             let c = h.finish();
-            if plain {
-                f.h.set(c);
-            }
+            keep!(f, addr, c, plain, Fcn, 2 * f.vals.len());
             (c, plain)
         }
-        Value::Set(s) => {
-            let enumerated = matches!(s.k, SetK::Enum(_));
-            let c = s.h.get();
-            if c != 0 {
-                return Ok((c, enumerated));
-            }
-            let (mut h, mut plain) = (Hasher::new(), enumerated);
-            if let SetK::Interval(lo, hi) = &s.k {
-                // same stream as the enumerated set, without materializing it
-                let n = (hi - lo + 1).max(0);
-                h.add(7 ^ ((n as u64) << 4));
-                for i in *lo..=*hi {
-                    h.add(1 ^ ((i as u64) << 4));
-                }
-            } else {
-                let e = s.elems()?;
+        Value::Set(s) => match &s.k {
+            SetK::Enum(e) => {
+                let addr = cached!(s);
+                let (mut h, mut plain) = (Hasher::new(), true);
                 h.add(7 ^ ((e.len() as u64) << 4));
                 for x in e {
                     part(&mut h, &mut plain, x)?;
                 }
+                let c = h.finish();
+                keep!(s, addr, c, plain, Set, e.len());
+                (c, plain)
             }
-            let c = h.finish();
-            if plain || !enumerated {
+            k => {
+                let c = s.h.get();
+                if c != 0 {
+                    return Ok((c, false));
+                }
+                let mut h = Hasher::new();
+                if let SetK::Interval(lo, hi) = k {
+                    // same stream as the enumerated set, without materializing it
+                    let n = (hi - lo + 1).max(0);
+                    h.add(7 ^ ((n as u64) << 4));
+                    for i in *lo..=*hi {
+                        h.add(1 ^ ((i as u64) << 4));
+                    }
+                } else {
+                    let e = s.elems()?;
+                    h.add(7 ^ ((e.len() as u64) << 4));
+                    for x in e {
+                        h.add(word_plain(x)?.0);
+                    }
+                }
+                let c = h.finish();
                 s.h.set(c);
+                (c, false)
             }
-            (c, plain)
-        }
+        },
         _ => return eval_err("Attempted to fingerprint a non-value (operator or lazy function).".into()),
     })
 }
@@ -1254,35 +1351,61 @@ pub fn rep_word(v: &Value) -> Option<u64> {
     rep_plain(v).map(|r| r.0)
 }
 fn rep_plain(v: &Value) -> Option<(u64, bool)> {
+    #[inline(always)]
     fn part(h: &mut Hasher, plain: &mut bool, x: &Value) -> Option<()> {
-        let (w, p) = rep_plain(x)?;
+        let w = match x {
+            Value::Int(i) => 1 ^ ((*i as u64) << 4),
+            Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(x).ok()?,
+            Value::Tuple(t) if t.h.get() != 0 => t.h.get(),
+            Value::Record(r) if r.h.get() != 0 => r.h.get(),
+            Value::Fcn(f) if f.h.get() != 0 => f.h.get(),
+            _ => {
+                let (w, p) = rep_plain(x)?;
+                *plain &= p;
+                w
+            }
+        };
         h.add(w);
-        *plain &= p;
         Some(())
+    }
+    // a cached word: in `h` for a plain value (its value hash), in `REPS` for another
+    macro_rules! cached {
+        ($rc:expr) => {{
+            let c = $rc.h.get();
+            if c != 0 {
+                return Some((c, true));
+            }
+            let addr = Rc::as_ptr($rc) as usize;
+            if let Some(c) = table_get(&REPS, addr) {
+                return Some((c, false));
+            }
+            addr
+        }};
+    }
+    macro_rules! keep {
+        ($rc:expr, $addr:expr, $c:expr, $plain:expr, $weak:ident, $parts:expr) => {{
+            if $plain {
+                $rc.h.set($c);
+            } else if $parts >= TABLE_MIN_PARTS {
+                table_put(&REPS, $addr, WeakComposite::$weak(Rc::downgrade($rc)), $c);
+            }
+        }};
     }
     Some(match v {
         Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => (value_word(v).ok()?, true),
         Value::Tuple(t) => {
-            let c = t.h.get();
-            if c != 0 {
-                return Some((c, true));
-            }
+            let addr = cached!(t);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(5 ^ ((t.len() as u64) << 4));
             for x in t.iter() {
                 part(&mut h, &mut plain, x)?;
             }
             let c = h.finish();
-            if plain {
-                t.h.set(c);
-            }
+            keep!(t, addr, c, plain, Tuple, t.len());
             (c, plain)
         }
         Value::Record(r) => {
-            let c = r.h.get();
-            if c != 0 {
-                return Some((c, true));
-            }
+            let addr = cached!(r);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(6 ^ ((r.names.len() as u64) << 4));
             for i in 0..r.names.len() {
@@ -1290,16 +1413,11 @@ fn rep_plain(v: &Value) -> Option<(u64, bool)> {
                 part(&mut h, &mut plain, &r.vals[i])?;
             }
             let c = h.finish();
-            if plain {
-                r.h.set(c);
-            }
+            keep!(r, addr, c, plain, Record, r.vals.len());
             (c, plain)
         }
         Value::Fcn(f) => {
-            let c = f.h.get();
-            if c != 0 {
-                return Some((c, true));
-            }
+            let addr = cached!(f);
             let (mut h, mut plain) = (Hasher::new(), true);
             h.add(8 ^ ((f.dom.len() as u64) << 4));
             for i in 0..f.dom.len() {
@@ -1307,9 +1425,7 @@ fn rep_plain(v: &Value) -> Option<(u64, bool)> {
                 part(&mut h, &mut plain, &f.vals[i])?;
             }
             let c = h.finish();
-            if plain {
-                f.h.set(c);
-            }
+            keep!(f, addr, c, plain, Fcn, 2 * f.vals.len());
             (c, plain)
         }
         Value::Set(s) => rep_set(s)?,
@@ -1317,12 +1433,16 @@ fn rep_plain(v: &Value) -> Option<(u64, bool)> {
     })
 }
 /// `rep_plain` of a set.
-fn rep_set(s: &SetV) -> Option<(u64, bool)> {
+fn rep_set(s: &Rc<SetV>) -> Option<(u64, bool)> {
+    let addr = Rc::as_ptr(s) as usize;
     let mut h = Hasher::new();
     if let SetK::Enum(e) = &s.k {
         let c = s.h.get();
         if c != 0 {
             return Some((c, true));
+        }
+        if let Some(c) = table_get(&REPS, addr) {
+            return Some((c, false));
         }
         let mut plain = true;
         h.add(7 ^ ((e.len() as u64) << 4));
@@ -1334,14 +1454,17 @@ fn rep_set(s: &SetV) -> Option<(u64, bool)> {
         let c = h.finish();
         if plain {
             s.h.set(c);
+        } else if e.len() >= TABLE_MIN_PARTS {
+            table_put(&REPS, addr, WeakComposite::Set(Rc::downgrade(s)), c);
         }
         return Some((c, plain));
     }
     // a symbolic set: a tag of its kind (low four bits 0xF, which start no other stream), then its parts
+    // (a few sets, so it is not kept in a table)
     fn kind(h: &mut Hasher, k: u64) {
         h.add(0xF ^ (k << 4));
     }
-    fn part(h: &mut Hasher, s: &SetV) -> Option<()> {
+    fn part(h: &mut Hasher, s: &Rc<SetV>) -> Option<()> {
         h.add(rep_set(s)?.0);
         Some(())
     }
