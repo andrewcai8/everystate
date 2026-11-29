@@ -1213,10 +1213,14 @@ impl<'a, 'b> Liveness<'a, 'b> {
 /// The room for decoded states in `Liveness::states`: a power of two, at least 4096, at most one slot
 /// per state, and no more states than take the queue's memory budget, by the size of a sample of them.
 fn state_table_len(c: &Checker) -> usize {
-    let n = c.count().max(1);
-    let all = n.next_power_of_two();
+    let n = c.count();
+    let all = n.max(1).next_power_of_two();
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // no state to sample: the initial states or the constraints left none
+        if n == 0 {
+            return all;
+        }
         let k = n.min(64);
         let mut bytes = 0usize;
         for j in 0..k {
