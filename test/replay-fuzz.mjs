@@ -288,7 +288,7 @@ function specLevelDef(r, name) {
 // an entry by value, so the second can get the first's successor; ToString(z) then reads which.
 function specStepCache(r, name) {
   const [t, elems] = r.pick([
-    ['1..3', '{1, 2, 3}'], ['0..1', '{0, 1}'], ['SUBSET {0, 1}', '{{}, {0}, {1}, {0, 1}}'], ['{0, 1} \X {2}', '{<<0, 2>>, <<1, 2>>}'],
+    ['1..3', '{1, 2, 3}'], ['0..1', '{0, 1}'], ['SUBSET {0, 1}', '{{}, {0}, {1}, {0, 1}}'], ['{0, 1} \\X {2}', '{<<0, 2>>, <<1, 2>>}'],
     ['[a : {0, 1}]', '{[a |-> 0], [a |-> 1]}'], ['[{0} -> {1, 2}]', '{(0 :> 1), (0 :> 2)}'], ['2..2', '{2}'],
   ]);
   const width = r.pick([3, 100, 257, 260, 300, 600, 1100]);
@@ -302,7 +302,8 @@ function specStepCache(r, name) {
   const full = flag ? 'f = 1' : `z # ${none}`;
   const keepF = (v) => flag ? ` /\\ f' = ${v}` : '';
   const target = r.pick([i0, i1, 2]);
-  const look = r.pick([` /\\ ToString(z) = "${t}"`, ` /\\ ToString(z) = "${elems}"`, ` /\\ ToString(z) # "${t}"`, ` /\\ PrintT(z)`, '', ` /\\ \\A e \\in z : TRUE`, ` /\\ (IF ToString(z) = "${t}" THEN TRUE ELSE TLCSet("exit", TRUE))`]);
+  const str = x => JSON.stringify(x); // (a TLA+ string escapes a backslash as JSON does)
+  const look = r.pick([` /\\ ToString(z) = ${str(t)}`, ` /\\ ToString(z) = ${str(elems)}`, ` /\\ ToString(z) # ${str(t)}`, ` /\\ PrintT(z)`, '', ` /\\ \\A e \\in z : TRUE`, ` /\\ (IF ToString(z) = ${str(t)} THEN TRUE ELSE TLCSet("exit", TRUE))`]);
   const steps = [
     `  \\/ /\\ ${empty} /\\ z' = y /\\ x' = x /\\ y' = y${keepF(1)}`,
     `  \\/ /\\ x = ${target} /\\ ${full}${look} /\\ x' = 1000 /\\ y' = ${r.pick(['{}', 'y'])} /\\ z' = ${r.pick(['z', none])}${keepF(1)}`,
@@ -378,18 +379,27 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, tlc: 0 }, outcomes = {}, diffs = [];
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersVerdict: 0, workersPrints: 0, tlc: 0 }, outcomes = {}, diffs = [];
 const passes = out => out.includes('No error has been found');
 const verdict = out => passes(out) ? 'no error' : (out.match(/^Error: (.*)$/m)?.[1] ?? 'other').replace(/\d+/g, 'N');
-// TLC's verdict on the specification in `dir` (see --tlc)
-function tlcVerdict(dir, name, flags) {
+const counts = out => out.match(/^\d+ states generated, \d+ distinct states found, \d+ states left on queue\.$/m)?.[0];
+// the kind of verdict, which TLC words otherwise for errors (and for an invariant false at the start)
+const kind = out => passes(out) ? 'ok' : /^Error: (Invariant \w+ is violated|The invariant of \w+ is equal to FALSE)/m.test(out) ? 'invariant' : /^Error: Deadlock reached/m.test(out) ? 'deadlock' : /^Error: Action property/m.test(out) ? 'action' : 'error';
+// the output without the words of its error: from the error's first line to the behaviour or the counts
+const noErrorText = out => out.replace(/^Error: (?!The behavior)[\s\S]*?(?=^Error: The behavior|^\d+ states generated|^Finished in)/m, 'Error:\n');
+// what the search prints (PrintT, progress), and the report of its result from the verdict on
+const reportAt = out => { const k = out.search(/^(Error: |Model checking completed\.)/m); return k < 0 ? out.length : k; };
+const searchPart = out => out.slice(0, reportAt(out));
+const reportPart = out => out.slice(reportAt(out));
+// TLC's output on the specification in `dir` (see --tlc)
+function tlc(dir, name, flags) {
   return new Promise(resolve => {
     const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir });
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { out += d; });
     const t = setTimeout(() => p.kill('SIGKILL'), 4 * TIMEOUT);
-    p.on('close', () => { clearTimeout(t); resolve(verdict(out)); });
+    p.on('close', () => { clearTimeout(t); resolve(out); });
   });
 }
 async function one(i) {
@@ -402,36 +412,45 @@ async function one(i) {
   if (want.timedOut) { tally.timeout++; fs.rmSync(dir, { recursive: true, force: true }); return; }
   const v = verdict(want.out);
   outcomes[v] = (outcomes[v] ?? 0) + 1;
-  const bad = [];
+  let bad = [];
   for (const [label, flags, env] of MODES) {
     const got = await run(BIN, dir, name, [...s.flags, ...flags], env);
     if (got.out !== want.out) bad.push([label, got.out]);
   }
+  const done = (what, line) => {
+    tally[what]++;
+    console.log(`${line} ${dir}`);
+    if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+  };
   if (bad.length) {
     const again = await run(BASE, dir, name, s.flags, {});
     if (again.out !== want.out) { tally.unstable++; return; }
-    if (bad.every(([label, out]) => label.startsWith('3 workers') && passes(out)) && passes(want.out)) {
-      // (which thread first evaluates such a definition is a race in 0.4.1 too: up to three tries)
+    // With workers, a passing search prints what 0.4.1's workers print (each thread has its own caches,
+    // and so can 0.4.1's), and a violation is reported as one worker reports it, after what the search
+    // printed (PrintT), which 0.4.1's workers print too. Up to three tries of 0.4.1 with 3 workers.
+    if (bad.every(([label]) => label.startsWith('3 workers'))) {
       const seen = [];
-      for (let k = 0; k < 3 && !bad.every(([, out]) => seen.includes(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
-      if (bad.every(([, out]) => seen.includes(out))) {
-        tally.workers++;
+      const as = out => (passes(out) && seen.includes(out)) || (reportPart(out) === reportPart(want.out) && [want.out, ...seen].some(w => searchPart(w) === searchPart(out)));
+      for (let k = 0; k < 3 && !bad.every(([, out]) => as(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+      if (bad.every(([, out]) => as(out))) {
         fs.writeFileSync(path.join(dir, 'base-3-workers.out'), seen.join('----\n'));
-        console.log(`AS-0.4.1-WITH-WORKERS ${dir}`);
-        if (!keep) fs.rmSync(dir, { recursive: true, force: true });
-        return;
+        if (bad.some(([, out]) => verdict(out) !== v)) {
+          const t = TLC ? kind(await tlc(dir, name, s.flags)) : 'not run';
+          return done('workersVerdict', `AS-0.4.1-WITH-WORKERS (with one worker: ${v}; with workers: ${verdict(bad[0][1])}; TLC: ${t})`);
+        }
+        if (bad.some(([, out]) => !passes(out))) return done('workersPrints', 'AS-ONE-WORKER-AFTER-THE-SEARCH-PRINTS');
+        return done('workers', 'AS-0.4.1-WITH-WORKERS');
       }
     }
     if (TLC && bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1])) {
-      // the same in every mode, and not 0.4.1's: TLC's verdict, where 0.4.1's differs?
-      const t = await tlcVerdict(dir, name, s.flags);
-      if (t === verdict(bad[0][1]) && t !== v) {
-        tally.tlc++;
+      // the same in every mode, and not 0.4.1's: TLC's kind of verdict, with TLC's counts where 0.4.1's
+      // kind differs, or else 0.4.1's output but for the words of an error?
+      const got = bad[0][1], t = await tlc(dir, name, s.flags);
+      if (kind(t) === kind(got) && (kind(got) !== kind(want.out) ? counts(t) === counts(got) : noErrorText(got) === noErrorText(want.out))) {
         fs.writeFileSync(path.join(dir, 'base.out'), want.out);
-        fs.writeFileSync(path.join(dir, 'new.out'), bad[0][1]);
-        console.log(`AS-TLC (${t}; 0.4.1: ${v}) ${dir}`);
-        if (!keep) fs.rmSync(dir, { recursive: true, force: true });
-        return;
+        fs.writeFileSync(path.join(dir, 'new.out'), got);
+        fs.writeFileSync(path.join(dir, 'tlc.out'), t);
+        return done('tlc', `AS-TLC (${kind(t)}; 0.4.1: ${kind(want.out)})`);
       }
     }
     tally.diff++;
@@ -446,7 +465,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.tlc} the same in every mode with TLC's verdict where 0.4.1's differs`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersVerdict} different only with workers, and in their verdict, as 0.4.1 with 3 workers (each thread's step cache), ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, ${tally.tlc} the same in every mode with TLC's verdict where 0.4.1 differs`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
