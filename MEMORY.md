@@ -64,21 +64,27 @@ bytes.
   level, action constraints at the parent's) is one function for the search loop, the workers and
   the rebuild. Every evaluation starts at call depth 0, and a failed one no longer leaves the depth
   raised (it did, so a trace rebuilt after an invariant failed deep in a recursion hit the
-  recursion limit). The rebuild runs with the registers, TLCCache values, random generator and stop
-  request as they were when the search started, after ASSUME, and then puts back what the search
-  left (an invariant that sets TLCSet("exit", TRUE) no longer stops the rebuild's search).
+  recursion limit). The replay and, if it fails, the rerun each start with the registers, TLCCache
+  values, random generator and stop request as they were when the search started, after ASSUME, and
+  then the rebuild puts back what the search left (an invariant that sets TLCSet("exit", TRUE) no
+  longer stops the rebuild's search, nor does a failed replay that set it).
 - **The same state.** A rebuilt state must have the id in the fingerprint set. Under a VIEW or
-  SYMMETRY that tells states apart by their view or orbit only, so each state also keeps the
+  SYMMETRY that tells states apart by their view or orbit only, so each state also keeps a
   fingerprint of all its variables (8 bytes, in `Checker::full`, only for such models and only
   when states may be dropped), and a rebuilt state must match it too. Without one the fingerprint
-  already covers every variable. That full fingerprint evaluates nothing (`known_word`): it reads
-  scalars, explicit sets, intervals, lazy sets already enumerated and hashes already cached. A lazy
-  set (SUBSET S, [D -> R], a set filter, a union over such sets) is enumerated when the
-  specification first needs its elements, in that moment's context: a set filter reads the level and
-  the registers and may print. Enumerating one the VIEW leaves out at discovery ran it in another
-  context than 0.4.1 (wrong verdicts) and built sets the search never needs. A state holding a lazy
-  set not enumerated yet has no full fingerprint, so it and every later state are kept; a rebuilt
-  state that matches one holds the same evaluated values, so it prints as the search's state does.
+  already covers every variable. That full fingerprint is of how the variables are represented,
+  not of their values (`rep_word`): `1..3` and `{1, 2, 3}`, or `SUBSET {0, 1}` and its four
+  subsets, are one value but print differently, so a step that reads ToString of one cannot follow
+  from the other. An interval is its two bounds, SUBSET b a tag and b, a function set its domain
+  and range, an explicit set, tuple, record or function its parts. It evaluates nothing (a lazy set
+  is enumerated when the specification first needs its elements, in that moment's context: a set
+  filter reads the level and the registers and may print, so enumerating one the VIEW leaves out at
+  discovery ran it in another context than 0.4.1 and gave wrong verdicts), and it reads no cache
+  that evaluating fills, so the search, a worker, the rebuild and a state read back from the queue
+  give the same one whatever has been enumerated where. Value hashing caches a composite's hash
+  only when every set in it is explicit, where its value and its representation have one word, and
+  `rep_word` reads only those. A state holding a set filter or an operator has no full fingerprint,
+  so it and every later state are kept (a filter is never serialized either).
 - **If a rebuild fails anyway**, the trace comes from a new search that keeps every state and stops
   once it has found the last one needed (`rerun`): a state is dropped only once it has been
   expanded before anything order-dependent was evaluated, so up to there that search takes the same
@@ -270,6 +276,104 @@ four ways, 16 of 16. `npm test`: 42 of 42, community fixtures 21 of 21, workers 
 that evaluates something order-dependent; those now keep every state, as 0.4.1 did. No Minds
 model has one.
 
+## Exact traces (review round 3)
+
+A third review found the second round's full fingerprint deciding by what had been cached:
+
+- **Wrong and lost traces.** `known_word` gave a word or gave up depending on the elements a lazy
+  set had cached and the hashes cached in values, filled by whatever had evaluated the set (an
+  action property, an invariant, another worker) in that thread, and lost when a state was
+  serialized. The search and the rebuild then disagreed on one state. With `y = SUBSET {0, 1}` shared
+  through a LET by three successors of a state, the first of which an action property enumerated,
+  and `y = {{}, {0}, {1}, {0, 1}}` written out in the third, the search recorded the second; the
+  rebuild, in which nothing had enumerated the set, rejected it and accepted the third, whose value
+  word is the same, and the trace went on with `ToString(y) = "SUBSET {0, 1}"` from a state where it
+  is false: not a behaviour of the specification. The same with workers, spilled states and the
+  rerun lost the trace instead. Now the full fingerprint is how the state is represented
+  (`rep_word`, "The same state" above), the same wherever and whenever it is taken.
+- **A failed replay reached the rerun.** The context the search started in was put back before the
+  replay only, so a replay that set TLCSet("exit", TRUE) on a branch only the wrong state takes
+  stopped the rerun, and the trace was lost. Both ways start from it now.
+- **An interval was walked through.** `y = 1..50000000` under a VIEW took 0.35 s a state, hashed
+  number by number; its representation is its two bounds (3 ms for the whole run, as 0.4.1).
+
+Does the representation decide what follows from a state? Printing does: ToString, PrintT and the
+trace print an interval as `lo..hi`, SUBSET b as `SUBSET b`, a function or record set as such, and a
+union, intersection, difference or filter as its elements, which for all but a filter follow from
+its parts. Elsewhere a value's caches change only speed and, in one place, an error message: a
+membership test in a union, intersection or difference uses its cached elements if it has them and
+its parts otherwise, which word a type error differently. Two caches give a value another
+representation:
+
+- A LET whose value is a set filter keeps the filter's elements, computed in the context of its
+  first evaluation, and gives those afterwards. The first evaluation's state holds a filter and is
+  kept with every later one.
+- 0.4.1's step cache finds an entry by the values of what a step reads, so a state can get the
+  successors of an equal state represented otherwise: with `y` = `1..3` in one initial state and
+  `{1, 2, 3}` in another, `z' = y` gives `z = 1..3` in both, which TLC would print as `{1, 2, 3}` in
+  the second. This is 0.4.1's behaviour and is kept; past its warm-up whether a step uses the cache
+  is decided by timing, so such a specification's output is not fixed even in 0.4.1. Under a VIEW a
+  rebuild that meets the other representation no longer accepts it and takes the trace from the
+  rerun, whose cache starts empty as the search's did. Without a VIEW or SYMMETRY the fingerprint is
+  of values and the rebuild takes the first successor that has it, the one the search took, unless
+  the step cache has since replaced the entry that gave it (a follow-up, not seen in any corpus).
+
+Value hashing now caches a composite's hash in the composite only when every set in it is
+explicit, where value and representation have one word, so `rep_word` can read it. The words of a
+composite with an interval or a lazy set inside, if it has eight parts or more, go to two small
+tables of each thread, one per word, by address with a weak reference so that the address is not
+reused while the entry lives (4096 entries each); a smaller one is hashed again. Fingerprints are
+unchanged.
+
+`test/replay.mjs` runs 14 more cases (44 in all) and two more modes, 3 workers and the rerun each
+with every state spilled, which three of the lost traces needed; a `.timeout` file stops a case (the
+interval of ten billion numbers, 20 s). On 0a94896 13 cases fail every time and one most times
+(which worker finds the state decides); all pass now.
+
+`test/replay-fuzz.mjs` (`npm run fuzz:replay`) generates specifications aimed at this class and
+compares the whole output with 0.4.1's at one worker in the six modes: a VIEW (or SYMMETRY) that
+leaves out the variable holding the sets; successors of one state with the same view holding a lazy
+set (SUBSET, \X, [D -> R], a record set, an interval, a filter, a union or difference of them)
+shared through a LET or a top-level definition, and the same set written out as its elements, worked
+out by the generator so that nothing evaluates the lazy one; later steps that read the
+representation (ToString, PrintT, TLCSet("exit", TRUE) on the branch only a wrong state takes);
+action properties, invariants and guards that enumerate the set; TLCGet and TLCSet; an ALIAS; up to
+1100 initial states, past the 1024 at which the sequential search starts spilling. Half follow the
+shape a wrong or lost trace needs, half are drawn freely.
+
+On Modal copies: 50,000 specifications (seeds 31 and 32, 25,000 each), 49,987 identical in all six
+modes; the other 13 differ only with 3 workers, and there 0.4.1 with 3 workers prints the same (each
+has a definition `{e \in [D -> R] : TLCGet("level") > 1}`: a thread caches a definition when it
+first evaluates it, so a worker enumerates the filter at another level than the main thread does;
+the fuzzer counts these apart). On 0a94896, the first 5,000 of each seed: 121 of 10,000 differ, in
+every class above (wrong states at one worker, lost traces with spilling, workers and the rerun).
+
+The whole outputs, apart from times, are again those of 0.4.1, on Modal copies: tlaplus/Examples
+149 of 149 at one worker, `-frontier-mb 0`, `-workers 4 -frontier-mb 0` (against 0.4.1 at
+`-workers 4`) and the rerun; TLC's test-model directory 419, 418, 418 and 419 of 423 those four ways,
+the rest the models of rounds 1 and 2 (EWD840 at `-workers 4 -frontier-mb 0` takes 201 and 203 s
+here, 207 and 210 s on 0a94896, past the 60 s limit, and prints what 0a94896 prints); 134 violating Minds rows
+at one worker, `-frontier-mb 0`, `-workers 4 -frontier-mb 0`, the rerun, and the rerun with
+`-frontier-mb 0`, 670 of 670, and 30 passing rows the first three ways, 90 of 90; send-once's four
+largest violating rows four ways, 16 of 16. `npm test`: 42 of 42, community fixtures 21 of 21,
+workers 27 of 27, replay 44 of 44.
+
+Measured again (Modal xlarge copy, `-workers 8`, `-frontier-mb 2048`, 0a94896 and now alternating,
+two runs each); the numbers are those of round 2:
+
+| row | states | 0a94896 RSS MiB, s | now RSS MiB, s | bytes/state now |
+|---|---:|---:|---:|---:|
+| cross-owner `owner_sends` | 27,293,164 | 3,544 / 3,543, 362.6 / 362.7 | 3,551 / 3,548, 361.5 / 364.5 | 136 |
+| send-once `person_gmail` (VIEW) | 1,502,697 | 355 / 343, 10.5 / 10.5 | 347 / 352, 10.4 / 10.3 | 244 |
+| send-once `gpt_mail_legacy` (VIEW) | 2,614,770 | 494 / 493, 21.4 / 21.7 | 491 / 494, 21.2 / 21.1 | 198 |
+
+Benchmark, one worker, median of 3, both orders, in the same copy: MCNanoMedium (VIEW) 13.14 and
+13.00 s against 13.11 and 13.03 s for 0a94896 and 13.04 and 13.12 s for 0.4.1, 188 MiB (615 MiB for
+0.4.1); MCbtree, MCBakery and MCLamportMutex within 1.5% of both. A composite holding an interval,
+hashed once per state: a function of 300 such records takes 91 ms (92 ms on 0a94896), 104 ms with a
+VIEW (104 ms); with `-frontier-mb 0`, where no state read back has a cached hash, 1.84 to 1.89 s
+(1.80 to 1.81 s), and EWD840 at `-workers 4 -frontier-mb 0` 201 and 203 s (207 and 210 s).
+
 A budget of a few megabytes makes small batches: `-frontier-mb 0` (every batch but the oldest
 spills, for testing) searches a parallel level 4 KB at a time. Spill files go to `TMPDIR`; on a
 tmpfs they take memory as well.
@@ -283,4 +387,7 @@ EVERYSTATE_PAR_DEBUG=1 everystate -frontier-mb 0 -workers 4 ...   # the summary 
 RS=base/everystate RS2=new/everystate node scripts/bench.mjs --skip tlc,wasm,node,bun   # two builds, back to back
 node test/replay.mjs --bin target/release/everystate   # traces of dropped states against 0.4.1's
 node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected outputs (0.4.1 rejects -frontier-mb)
+node test/replay.mjs --update --bin <0.4.1 binary> --case NewCase   # write one
+node test/replay-fuzz.mjs --base <0.4.1 binary> --bin target/release/everystate --n 25000 --seed 31 --jobs 8
+node test/replay-fuzz.mjs --base <0.4.1 binary> --seed 31 --from 6291 --n 1 --keep dir   # F31006384 again
 ```
