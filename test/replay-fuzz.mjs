@@ -455,9 +455,12 @@ async function one(i) {
         fs.writeFileSync(path.join(dir, 'tlc.out'), t);
         return done('tlc', `AS-TLC (${kind(t)}; 0.4.1: ${kind(want.out)})`);
       }
-      // an error where TLC's, at another state: TLC computes every variable of a state it finds, and
-      // everystate, as 0.4.1, only what a VIEW reads, so a failing set in a variable it leaves out fails later
-      if (kind(t) === 'error' && kind(got) === 'error' && /^VIEW /m.test(s.cfg)) {
+      // an error where TLC's, at another step: TLC computes every variable of a state it finds and
+      // everystate, as 0.4.1, only what a VIEW reads; everystate computes `S \ T` of an explicit S at
+      // once where TLC computes it when it fingerprints the state; and it counts an initial state that
+      // fails among those generated
+      const attempt = out => out.match(/Attempted[^\n]*/)?.[0];
+      if (kind(t) === 'error' && kind(got) === 'error' && (/^VIEW /m.test(s.cfg) || (attempt(t) && attempt(t) === attempt(got)))) {
         fs.writeFileSync(path.join(dir, 'tlc.out'), t);
         return done('tlcView', `AS-TLC-LATER (0.4.1: ${kind(want.out)})`);
       }
@@ -474,7 +477,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersVerdict} different only with workers, and in their verdict, as 0.4.1 with 3 workers (each thread's step cache), ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at a later state (a VIEW)`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersVerdict} different only with workers, and in their verdict, as 0.4.1 with 3 workers (each thread's step cache), ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state)`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
