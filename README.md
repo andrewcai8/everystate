@@ -123,8 +123,11 @@ operators.
 ## Multiple workers
 
 `-workers N` (or `-workers auto`, one per core) searches on N threads in the native binary. State
-counts, depth, verdict and the counterexample are the same as with one worker. Operators whose
-effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
+counts, depth and verdict are the same as with one worker, and a violation is reported as one
+worker reports it: its counterexample, verdict and counts are printed by a new search with one
+worker (see Memory). TLC's workers, and those of everystate 0.4.1, can print another
+counterexample from one run to the next, since which worker gets where first decides it. Operators
+whose effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
 the WebAssembly build is single-threaded.
@@ -261,11 +264,18 @@ models, four-worker results, memory and the method are in [BENCHMARK.md](BENCHMA
 ## Memory
 
 As TLC does, everystate keeps a fingerprint and a parent link for each state it has expanded, not
-the state, and rebuilds a counterexample by taking its steps again. The states still to be expanded
-are held within `-frontier-mb N` (by default a quarter of the available memory), and past it in
-temporary files in `TMPDIR` (where that is a tmpfs, they take memory too). A model with 141 million
-states runs in 8 GB. Liveness checking and `-dump` keep every state, serialized and spilled past
-the budget. See [MEMORY.md](MEMORY.md).
+the state. The states still to be expanded are held within `-frontier-mb N` (by default a quarter
+of the available memory), and past it in temporary files in `TMPDIR` (where that is a tmpfs, they
+take memory too). A model with 141 million states runs in 8 GB. Liveness checking and `-dump` keep
+every state, serialized and spilled past the budget.
+
+A counterexample some of whose states were dropped, or that workers found, is printed by a new run
+of the same binary: one worker, every state held from the start, as everystate 0.4.1 held them,
+up to the violation. It takes about as long again as the search did to get there and as much
+memory as 0.4.1 takes. If the search ran a command, wrote a file or read the clock, which a new run
+would do again, or the new run runs out of memory or time, the verdict and counts are printed
+without the counterexample and a line on standard error says why. The WebAssembly build keeps every
+state. See [MEMORY.md](MEMORY.md).
 
 ## Not supported
 
