@@ -862,13 +862,26 @@ impl<'a> Checker<'a> {
             let host = ev.host.borrow().clone();
             let saved = (st.level.get(), st.distinct.get(), st.generated.get(), st.queue.get(), st.diameter.get(), ev.extra_generated.get(), crate::intern::order_dependent());
             let now = EvContext::save(ev);
-            if let Some(start) = &self.start {
-                start.clone().restore(ev);
-            }
             *ev.host.borrow_mut() = Rc::new(crate::host::Muted(host.clone()));
+            // Each way starts from the context the search started in: what a failed replay set (a register,
+            // TLCSet("exit", TRUE)) must not reach the rerun.
+            let from_start = || {
+                if let Some(start) = &self.start {
+                    start.clone().restore(ev);
+                }
+                ev.extra_generated.set(0);
+            };
             // EVERYSTATE_REBUILD=rerun: no replay (differential testing of the two ways)
-            let replayed = if std::env::var_os("EVERYSTATE_REBUILD").is_some_and(|v| v == "rerun") { None } else { self.replay(&ids) };
-            let states = replayed.or_else(|| self.rerun(&ids));
+            let replayed = if std::env::var_os("EVERYSTATE_REBUILD").is_some_and(|v| v == "rerun") {
+                None
+            } else {
+                from_start();
+                self.replay(&ids)
+            };
+            let states = replayed.or_else(|| {
+                from_start();
+                self.rerun(&ids)
+            });
             *ev.host.borrow_mut() = host;
             now.restore(ev);
             st.level.set(saved.0);
