@@ -258,10 +258,17 @@ With one worker everystate is 1.3x to 6.7x faster than tla-ts and 1.2x to 11.6x 
 the 14 models that run long enough to measure, and uses less memory than TLC on all of them. All 15
 models, four-worker results, memory and the method are in [BENCHMARK.md](BENCHMARK.md).
 
+## Memory
+
+As TLC does, everystate keeps a fingerprint and a parent link for each state it has expanded, not
+the state, and rebuilds a counterexample by taking its steps again. The states still to be expanded
+are held within `-frontier-mb N` (by default a quarter of the available memory), and past it in
+temporary files. A model with 141 million states runs in 8 GB. Liveness checking and `-dump` keep
+every state, serialized and spilled past the budget. See [MEMORY.md](MEMORY.md).
+
 ## Not supported
 
-Disk-backed state storage (everything is in memory, so a few
-million distinct states is the practical limit), Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs
+Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs
 are parsed and skipped).
 
 ## Development

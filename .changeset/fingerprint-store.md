@@ -1,0 +1,5 @@
+---
+"everystate": minor
+---
+
+The checker no longer holds every state it found. A state is held only until it has been expanded, and a counterexample is rebuilt as TLC rebuilds one: from the initial state along the parent links, taking the same steps again (the same shortest trace, states and actions as before). The states still to be expanded are held within a memory budget, `-frontier-mb N` (by default a quarter of the memory available to the process), and past it they go to temporary files that are deleted as the search moves on. Liveness checking and `-dump`, which need the whole graph, keep every state as before, but in serialized form and spilled to disk past the budget, instead of rebuilding every state in full at the end of the search. A specification that evaluates something that depends on the order of exploration (TLCSet, a TLCGet register or statistic, RandomElement, a file written, a command run) keeps every state from then on, since a step taken again might not give the same state. State counts, depth, verdicts and traces are unchanged, with any number of workers.
