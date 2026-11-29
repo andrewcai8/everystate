@@ -13,9 +13,14 @@
 // from a new search (EVERYSTATE_REBUILD=rerun), and the last two with every state spilled.
 //
 // usage: node test/replay-fuzz.mjs --base <0.4.1 binary> [--bin <binary>] [--n 1000] [--seed 1]
-//          [--jobs N] [--timeout SEC] [--keep DIR] [--print]
-//   --print writes the specification of the first seed and stops.
-// A specification whose output under 0.4.1 is not the same twice is counted apart, not compared.
+//          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print]
+//   specification I of seed S is F<S * 1000003 + I>; --from starts at I (to run one again: --n 1)
+//   --print writes the specification of seed --seed (an index of 0) and stops.
+// A specification whose output under 0.4.1 is not the same twice is counted apart, not compared, and so
+// is one that differs only with workers where 0.4.1 with the same workers prints the same: 0.4.1's own
+// workers can differ from its one worker (a definition is cached in each thread when first evaluated, so
+// a set filter that reads TLCGet("level") is enumerated at another level in a worker, and which thread
+// does it first is a race).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +31,7 @@ const opt = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] :
 const here = import.meta.dirname;
 const BASE = opt('--base') && path.resolve(opt('--base'));
 const BIN = path.resolve(opt('--bin', path.resolve(here, '../target/release/everystate')));
-const N = Number(opt('--n', 1000)), SEED = Number(opt('--seed', 1)), JOBS = Number(opt('--jobs', Math.max(1, os.cpus().length >> 1)));
+const N = Number(opt('--n', 1000)), SEED = Number(opt('--seed', 1)), FROM = Number(opt('--from', 0)), JOBS = Number(opt('--jobs', Math.max(1, os.cpus().length >> 1)));
 const TIMEOUT = Number(opt('--timeout', 20)) * 1000;
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
 const MODES = [
@@ -234,7 +239,7 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { same: 0, diff: 0, timeout: 0, unstable: 0 }, outcomes = {}, diffs = [];
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0 }, outcomes = {}, diffs = [];
 async function one(i) {
   const seed = SEED * 1000003 + i, name = `F${seed}`, s = spec(rng(seed), name);
   const dir = path.join(root, name);
@@ -253,6 +258,18 @@ async function one(i) {
   if (bad.length) {
     const again = await run(BASE, dir, name, s.flags, {});
     if (again.out !== want.out) { tally.unstable++; return; }
+    if (bad.every(([label]) => label.startsWith('3 workers'))) {
+      // (which thread first evaluates such a definition is a race in 0.4.1 too: up to three tries)
+      const seen = [];
+      for (let k = 0; k < 3 && !bad.every(([, out]) => seen.includes(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+      if (bad.every(([, out]) => seen.includes(out))) {
+        tally.workers++;
+        fs.writeFileSync(path.join(dir, 'base-3-workers.out'), seen.join('----\n'));
+        console.log(`AS-0.4.1-WITH-WORKERS ${dir}`);
+        if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+        return;
+      }
+    }
     tally.diff++;
     diffs.push(`DIFF ${dir} with ${bad.map(b => b[0]).join(', ')}`);
     fs.writeFileSync(path.join(dir, 'base.out'), want.out);
@@ -264,8 +281,8 @@ async function one(i) {
   if (!keep) fs.rmSync(dir, { recursive: true, force: true });
 }
 let next = 0;
-await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1`);
+await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} different only with workers and there as 0.4.1 with 3 workers`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
