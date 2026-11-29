@@ -5,6 +5,7 @@
 //
 // usage: node scripts/engine-diff.mjs --a SIDE --b SIDE [--corpus examples,bench,tlc,dir:PATH,...] [--jobs N]
 //                                     [--timeout SEC] [--max-runtime SEC] [--filter STR] [--env K=V ...]
+//                                     [--no-worker-note]
 //   SIDE    a path to an everystate binary, or `engine:NAME` (this build with EVERYSTATE_ENGINE=NAME),
 //           or `env:K=V` (this build with that variable set)
 //           or `flags:-workers 4` (this build with extra command-line flags)
@@ -80,9 +81,12 @@ const run = (s, c, json) => new Promise(res => {
   const timer = setTimeout(() => p.kill('SIGKILL'), timeout);
   p.on('close', (code, sig) => { clearTimeout(timer); res({ o, e, code, timedOut: sig === 'SIGKILL' }); });
 });
+// --no-worker-note: a run with workers against one with one worker, which never says it goes on with one
+const noWorkerNote = process.argv.includes('--no-worker-note');
 // what may differ between two runs of the same model: clock readings
 const scrub = s => s
   .replace(/^step-cache estimate[^\n]*\n(  [^\n]*\n)*/gm, '') // the table EVERYSTATE_CACHE_STATS=1 adds to stderr
+  .replace(noWorkerNote ? /^The search continues with 1 worker instead of \d+: [^\n]*\n/gm : /$^/, '')
   .replace(/\(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)/g, '(T)')
   .replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T')
   .replace(/Finished in [^\n]*/g, 'Finished in D').replace(/with \d+ workers? on \d+ cores/g, 'with N workers on N cores')

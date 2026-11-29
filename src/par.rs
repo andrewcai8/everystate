@@ -615,7 +615,7 @@ pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, 
 }
 
 const STACK: usize = 1 << 30;
-const UNSENDABLE: &str = "a state holds a value that cannot be passed between workers (a set defined by a predicate, a union or intersection not yet enumerated, or an operator)";
+const UNSENDABLE: &str = "a state holds a value that cannot be passed between workers (a set defined by a predicate, or an operator)";
 
 fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, rx: Receiver<ToWorker>, tx: Sender<FromWorker>) {
     set_stack_limit(STACK - (64 << 20));
