@@ -428,8 +428,8 @@ strings there still answer FALSE, where TLC fails on some).
 Tests. `test/replay.mjs` runs its cases in four modes (one worker, `-frontier-mb 0`, 3 workers, 3
 workers with `-frontier-mb 0`), with 13 new cases, 57 in all: eleven round-4 repros, one for a
 command run after states were dropped (no behaviour printed, a line on standard error, in the modes
-that drop states) and one for membership in a set of tuples (TLC's verdict). Seven of the new
-cases fail on aca0f15, five of them its bugs. Every repro of rounds 2, 3 and 4 (130 specifications
+that drop states) and one for membership in a set of tuples (TLC's verdict). Eight of the new
+cases fail on aca0f15: five of its bugs, and the three where this branch prints otherwise by design. Every repro of rounds 2, 3 and 4 (130 specifications
 under `tmp/r2-verify`, `r3-verify` and `r4-verify`) gives 0.4.1's one-worker output in the four
 modes, but P3d, which gives TLC's error. `test/replay-fuzz.mjs` has three more families: a set
 filter definition, or a function of one, reading TLCGet("level"), tested for membership at one level
