@@ -1826,19 +1826,7 @@ impl Evaluator {
                 Ok(Value::Bool(true))
             }
             K::Cup => self.set_union(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?),
-            K::Cap => {
-                let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
-                if x.reducible() && y.reducible() {
-                    let mut out = Vec::new();
-                    for e in x.elems()? {
-                        if y.contains(e)? {
-                            out.push(e.clone());
-                        }
-                    }
-                    return Ok(SetV::of(out));
-                }
-                Ok(Value::Set(Rc::new(SetV::new(SetK::Cap(x, y)))))
-            }
+            K::Cap => self.set_cap(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?),
             K::Diff => {
                 let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
                 if x.reducible() {
@@ -2115,14 +2103,46 @@ impl Evaluator {
         self.primed_eq(e, ctx, &v0)
     }
 
+    /// `a \cap b` as TLC builds it (Tool's \cap, SetEnumValue.cap, IntervalValue.cap): an explicit side
+    /// (an enumeration or an interval), the left one first, is reduced at once, keeping each of its elements
+    /// that is in the other side; otherwise the intersection is kept as it is, and a membership test asks the
+    /// left side, then the right.
+    pub(crate) fn set_cap(&self, a: Rc<SetV>, b: Rc<SetV>) -> R<Value> {
+        let (x, y) = match (a.reducible(), b.reducible()) {
+            (true, _) => (a, b),
+            (false, true) => (b, a),
+            (false, false) => return Ok(Value::Set(Rc::new(SetV::new(SetK::Cap(a, b))))),
+        };
+        let mut out = Vec::new();
+        let mut keep = |e: Value| -> R<()> {
+            if y.contains(&e)? {
+                out.push(e);
+            }
+            Ok(())
+        };
+        match &x.k {
+            SetK::Interval(lo, hi) => (*lo..=*hi).try_for_each(|i| keep(Value::Int(i)))?,
+            _ => x.elems()?.iter().try_for_each(|e| keep(e.clone()))?,
+        }
+        Ok(SetV::of(out))
+    }
+
+    /// `a \cup b` as TLC builds it (Tool's \cup, SetEnumValue.cup, IntervalValue.cup): with an explicit
+    /// side, the left one first, an empty one gives the other side, two explicit sides are merged, and an
+    /// explicit side with another is kept as a union that a membership test asks the explicit side first.
     pub(crate) fn set_union(&self, a: Rc<SetV>, b: Rc<SetV>) -> R<Value> {
-        if !a.reducible() || !b.reducible() {
+        let (a, b) = match (a.reducible(), b.reducible()) {
+            (true, _) => (a, b),
+            (false, true) => (b, a),
+            (false, false) => return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b))))),
+        };
+        if a.size()? == 0 {
+            return Ok(Value::Set(b.clone()));
+        }
+        if !b.reducible() {
             return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b)))));
         }
         let (x, y) = (a.elems()?, b.elems()?);
-        if x.is_empty() {
-            return Ok(Value::Set(b.clone()));
-        }
         if y.is_empty() {
             return Ok(Value::Set(a.clone()));
         }
