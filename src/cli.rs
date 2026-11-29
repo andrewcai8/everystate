@@ -624,7 +624,9 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         workers = 1;
         // stop short of what the machine has, rather than be killed for it (EVERYSTATE_TRACE_MB: at that)
         let cap = std::env::var("EVERYSTATE_TRACE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20).or_else(|| crate::queue::available().map(|free| free / 10 * 9));
-        MEMORY_CAP.store(cap.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        MEMORY_CAP.store(cap.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(unix)]
+        PARENT.store(std::os::unix::process::parent_id(), std::sync::atomic::Ordering::Relaxed);
     }
     // the new search prints only its report: the first search printed the rest
     let gate = exact.map(|_| Rc::new(crate::host::Gate { inner: host.clone(), open: std::cell::Cell::new(false) }));

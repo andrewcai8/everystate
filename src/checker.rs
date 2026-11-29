@@ -384,9 +384,13 @@ pub const NO_PARENT: u32 = u32::MAX;
 /// The resident memory at which the process stops (`cli::exact_run`), in bytes; 0 = none.
 #[cfg(not(target_arch = "wasm32"))]
 pub static MEMORY_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Ends the process with `EXIT_NO_MEMORY` once its resident memory passes `MEMORY_CAP`.
+/// The process that started this one, which waits for its report (`cli::exact_run`); 0 = none.
 #[cfg(not(target_arch = "wasm32"))]
-fn over_memory_cap() {
+pub static PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Ends the process once its resident memory passes `MEMORY_CAP` (`EXIT_NO_MEMORY`), or once `PARENT`
+/// is gone: nobody would read the report.
+#[cfg(not(target_arch = "wasm32"))]
+fn over_limits() {
     let cap = MEMORY_CAP.load(std::sync::atomic::Ordering::Relaxed);
     if cap == 0 {
         return;
@@ -396,8 +400,12 @@ fn over_memory_cap() {
     if pages.is_some_and(|p| p.saturating_mul(4096) > cap) {
         std::process::exit(EXIT_NO_MEMORY);
     }
+    #[cfg(unix)]
+    if std::os::unix::process::parent_id() != PARENT.load(std::sync::atomic::Ordering::Relaxed) {
+        std::process::exit(EXIT_NO_MEMORY);
+    }
 }
-/// The exit status of a process stopped by `MEMORY_CAP`.
+/// The exit status of a process stopped by `over_limits`.
 pub const EXIT_NO_MEMORY: i32 = 249;
 
 /// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
@@ -1499,7 +1507,7 @@ impl<'a> Checker<'a> {
             }
             if sid & 1023 == 0 {
                 #[cfg(not(target_arch = "wasm32"))]
-                over_memory_cap();
+                over_limits();
                 let now = ev.host.borrow().now_ms();
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;
