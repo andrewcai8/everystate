@@ -364,6 +364,109 @@ fn par_config(_: usize, _: &str, _: String, _: Vec<(String, String)>) -> Option<
     None
 }
 
+/// The hidden flag of the new search that prints the report of a violation (`exact_run`), with the
+/// first search's `source_hash` and start time: `-exact-report HASH,T0`.
+const EXACT_FLAG: &str = "-exact-report";
+/// The last line on standard error of a new search that printed its report.
+const EXACT_DONE: &str = "everystate: exact report done";
+/// The exit status of a new search that could not take place: the specification read differs, or the
+/// flag is malformed.
+const EXIT_NO_EXACT: i32 = 248;
+
+/// A hash of the configuration and the module sources read.
+fn source_hash(cfg: &str, sources: &[(String, String)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.hash(&mut h);
+    sources.hash(&mut h);
+    h.finish()
+}
+
+/// The report of the search a violation came from, printed by a new run of this program on the same
+/// specification with one worker that keeps every state as a value, from the start, as everystate 0.4.1
+/// did: its caches start empty and fill as the search's did, so what it prints is what one worker prints
+/// (the first search may have dropped states on the way to the violation, or found it with workers). The
+/// new run prints nothing until its report; that output and its exit status, or why there is none: it
+/// ran out of memory or time, or could not read the same specification.
+#[cfg(not(target_arch = "wasm32"))]
+fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, elapsed_ms: f64, workers: usize) -> Result<(String, i32), String> {
+    use std::io::{Read, Write};
+    let _ = std::io::stdout().flush();
+    let mut args: Vec<String> = vec![];
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "-workers" | "-frontier-mb" | EXACT_FLAG => i += 1,
+            "-dump" => {
+                i += 1;
+                if argv.get(i).is_some_and(|x| x == "dot" || x.starts_with("dot,")) {
+                    i += 1;
+                }
+            }
+            a => args.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if crate::eval::CDOT.load(std::sync::atomic::Ordering::Relaxed) {
+        args.insert(0, "-cdot".into());
+    }
+    args.insert(0, format!("{},{}", read, t0));
+    args.insert(0, EXACT_FLAG.into());
+    if !library_paths.is_empty() {
+        let mut shim = vec!["java".to_string(), format!("-DTLA-Library={}", library_paths.join(if cfg!(windows) { ";" } else { ":" })), "tlc2.TLC".into()];
+        shim.append(&mut args);
+        args = shim;
+    }
+    let exe = if std::path::Path::new("/proc/self/exe").exists() { std::path::PathBuf::from("/proc/self/exe") } else { std::env::current_exe().map_err(|e| e.to_string())? };
+    let mut child = std::process::Command::new(exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("a new search could not be started ({})", e))?;
+    let reader = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = vec![];
+            let _ = r.read_to_end(&mut b);
+            b
+        })
+    };
+    let out = reader(Box::new(child.stdout.take().unwrap()));
+    let err = reader(Box::new(child.stderr.take().unwrap()));
+    // EVERYSTATE_TRACE_TIMEOUT (seconds), else a generous bound on a search like the first one
+    let limit = std::env::var("EVERYSTATE_TRACE_TIMEOUT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0 + 3.0 * elapsed_ms / 1000.0 * workers.max(1) as f64);
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if start.elapsed().as_secs_f64() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(e) => return Err(format!("the new search could not be waited for ({})", e)),
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let status = status.ok_or_else(|| format!("a new search to print it took more than {:.0} s", limit))?;
+    if status.code() == Some(EXIT_NO_MEMORY) {
+        return Err("a new search to print it needs more memory than is available".into());
+    }
+    if status.code() == Some(EXIT_NO_EXACT) {
+        return Err("the specification changed while it was checked".into());
+    }
+    match status.code() {
+        Some(code) if String::from_utf8_lossy(&err).trim_end().ends_with(EXACT_DONE) => Ok((String::from_utf8_lossy(&out).into_owned(), code)),
+        _ => Err(format!("a new search to print it stopped ({})", status)),
+    }
+}
+#[cfg(target_arch = "wasm32")]
+fn exact_run(_: &[String], _: &[String], _: u64, _: f64, _: f64, _: usize) -> Result<(String, i32), String> {
+    Err("this build cannot start a new search".into())
+}
+
 struct Dump {
     file: String,
     dot: bool,
@@ -401,10 +504,19 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut dump: Option<Dump> = None;
     let mut workers: usize = 1;
     let mut sim = crate::simulate::SimArgs::default();
+    // the new search of `exact_run`: the first search's sources and start time
+    let mut exact: Option<(u64, f64)> = None;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
         match a {
+            EXACT_FLAG => {
+                i += 1;
+                exact = argv.get(i).and_then(|v| v.split_once(',')).and_then(|(h, t)| Some((h.parse().ok()?, t.parse().ok()?)));
+                if exact.is_none() {
+                    return EXIT_NO_EXACT;
+                }
+            }
             "-workers" => {
                 i += 1;
                 workers = match argv.get(i).map(|s| s.as_str()) {
@@ -504,8 +616,25 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             cfg_path = in_dir;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if exact.is_some() {
+        // every state held as a value, from the start, on one thread, as everystate 0.4.1 holds them
+        KEEP_ALL.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::queue::BUDGET.store(crate::queue::UNLIMITED, std::sync::atomic::Ordering::Relaxed);
+        workers = 1;
+        // stop short of what the machine has, rather than be killed for it
+        if let Some(free) = crate::queue::available() {
+            MEMORY_CAP.store(free / 10 * 9, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // the new search prints only its report: the first search printed the rest
+    let gate = exact.map(|_| Rc::new(crate::host::Gate { inner: host.clone(), open: std::cell::Cell::new(false) }));
+    let host: HostRef = match &gate {
+        Some(g) => g.clone(),
+        None => host,
+    };
     let rep = Reporter { tool, host: host.clone(), init_label: RefCell::new(None) };
-    let t0 = host.now_ms();
+    let t0 = exact.map_or_else(|| host.now_ms(), |e| e.1);
     let parsed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![]));
     let mut libs = vec![dir.clone()];
     libs.extend(library_paths.iter().cloned());
@@ -515,9 +644,11 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let sim = sim.options(json, host.now_ms());
     let workers = if cfg!(target_arch = "wasm32") || sim.is_some() { 1 } else { workers };
     crate::eval::WORKERS.store(workers, std::sync::atomic::Ordering::Relaxed);
+    // what was read: the worker threads build their own copy of the model from it, and the new search of
+    // `exact_run` checks that it reads the same
     let sources: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(vec![]));
     let cfg_text: RefCell<String> = RefCell::new(String::new());
-    let resolve: SourceResolver = if workers > 1 {
+    let resolve: SourceResolver = {
         let sources = sources.clone();
         Box::new(move |name: &str| {
             let text = resolve(name);
@@ -526,8 +657,6 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             }
             text
         })
-    } else {
-        resolve
     };
     let pad = |n: i64| format!("{:02}", n);
     let finish = |code: i32| -> i32 {
@@ -628,6 +757,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0);
         return if json { code } else { finish(code) };
     }
+    let read = source_hash(&cfg_text.borrow(), &sources.borrow());
+    if exact.is_some_and(|e| e.0 != read) {
+        return EXIT_NO_EXACT; // the specification changed since the first search read it
+    }
     let mut events = CliEvents { rep: &rep, json, first: true };
     let par = par_config(workers, &root_name, cfg_text.take(), sources.take());
     let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), par }, &mut events);
@@ -637,14 +770,47 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             rep.msg(1000, 1, &format!("Failed to write the state dump: {}", e));
         }
     }
+    if let Some(g) = &gate {
+        g.open.set(true);
+    }
+    // A behaviour some of whose states were dropped, or that workers found, is printed from a new search,
+    // which prints what one worker prints.
+    if exact.is_none() && (res.trace_dropped || (res.trace.is_some() && checker.searched_in_parallel())) {
+        let held = res.trace.is_some();
+        let elapsed = host.now_ms() - t0;
+        drop(checker);
+        let done = if crate::intern::unrepeatable() {
+            Err("the search ran a command, wrote a file or read the clock, which a second search would do again".to_string())
+        } else {
+            exact_run(argv, library_paths, read, t0, elapsed, workers)
+        };
+        match done {
+            Ok((out, code)) => {
+                host.print(&out);
+                return code;
+            }
+            Err(why) if !held => eprintln!("everystate: the behavior is not printed: {}.", why),
+            Err(_) => {}
+        }
+    }
+    let code = report_result(&rep, &model, &res, t0, json, first, &finish);
+    if exact.is_some() {
+        eprintln!("{}", EXACT_DONE);
+    }
+    code
+}
+
+/// Prints the result of a search, from the line after the search's own output; the exit status.
+fn report_result(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64, json: bool, first: bool, finish: &dyn Fn(i32) -> i32) -> i32 {
+    let host = &rep.host;
     if json {
-        host.print(&format!("{}\n", result_json(&model, &res, false)));
+        host.print(&format!("{}\n", result_json(model, res, false)));
         return exit_code(res.status);
     }
     if first {
         rep.msg(2189, 0, "Computing initial states...");
     }
-    report(&rep, &model, &res, t0);
+    report(rep, model, res, t0);
     finish(if res.call_stack.is_some() {
         75
     } else if res.code == Some(2111) {

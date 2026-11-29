@@ -42,6 +42,9 @@ pub struct CheckResult {
     pub init_distinct: u64,
     pub print_summary: bool,
     pub outdegree: Option<Outdegree>,
+    /// The result has a behaviour, but some of its states were no longer held, so `trace` is None: the
+    /// CLI takes the behaviour from a new search (see `cli::exact_run`).
+    pub trace_dropped: bool,
 }
 
 /// Progress notifications (the CLI prints TLC's progress messages from these).
@@ -307,50 +310,20 @@ pub fn permute(v: &Value, m: &[u32]) -> R<Option<Value>> {
     })
 }
 
-/// What an evaluation changes in the evaluator besides the states: TLCSet's registers (and
-/// TLCSet("exit", TRUE), which stops the search), TLCCache's values and the random generator.
-#[derive(Clone)]
-struct EvContext {
-    registers: std::collections::HashMap<RegKey, Value>,
-    tlc_cache: std::collections::HashMap<(usize, String), Value>,
-    rng: u64,
-    stop_requested: bool,
-}
-impl EvContext {
-    fn save(ev: &Evaluator) -> EvContext {
-        EvContext { registers: ev.registers.borrow().clone(), tlc_cache: ev.tlc_cache.borrow().clone(), rng: ev.rng.get(), stop_requested: ev.stats.stop_requested.get() }
-    }
-    fn restore(self, ev: &Evaluator) {
-        *ev.registers.borrow_mut() = self.registers;
-        *ev.tlc_cache.borrow_mut() = self.tlc_cache;
-        ev.rng.set(self.rng);
-        ev.stats.stop_requested.set(self.stop_requested);
-    }
-}
-
 pub struct Checker<'a> {
     pub model: &'a Model,
     pub ev: &'static Evaluator,
     pub opts: CheckOptions,
-    /// The full states held, ids `base ..` (see `state_at`): every state while the graph is recorded or
-    /// once `keep` is set, else only those not yet expanded. A trace rebuilds the others from the parent
-    /// links (`trace_to`).
+    /// The states held, ids `base ..` (see `state_at`): every state while the graph is recorded or once
+    /// `keep` is set, else only those not yet expanded.
     pub states: VecDeque<StateRef>,
     pub base: usize,
-    /// Every state is kept: the graph is recorded, or the search evaluated an operator whose result depends
-    /// on the order of exploration, so that a state might not be rebuilt by evaluating its steps again.
+    /// Every state is kept: the graph is recorded, the search evaluated an operator whose result depends
+    /// on the order of exploration or on the outside world, or every state is wanted (`KEEP_ALL`). A
+    /// behaviour to a state is then printed from the states themselves, as the search found them.
     pub(crate) keep: bool,
-    /// The fingerprint of how all the variables of each state are represented (`rep_fingerprint`), kept
-    /// when the fingerprint set tells states apart by their VIEW or symmetry orbit only and states may be
-    /// dropped: a rebuilt state must be the one the search found, not another with the same view (see
-    /// `is_state`). 0 = none (the state is kept, see `note_full`). Otherwise empty: the fingerprint
-    /// already covers every variable.
-    pub(crate) full: Vec<u64>,
-    /// The search stops once it has found this many states (see `rerun`).
-    stop_at: usize,
-    /// The evaluator's context when the search started, after ASSUME: a rebuild takes the search's steps
-    /// again in it (see `trace_to`).
-    start: Option<EvContext>,
+    /// A behaviour was asked for (`trace_to`) and one of its states was no longer held.
+    pub(crate) trace_lost: std::cell::Cell<bool>,
     pub parent: Vec<u32>,
     /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
     pub level_start: Vec<usize>,
@@ -408,6 +381,29 @@ pub struct Checker<'a> {
 
 pub const NO_PARENT: u32 = u32::MAX;
 
+/// The resident memory at which the process stops (`cli::exact_run`), in bytes; 0 = none.
+#[cfg(not(target_arch = "wasm32"))]
+pub static MEMORY_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Ends the process with `EXIT_NO_MEMORY` once its resident memory passes `MEMORY_CAP`.
+#[cfg(not(target_arch = "wasm32"))]
+fn over_memory_cap() {
+    let cap = MEMORY_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if cap == 0 {
+        return;
+    }
+    // the second field of statm: resident pages
+    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|t| t.split_whitespace().nth(1).and_then(|x| x.parse::<usize>().ok()));
+    if pages.is_some_and(|p| p.saturating_mul(4096) > cap) {
+        std::process::exit(EXIT_NO_MEMORY);
+    }
+}
+/// The exit status of a process stopped by `MEMORY_CAP`.
+pub const EXIT_NO_MEMORY: i32 = 249;
+
+/// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
+/// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
+pub static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(target_arch = "wasm32"));
+
 /// EVERYSTATE_ENGINE=classic selects the code paths as they were before the data-layout work (for
 /// differential testing: both settings must give identical results).
 pub fn classic_engine() -> bool {
@@ -461,10 +457,8 @@ impl<'a> Checker<'a> {
             opts,
             states: VecDeque::new(),
             base: 0,
-            keep: opts_record,
-            full: vec![],
-            stop_at: usize::MAX,
-            start: None,
+            keep: opts_record || KEEP_ALL.load(std::sync::atomic::Ordering::Relaxed),
+            trace_lost: Default::default(),
             parent: vec![],
             level_start: vec![],
             act: vec![],
@@ -530,7 +524,7 @@ impl<'a> Checker<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         let n = self.count().max(1);
         let fps = self.fps.keys.capacity() * 8 + self.fps.ids.capacity() * 4;
-        let vecs = (self.states.capacity() + self.full.capacity()) * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
+        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
         #[cfg(not(target_arch = "wasm32"))]
         let store = self.queue.bytes();
@@ -694,42 +688,12 @@ impl<'a> Checker<'a> {
     pub(crate) fn full_fingerprint(&self, s: &StateRef) -> R<u64> {
         Ok(fp_finish(s.with(|vals| fp_sum(&vals[..self.nvars]))?))
     }
-    /// The fingerprint of how all the variables of `s` are represented (`rep_word`), or None when one
-    /// holds a set filter or an operator. Two states with equal values can print differently (`1..3` and
-    /// `{1, 2, 3}`) and so take different steps (ToString), so a rebuilt state must be represented as the
-    /// search's state was, not only be equal to it. It evaluates nothing: under a VIEW or SYMMETRY the
-    /// search does not look at every variable, and enumerating a lazy set here would run its filter in
-    /// another context than the search's own enumeration of it, if it ever comes, or build a set the
-    /// search never needs. And it reads no cache that evaluating fills, so the search, a worker, the
-    /// rebuild and a state read back from the queue all give the same one.
-    pub(crate) fn rep_fingerprint(&self, s: &StateRef) -> Option<u64> {
-        s.with(|vals| {
-            let mut sum = 0u64;
-            for (i, v) in vals[..self.nvars].iter().enumerate() {
-                sum = sum.wrapping_add(var_term(i, rep_word(v)?));
-            }
-            Some(fp_finish(sum))
-        })
-    }
-    /// Whether each state keeps its full fingerprint (`full`).
-    pub(crate) fn tracks_full(&self) -> bool {
-        !self.opts.record_graph && (self.model.view.is_some() || self.model.symmetry.is_some())
-    }
-    /// Records the full fingerprint of the state just given the next id. 0 when it has none (it holds a
-    /// set filter, or something that is not a value): then it and every later state are kept, as they
-    /// are once anything sets `keep`, and no later state needs one.
-    pub(crate) fn note_full(&mut self, full: u64) {
-        if self.keep {
-            return;
-        }
-        self.keep = full == 0;
-        self.full.push(full);
-    }
-    fn note_full_of(&mut self, s: &StateRef) {
-        if self.tracks_full() && !self.keep {
-            let full = self.rep_fingerprint(s).unwrap_or(0);
-            self.note_full(full);
-        }
+    /// Whether workers searched some of the states (`-workers N`).
+    pub fn searched_in_parallel(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.par.as_ref().is_some_and(|p| p.used());
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
@@ -785,6 +749,7 @@ impl<'a> Checker<'a> {
             init_distinct: self.init_distinct,
             print_summary: true,
             outdegree: self.outdegree(),
+            trace_dropped: false,
         }
     }
     pub fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
@@ -838,128 +803,21 @@ impl<'a> Checker<'a> {
         Some(Outdegree { min: at(0), avg, p95: at(p), max: at(n - 1) })
     }
 
-    /// The shortest behaviour to state `id`: the states along its parent links. A state that is no longer
-    /// held is found again as TLC does, by taking the search's steps again from the initial state
-    /// (`replay`), or else by searching again (`rerun`). Both take each step in the context the search took
-    /// it in (the level, and the registers, TLCCache values, random generator and stop request as they
-    /// were when the search started, after ASSUME), check that each state is the one the search found
-    /// (`is_state`), and print, write or run nothing. Everything they change is put back.
-    /// None only when neither gives the states back, which no known specification does: the verdict then
-    /// stands without its behaviour.
+    /// The shortest behaviour to state `id`: the states along its parent links, as the search found them.
+    /// None when one of them is no longer held (`trace_lost` says so).
     pub fn trace_to(&self, id: usize) -> Option<Vec<TraceStep>> {
         let mut ids = vec![];
         let mut i = id as u32;
         while i != NO_PARENT {
+            if (i as usize) < self.base {
+                self.trace_lost.set(true);
+                return None;
+            }
             ids.push(i as usize);
             i = self.parent[i as usize];
         }
         ids.reverse();
-        let states = if ids[0] >= self.base {
-            ids.iter().map(|&i| self.state_at(i)).collect()
-        } else {
-            let ev = self.ev;
-            let st = &ev.stats;
-            let host = ev.host.borrow().clone();
-            let saved = (st.level.get(), st.distinct.get(), st.generated.get(), st.queue.get(), st.diameter.get(), ev.extra_generated.get(), crate::intern::order_dependent());
-            let now = EvContext::save(ev);
-            *ev.host.borrow_mut() = Rc::new(crate::host::Muted(host.clone()));
-            // Each way starts from the context the search started in: what a failed replay set (a register,
-            // TLCSet("exit", TRUE)) must not reach the rerun.
-            let from_start = || {
-                if let Some(start) = &self.start {
-                    start.clone().restore(ev);
-                }
-                ev.extra_generated.set(0);
-            };
-            // EVERYSTATE_REBUILD=rerun: no replay (differential testing of the two ways)
-            let replayed = if std::env::var_os("EVERYSTATE_REBUILD").is_some_and(|v| v == "rerun") {
-                None
-            } else {
-                from_start();
-                self.replay(&ids)
-            };
-            let states = replayed.or_else(|| {
-                from_start();
-                self.rerun(&ids)
-            });
-            *ev.host.borrow_mut() = host;
-            now.restore(ev);
-            st.level.set(saved.0);
-            st.distinct.set(saved.1);
-            st.generated.set(saved.2);
-            st.queue.set(saved.3);
-            st.diameter.set(saved.4);
-            ev.extra_generated.set(saved.5);
-            if saved.6 {
-                crate::intern::note_order_dependent();
-            } else {
-                crate::intern::clear_order_dependent();
-            }
-            match states {
-                Some(states) => states,
-                None => {
-                    eprintln!("everystate: internal error: the behavior to state {} could not be rebuilt, so it is not printed", id + 1);
-                    return None;
-                }
-            }
-        };
-        Some(ids.iter().zip(states).map(|(&i, state)| TraceStep { state, action: usize::try_from(self.act[i]).ok(), id: i as i64 }).collect())
-    }
-    /// The states `ids`, a behaviour from an initial state, by taking the search's steps again: a state
-    /// that is not held is the first initial state, or successor of the state before it, in the order the
-    /// search met them, that is in the model and is the state the search found. None when one is not found.
-    fn replay(&self, ids: &[usize]) -> Option<Vec<StateRef>> {
-        let mut out: Vec<StateRef> = Vec::with_capacity(ids.len());
-        for (k, &id) in ids.iter().enumerate() {
-            if id >= self.base {
-                out.push(self.state_at(id));
-                continue;
-            }
-            let found = match out.last() {
-                None => self.search_init().ok()?.into_iter().find(|t| matches!(self.init_in_model(t), Ok(true)) && self.is_state(id, t)),
-                Some(s) => {
-                    let lvl = self.level_of(ids[k - 1]);
-                    self.ev.stats.level.set(lvl as i64);
-                    let (mut succs, mut acts) = (vec![], vec![]);
-                    self.successors(s, &mut succs, &mut acts).ok()?;
-                    succs.into_iter().find(|t| matches!(self.in_model(s, t, lvl), Ok(true)) && self.is_state(id, t))
-                }
-            };
-            out.push(found?);
-        }
-        Some(out)
-    }
-    /// The states `ids` from a new search that keeps every state and stops once it has found the last of
-    /// them that is not held. A state is dropped only once it has been expanded and the search has not yet
-    /// evaluated anything whose result depends on the order of exploration (see `release`), ASSUME
-    /// included, so up to there this search takes the same steps and gives the same ids. It starts after
-    /// ASSUME, which the search evaluated once already, in the context the search started in (`trace_to`
-    /// set it). None when it does not give them back.
-    fn rerun(&self, ids: &[usize]) -> Option<Vec<StateRef>> {
-        let last = ids.iter().copied().filter(|&i| i < self.base).max()?;
-        let mut ck = Checker::new(self.model, CheckOptions { check_deadlock: self.opts.check_deadlock, record_graph: false, par: None });
-        ck.keep = true;
-        ck.stop_at = last + 1;
-        ck.start = self.start.clone();
-        ck.t_start = self.ev.host.borrow().now_ms();
-        ck.explore(&mut NoEvents);
-        ids.iter()
-            .map(|&i| {
-                if i >= self.base {
-                    return Some(self.state_at(i));
-                }
-                let s = (i < ck.count()).then(|| ck.state_at(i))?;
-                self.is_state(i, &s).then_some(s)
-            })
-            .collect()
-    }
-    /// Whether `t` is state `id` as the search found it: its fingerprint, taken at the state's level as the
-    /// search took it, has that id, and so does its full fingerprint when the fingerprint set tells states
-    /// apart by VIEW or symmetry only.
-    fn is_state(&self, id: usize, t: &StateRef) -> bool {
-        self.ev.stats.level.set(self.level_of(id) as i64);
-        matches!(self.fingerprint(t), Ok(fp) if self.fps.get(fp) == Some(id as u32))
-            && (!self.tracks_full() || self.full.get(id).is_some_and(|&f| f != 0 && self.rep_fingerprint(t) == Some(f)))
+        Some(ids.into_iter().map(|i| TraceStep { state: self.state_at(i), action: usize::try_from(self.act[i]).ok(), id: i as i64 }).collect())
     }
 
     /// Whether initial state `s` is in the model: the constraints, at level 1. The level stays 1, at which
@@ -1211,20 +1069,13 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// The initial states as the search enumerates them: before any state has a level (TLCGet("level")
-    /// is 0).
-    fn search_init(&self) -> R<Vec<StateRef>> {
-        self.ev.stats.level.set(0);
-        self.enumerate_init()
-    }
-
     // Enumerate initial states.
     fn compute_init(&mut self, #[allow(unused_variables)] events: &mut dyn Events) -> Option<CheckResult> {
         let m = self.model;
         if m.inits.is_empty() {
             return None;
         }
-        let found = match self.search_init() {
+        let found = match self.enumerate_init() {
             Ok(f) => f,
             Err(e) => {
                 return Some(match *e {
@@ -1259,7 +1110,6 @@ impl<'a> Checker<'a> {
                     if unseen {
                         self.note_level(1);
                         self.hold(&s);
-                        self.note_full_of(&s);
                         self.parent.push(NO_PARENT);
                         self.act.push(-1);
                         self.inits.push(nid as u32);
@@ -1420,8 +1270,9 @@ impl<'a> Checker<'a> {
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let host = self.ev.host.borrow().clone();
         *self.ev.host.borrow_mut() = Rc::new(crate::host::Watched(host.clone()));
-        let r = self.search(events);
+        let mut r = self.search(events);
         *self.ev.host.borrow_mut() = host;
+        r.trace_dropped = r.trace.is_none() && self.trace_lost.get();
         #[cfg(feature = "memstats")]
         self.mem_report("search-end");
         #[cfg(not(target_arch = "wasm32"))]
@@ -1452,12 +1303,6 @@ impl<'a> Checker<'a> {
         if let Some(r) = self.check_assumptions() {
             return r;
         }
-        self.start = Some(EvContext::save(self.ev));
-        self.explore(events)
-    }
-
-    /// The search after ASSUME; also the new search of `rerun`, which does not evaluate ASSUME again.
-    fn explore(&mut self, events: &mut dyn Events) -> CheckResult {
         let m = self.model;
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::prepare(self);
@@ -1487,7 +1332,7 @@ impl<'a> Checker<'a> {
         }
         #[cfg(feature = "memstats")]
         let mut last_lvl = 0u32;
-        while self.head < self.count() && self.count() < self.stop_at && !ev.stats.stop_requested.get() {
+        while self.head < self.count() && !ev.stats.stop_requested.get() {
             self.release();
             let sid = self.head;
             #[cfg(feature = "memstats")]
@@ -1565,7 +1410,6 @@ impl<'a> Checker<'a> {
                                 id = nid as i64;
                                 self.note_level(lvl + 1);
                                 self.hold(&t);
-                                self.note_full_of(&t);
                                 self.parent.push(sid as u32);
                                 self.act.push(ai as i32);
                                 if record {
@@ -1654,6 +1498,8 @@ impl<'a> Checker<'a> {
                 return r;
             }
             if sid & 1023 == 0 {
+                #[cfg(not(target_arch = "wasm32"))]
+                over_memory_cap();
                 let now = ev.host.borrow().now_ms();
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;

@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 /// `-frontier-mb N`: the memory budget of the serialized states in bytes (usize::MAX = not set).
 pub static BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// A budget no search reaches: every state is held as a value (see `cli::exact_run`).
+pub const UNLIMITED: usize = usize::MAX - 1;
 
 /// A quarter of the memory available to this process (the smaller of what the system has available
 /// and what its cgroup still allows), unless `-frontier-mb` says otherwise.
@@ -24,7 +26,7 @@ fn budget() -> usize {
         b => b,
     }
 }
-fn available() -> Option<usize> {
+pub(crate) fn available() -> Option<usize> {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     let num = |s: Option<String>| s.and_then(|t| t.trim().parse::<usize>().ok());
     let meminfo = read("/proc/meminfo")?;

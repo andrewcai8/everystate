@@ -523,8 +523,6 @@ struct ChunkOut {
     src: Vec<(u64, u32)>,
     ent: Vec<Ent>,
     bytes: Vec<u8>,
-    /// the full fingerprint of each CAND entry's state, in order (`Flags::full`)
-    full: Vec<u64>,
 }
 struct Job {
     /// the states are the candidates for initial states, not a level
@@ -556,8 +554,6 @@ struct Flags {
     record: bool,
     /// ... and the successor states themselves (liveness under VIEW or SYMMETRY)
     keep_states: bool,
-    /// a new state carries its full fingerprint (`Checker::full`)
-    full: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -647,15 +643,15 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     break;
                 }
                 let end = (start + job.chunk).min(n);
-                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], full: vec![] };
+                let mut out = ChunkOut { start, done: 0, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let sb = job.frontier.get(job.lo + i);
                     let s = de.state(sb, nvars);
-                    let mark = (out.ent.len(), out.bytes.len(), out.full.len());
-                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out, flags) } else { expand(&ck, &s, sb, job.lvl, &fps, &mut local, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
+                    let mark = (out.ent.len(), out.bytes.len());
+                    let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, &fps, &mut local, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
                     // an order-dependent operator decides, whatever else happened to the evaluation
                     if let Some(what) = take_impure() {
                         event = Some(Event::Fallback(format!("the specification uses {}", what)));
@@ -663,7 +659,6 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     if let Some(e) = event {
                         out.ent.truncate(mark.0);
                         out.bytes.truncate(mark.1);
-                        out.full.truncate(mark.2);
                         ck.ev.extra_generated.set(0);
                         job.stop.fetch_min(i, Ordering::Relaxed);
                         out.event = Some(e);
@@ -778,9 +773,6 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                     return Some(Event::Fallback(UNSENDABLE.into()));
                 }
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
-                if kind == CAND && flags.full {
-                    out.full.push(ck.rep_fingerprint(t).unwrap_or(0));
-                }
             }
         }
         if unseen {
@@ -806,7 +798,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
 
 /// The same for a candidate initial state: constraints, fingerprint, invariants and implied initial
 /// predicates, as in `Checker::compute_init`.
-fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut, flags: Flags) -> Option<Event> {
+fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut) -> Option<Event> {
     let m = ck.model;
     let fp: R<Option<u64>> = (|| {
         if !ck.init_in_model(s)? {
@@ -824,9 +816,6 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
         if unseen {
             // the merge takes the state itself from the level
             out.ent.push(Ent { fp, act: 0, kind: CAND, len: 0 });
-            if flags.full {
-                out.full.push(ck.rep_fingerprint(s).unwrap_or(0));
-            }
         }
     }
     if unseen {
@@ -984,6 +973,10 @@ pub fn finish(ck: &mut Checker) {
 }
 
 impl Par {
+    /// Whether the workers have searched any state.
+    pub(crate) fn used(&self) -> bool {
+        self.stats.1 > 0
+    }
     /// From here on the search is sequential.
     fn give_up(&mut self, events: &mut dyn Events, why: &str) {
         self.off = true;
@@ -1014,7 +1007,7 @@ impl Par {
             return false;
         }
         if self.engine.is_none() {
-            let flags = Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some(), full: ck.tracks_full() };
+            let flags = Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.succ_state.is_some() };
             match Engine::start(&self.cfg, flags) {
                 Ok(e) => self.engine = Some(e),
                 Err(why) => {
@@ -1086,9 +1079,6 @@ impl Par {
                 ei += 1;
                 let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
-                    if let Some(&full) = c.full.get(ei - 1) {
-                        ck.note_full(full);
-                    }
                     ck.note_level(1);
                     ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
@@ -1166,7 +1156,7 @@ impl Par {
             }
             assert_eq!(c.start, pos, "parallel search: a part of the level is missing");
             let upto = c.done.min(p - c.start);
-            let (mut ei, mut boff, mut fi) = (0, 0, 0);
+            let (mut ei, mut boff) = (0, 0);
             for k in 0..upto {
                 let sid = at + c.start + k;
                 let (generated, entries) = c.src[k];
@@ -1180,12 +1170,8 @@ impl Par {
                     let id = match e.kind {
                         CAND => {
                             let nid = ck.count() as u32;
-                            fi += 1;
                             match ck.fps.put(e.fp, nid) {
                                 None => {
-                                    if let Some(&full) = c.full.get(fi - 1) {
-                                        ck.note_full(full);
-                                    }
                                     ck.note_level(lvl + 1);
                                     ck.states.push_back(ck.empty.clone());
                                     ck.parent.push(sid as u32);

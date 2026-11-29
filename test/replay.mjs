@@ -1,14 +1,15 @@
 // Traces of states that are no longer held, against everystate 0.4.1, which held every state: for each
 // case in test/replay/ the whole output (verdict, counts, every trace state and action, exit status) must
-// be the one 0.4.1 printed, in <Case>.out, apart from times, the worker count and the clock. Each case runs
-// with one worker, with every state serialized and spilled (-frontier-mb 0), with 3 workers on every level,
-// with the trace taken from a new search instead of the replay (EVERYSTATE_REBUILD=rerun), and with 3
-// workers and with the new search each with every state spilled.
+// be the one 0.4.1 printed with one worker, in <Case>.out, apart from times, the worker count and the
+// clock. Each case runs with one worker, with every state serialized and spilled (-frontier-mb 0), with 3
+// workers on every level, and with 3 workers and every state spilled. A behaviour some of whose states
+// were dropped, or that workers found, is printed from a new search with one worker (`cli::exact_run`),
+// so with workers too it is what 0.4.1 printed with one worker.
 //
 // What a case leaves in side.log (a command it ran, say) is part of its output. A case with a
 // <Case>.limit file runs, on Linux, with that many KB of address space: what 0.4.1 never builds must not
 // be built. A case with a <Case>.timeout file is stopped after that many seconds: what 0.4.1 never walks
-// through must not be walked through.
+// through must not be walked through. A case with a <Case>.env file (JSON) runs with that environment.
 //
 // usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
@@ -29,9 +30,7 @@ const runs = [
   ['1 worker', [], {}],
   ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
   ['3 workers', ['-workers', '3'], par],
-  ['rerun', [], { EVERYSTATE_REBUILD: 'rerun' }],
   ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
-  ['rerun -frontier-mb 0', ['-frontier-mb', '0'], { EVERYSTATE_REBUILD: 'rerun' }],
 ];
 // the case's own directory, so that a module it instantiates and the file it reads are found
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-test-'));
@@ -49,7 +48,9 @@ function run(name, flags, env) {
     : [bin, argv];
   const timeout = path.join(cases, `${name}.timeout`);
   const seconds = fs.existsSync(timeout) ? Number(fs.readFileSync(timeout, 'utf8')) : 120;
-  const r = spawnSync(cmd, cmdArgs, { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: seconds * 1000, maxBuffer: 1 << 28 });
+  const own = path.join(cases, `${name}.env`);
+  const caseEnv = fs.existsSync(own) ? JSON.parse(fs.readFileSync(own, 'utf8')) : {};
+  const r = spawnSync(cmd, cmdArgs, { cwd: dir, encoding: 'utf8', env: { ...process.env, ...caseEnv, ...env }, timeout: seconds * 1000, maxBuffer: 1 << 28 });
   const side = path.join(dir, 'side.log');
   const effects = fs.existsSync(side) ? `side.log:\n${fs.readFileSync(side, 'utf8')}` : '';
   return norm((r.stdout ?? '') + (r.stderr ?? '')) + `exit ${r.status ?? r.signal}\n` + effects;

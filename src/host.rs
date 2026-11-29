@@ -51,7 +51,8 @@ pub type HostRef = Rc<dyn Host>;
 
 /// The host of the search: what the specification reads from files may change while the search runs (by
 /// its own writes or anyone else's), and a file written or a command run is an effect, so each makes what
-/// it evaluates depend on the order of exploration (see `intern::order_dependent`).
+/// it evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
+/// happen again in a second run (`intern::unrepeatable`).
 pub struct Watched(pub HostRef);
 impl Host for Watched {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
@@ -60,10 +61,12 @@ impl Host for Watched {
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         crate::intern::note_order_dependent();
+        crate::intern::note_unrepeatable();
         self.0.write_file(path, data)
     }
     fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
         crate::intern::note_order_dependent();
+        crate::intern::note_unrepeatable();
         self.0.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
@@ -75,6 +78,7 @@ impl Host for Watched {
     }
     fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
         crate::intern::note_order_dependent();
+        crate::intern::note_unrepeatable();
         self.0.exec(command, env)
     }
     fn print(&self, s: &str) {
@@ -88,35 +92,41 @@ impl Host for Watched {
     }
 }
 
-/// The host while a trace is rebuilt: the steps were taken once, so what they print or write is not
-/// printed or written again, and a command they run is not run again (a step that runs one is never
-/// taken again: running it made the search keep every state from there on).
-pub struct Muted(pub HostRef);
-impl Host for Muted {
+/// A host that prints nothing until it is opened: the new search of `cli::exact_run` prints only its
+/// report, since the first search has printed the rest.
+pub struct Gate {
+    pub inner: HostRef,
+    pub open: std::cell::Cell<bool>,
+}
+impl Host for Gate {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.0.read_file(path)
+        self.inner.read_file(path)
     }
-    fn write_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
-        Ok(())
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
     }
-    fn append_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
-        Ok(())
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
-        self.0.exists(path)
+        self.inner.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {
-        self.0.env()
+        self.inner.env()
     }
-    fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
-        Err("a command is not run again while a behavior is rebuilt".into())
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
     }
-    fn print(&self, _: &str) {}
+    fn print(&self, s: &str) {
+        if self.open.get() {
+            self.inner.print(s)
+        }
+    }
     fn now_ms(&self) -> f64 {
-        self.0.now_ms()
+        self.inner.now_ms()
     }
     fn cwd(&self) -> String {
-        self.0.cwd()
+        self.inner.cwd()
     }
 }
 

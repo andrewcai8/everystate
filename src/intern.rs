@@ -150,6 +150,15 @@ pub fn note_order_dependent() {
 pub fn clear_order_dependent() {
     ORDER_DEPENDENT.with(|c| c.set(false));
 }
+/// Set once the run has done something that a second run of the specification would do again or could
+/// not do the same way: run a command, write a file, read the clock (see `cli::exact_run`).
+static UNREPEATABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn note_unrepeatable() {
+    UNREPEATABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn unrepeatable() -> bool {
+    UNREPEATABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// The first reason recorded by `worker_impure` on this thread since the last call.
 pub fn take_impure() -> Option<&'static str> {
     IMPURE.with(|c| c.take())
