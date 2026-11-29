@@ -2,14 +2,17 @@
 // case in test/replay/ the whole output (verdict, counts, every trace state and action, exit status) must
 // be the one 0.4.1 printed, in <Case>.out, apart from times, the worker count and the clock. Each case runs
 // with one worker, with every state serialized and spilled (-frontier-mb 0), with 3 workers on every level,
-// and with the trace taken from a new search instead of the replay (EVERYSTATE_REBUILD=rerun).
+// with the trace taken from a new search instead of the replay (EVERYSTATE_REBUILD=rerun), and with 3
+// workers and with the new search each with every state spilled.
 //
 // What a case leaves in side.log (a command it ran, say) is part of its output. A case with a
 // <Case>.limit file runs, on Linux, with that many KB of address space: what 0.4.1 never builds must not
-// be built.
+// be built. A case with a <Case>.timeout file is stopped after that many seconds: what 0.4.1 never walks
+// through must not be walked through.
 //
-// usage: node test/replay.mjs [--bin path/to/everystate] [--update]
+// usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
+//   --case runs (or writes) only the cases named.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,11 +23,15 @@ const here = import.meta.dirname;
 const bin = path.resolve(opt('--bin', process.env.EVERYSTATE_CMD ?? path.resolve(here, '../target/release/everystate')));
 const update = args.includes('--update');
 const cases = path.join(here, 'replay');
+const only = args.flatMap((a, i) => (a === '--case' ? [args[i + 1]] : []));
+const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
 const runs = [
   ['1 worker', [], {}],
   ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
-  ['3 workers', ['-workers', '3'], { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' }],
+  ['3 workers', ['-workers', '3'], par],
   ['rerun', [], { EVERYSTATE_REBUILD: 'rerun' }],
+  ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
+  ['rerun -frontier-mb 0', ['-frontier-mb', '0'], { EVERYSTATE_REBUILD: 'rerun' }],
 ];
 // the case's own directory, so that a module it instantiates and the file it reads are found
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-test-'));
@@ -40,13 +47,15 @@ function run(name, flags, env) {
   const [cmd, cmdArgs] = fs.existsSync(limit) && process.platform === 'linux'
     ? ['sh', ['-c', `ulimit -v ${Number(fs.readFileSync(limit, 'utf8'))} && exec "$0" "$@"`, bin, ...argv]]
     : [bin, argv];
-  const r = spawnSync(cmd, cmdArgs, { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 120000, maxBuffer: 1 << 28 });
+  const timeout = path.join(cases, `${name}.timeout`);
+  const seconds = fs.existsSync(timeout) ? Number(fs.readFileSync(timeout, 'utf8')) : 120;
+  const r = spawnSync(cmd, cmdArgs, { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: seconds * 1000, maxBuffer: 1 << 28 });
   const side = path.join(dir, 'side.log');
   const effects = fs.existsSync(side) ? `side.log:\n${fs.readFileSync(side, 'utf8')}` : '';
   return norm((r.stdout ?? '') + (r.stderr ?? '')) + `exit ${r.status ?? r.signal}\n` + effects;
 }
 let failed = 0;
-for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f => f.slice(0, -4)).sort()) {
+for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f => f.slice(0, -4)).filter(n => !only.length || only.includes(n)).sort()) {
   const expected = path.join(cases, `${name}.out`);
   if (update) {
     fs.writeFileSync(expected, run(name, [], {}));
