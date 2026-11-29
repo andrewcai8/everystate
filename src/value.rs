@@ -271,9 +271,13 @@ impl SetV {
                 }
                 Ok(true)
             }
+            // A value of another kind is an error, as in TLC (SetOfRcdsValue, SetOfTuplesValue): a
+            // difference tests its sides, and must fail where TLC's does.
             SetK::RecSet(names, sets) => {
                 let r = match v {
                     Value::Record(r) if r.names.len() == names.len() => r,
+                    Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Set(_) => return eval_err(format!("Attempted to check if non-record\n{}\nis in the set of records:\n{}", fmt(v), fmt_set(self))),
+                    Value::Tuple(t) if !t.is_empty() => return eval_err(format!("Attempted to check if non-record\n{}\nis in the set of records:\n{}", fmt(v), fmt_set(self))),
                     _ => return Ok(false),
                 };
                 for i in 0..names.len() {
@@ -286,6 +290,7 @@ impl SetV {
             SetK::Cross(sets) => {
                 let t = match v {
                     Value::Tuple(t) if t.len() == sets.len() => t,
+                    Value::Int(_) | Value::Bool(_) | Value::Set(_) | Value::Record(_) => return eval_err(format!("Attempted to check if non-tuple\n{}\nis in the set of tuples:\n{}", fmt(v), fmt_set(self))),
                     _ => return Ok(false),
                 };
                 for i in 0..sets.len() {
@@ -298,6 +303,7 @@ impl SetV {
             SetK::Seq(base) => {
                 let t = match v {
                     Value::Tuple(t) => t,
+                    Value::Int(_) | Value::Bool(_) | Value::Set(_) | Value::Record(_) => return eval_err(format!("Attempted to check if the value:\n{}\nis an element of {}.", fmt(v), fmt_set(self))),
                     _ => return Ok(false),
                 };
                 for x in t.iter() {
