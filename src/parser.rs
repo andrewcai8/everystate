@@ -37,11 +37,20 @@ fn prefix(op: &str) -> Option<(i32, i32)> {
     Some(match op {
         "~" => (4, 4),
         "[]" | "<>" | "ENABLED" | "UNCHANGED" => (4, 15),
-        "SUBSET" | "UNION" => (8, 8),
-        "DOMAIN" => (9, 9),
+        // SANY's table (tla2sany Configuration): these three span 10..13, not the 8 and 9 of the TLA+ book
+        "SUBSET" | "UNION" | "DOMAIN" => (10, 13),
         "-" => (12, 12),
         _ => return None,
     })
+}
+/// SANY declares each infix operator Left or None associative (tla2sany Configuration). Two uses of one
+/// Left operator chain; any other pair of infix operators whose precedence ranges overlap is a conflict.
+fn assoc_left(op: &str) -> bool {
+    matches!(
+        op,
+        "*" | "-" | "+" | "/\\" | "\\/" | "\\cdot" | "\\X" | "\\cap" | "\\cup" | "|" | "||" | "&&" | "&" | "$$" | "$" | "??" | "%%" | "##" | "++" | "--" | "**"
+            | "@@" | "\\oplus" | "\\ominus" | "\\odot" | "\\otimes" | "\\uplus" | "\\sqcap" | "\\sqcup" | "\\star" | "\\o" | "\\bigcirc" | "\\bullet"
+    )
 }
 fn postfix(op: &str) -> bool {
     matches!(op, "'" | "^+" | "^*" | "^#")
@@ -676,6 +685,8 @@ impl Parser {
 
     fn parse_bin(&mut self, min_prec: i32) -> R<Node> {
         let mut left = self.parse_prefix()?;
+        // The infix operator this frame applied last: SANY's operator stack holds it when the next one arrives.
+        let mut top: Option<Tok> = None;
         loop {
             let t = self.peek().clone();
             if t.t != T::Op {
@@ -685,11 +696,18 @@ impl Parser {
                 Some(i) => i,
                 None => break,
             };
+            if let Some(p) = &top {
+                let pi = infix(&p.v).unwrap();
+                if info.0 <= pi.1 && info.1 >= pi.0 && !(p.v == t.v && assoc_left(&t.v)) {
+                    return Err(self.conflict(p, &t.v));
+                }
+            }
             if info.0 < min_prec {
                 break;
             }
             self.next()?;
             let op = &*t.v;
+            top = Some(t.clone());
             // SANY's second conflict rule: unary minus (12-12) as the right operand of an infix operator
             // that binds tighter (`a * -b`, `2 ^ -x`, `s \o -t`).  Other prefix operators are accepted there.
             if info.0 > 12 && self.isop("-") {
@@ -730,6 +748,19 @@ impl Parser {
             }
         }
         Ok(left)
+    }
+
+    fn conflict(&self, a: &Tok, b: &str) -> Box<Fail> {
+        let nt = self.peek();
+        Box::new(Fail::Tla(TlaError {
+            msg: format!(
+                "***Parse Error***\n  Precedence conflict between ops {} in block line {}, col {} to line {}, col {} of module {} and {}.",
+                a.v, a.line, a.col, a.line, a.ec, self.module, b
+            ),
+            loc: Some([a.line, a.col, nt.line, nt.ec]),
+            module: Some(self.module.clone()),
+            kind: "parse",
+        }))
     }
 
     fn parse_prefix(&mut self) -> R<Node> {
