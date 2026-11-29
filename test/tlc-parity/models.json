@@ -1,0 +1,30 @@
+{
+ "StrSet": {
+  "es": "tlc",
+  "tlc": "ok 32"
+ },
+ "StrSetBad": {
+  "es": "tlc",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedLit": {
+  "es": "error",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedCard": {
+  "es": "error",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedMiss": {
+  "es": "error",
+  "tlc": "invariant NoBad trace 0"
+ },
+ "MixedVar": {
+  "es": "error",
+  "tlc": "error"
+ },
+ "MixedEq": {
+  "es": "error",
+  "tlc": "ok 2"
+ }
+}

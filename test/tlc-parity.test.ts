@@ -2,6 +2,9 @@
 // reads a prefix operator inside a chain of infix operators, and which comparisons of values of different
 // kinds TLC evaluates and which it rejects. The expected verdicts live in test/tlc-parity/*.json and were
 // recorded from the jar by scripts/tlc-parity.mjs, so this test needs no Java.
+//
+// The rule: everystate may refuse what TLC evaluates (its user then falls back to TLC), but it never answers
+// where TLC refuses, since that answer can let a model pass that TLC rejects.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -38,10 +41,33 @@ async function pool<T, R>(jobs: T[], width: number, fn: (job: T, dir: string) =>
   return out;
 }
 
+interface ValueFixture {
+  spec: string; // the module, with EXPR for the expression
+  cfg: string;
+  values: Record<string, string>;
+  exprs: Record<string, string>; // A and B are the operands
+  tlc: Record<string, string>; // "expr|A|B" -> printed result, or "error"
+  esRejects: string[]; // where TLC answers and everystate fails
+}
+
+const fx: ValueFixture = load('values.json');
+
+// What `PrintT(<<"R", expr>>)` prints, or "error" when the assumption cannot be evaluated.
+async function printed(expr: string, dir: string): Promise<string> {
+  fs.writeFileSync(path.join(dir, 'Q.tla'), fx.spec.replace('EXPR', () => expr));
+  fs.writeFileSync(path.join(dir, 'Q.cfg'), fx.cfg);
+  const out = await run(dir, ['-workers', '1', '-nowarning', '-deadlock', '-metadir', path.join(dir, 'm'), 'Q']);
+  const m = /^<<"R", (.*)>>$/m.exec(out);
+  if (m) return m[1];
+  assert.match(out, /^Error: Evaluating assumption/m, `no verdict for ${expr}:\n${out}`);
+  return 'error';
+}
+
 // ---- precedence: SANY's operator stack ----
 
-// `Test == <expr>` parses, or SANY (and now everystate) stops with "Precedence conflict between ops".
-// Operators the spec leaves undefined, and constructs SANY's later passes reject, say nothing about parsing.
+// `Test == <expr>` parses, or SANY (and everystate) stops with "Precedence conflict between ops". A semantic
+// error, such as an operator the spec leaves undefined, says nothing about parsing; any other parse error is a
+// difference from SANY.
 test('precedence: prefix and infix operators nest as SANY nests them', async () => {
   const expected: Record<string, 'ok' | 'conflict'> = load('precedence.json');
   const exprs = Object.keys(expected);
@@ -51,10 +77,19 @@ test('precedence: prefix and infix operators nest as SANY nests them', async () 
       `---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\na == 1\nb == 2\nc == 3\nTest == ${expr}\nInit == x = 1\nNext == x' = x\n====\n`,
     );
     fs.writeFileSync(path.join(dir, 'P.cfg'), 'INIT Init\nNEXT Next\n');
-    return /Precedence conflict/.test(await run(dir, ['-deadlock', '-metadir', path.join(dir, 'm'), 'P'])) ? 'conflict' : 'ok';
+    const out = JSON.parse(await run(dir, ['-json', '-deadlock', '-metadir', path.join(dir, 'm'), 'P']));
+    if (out.kind !== 'parse') return 'ok';
+    return /Precedence conflict/.test(out.message) ? 'conflict' : `parse error (${out.message})`;
   });
-  const wrong = exprs.filter((e, i) => got[i] !== expected[e]).map((e) => `${e}: SANY ${expected[e]}, everystate ${got[exprs.indexOf(e)]}`);
+  const wrong = exprs.flatMap((e, i) => (got[i] === expected[e] ? [] : [`${e}: SANY ${expected[e]}, everystate ${got[i]}`]));
   assert.deepEqual(wrong, []);
+});
+
+test('precedence: expressions without a conflict group as in TLC and evaluate to its value', async () => {
+  const expected: Record<string, string> = load('grouping.json');
+  const exprs = Object.keys(expected);
+  const got = await pool(exprs, 4, printed);
+  assert.deepEqual(Object.fromEntries(exprs.map((e, i) => [e, got[i]])), expected);
 });
 
 test('precedence: the case the connector-frames model needs', async () => {
@@ -68,53 +103,47 @@ test('precedence: the case the connector-frames model needs', async () => {
 
 // ---- values of different kinds ----
 
-interface ValueFixture {
-  values: Record<string, string>;
-  exprs: Record<string, string>;
-  tlc: Record<string, string>; // "expr|A|B" -> printed result, or "error"
-  esAccepts: string[]; // where TLC fails and everystate still answers
-}
-
-const fx: ValueFixture = load('values.json');
-
-function valueSpec(expr: string) {
-  return `---- MODULE Q ----\nEXTENDS Naturals, FiniteSets, TLC\nCONSTANTS m, mt, mt2\nVARIABLE x\nASSUME PrintT(<<"R", ${expr}>>)\nInit == x = 0\nNext == UNCHANGED x\n====\n`;
-}
-
-test('values: every comparison TLC evaluates gives its answer, and one it rejects stays rejected', async () => {
+test('values: no comparison TLC rejects gets an answer, and one TLC evaluates gets its answer or a listed error', async () => {
   const keys = Object.keys(fx.tlc);
-  const got = await pool(keys, 8, async (key, dir) => {
+  const got = await pool(keys, 8, (key, dir) => {
     const [e, a, b] = key.split('|');
-    const expr = fx.exprs[e].replaceAll('A', `(${fx.values[a]})`).replaceAll('B', `(${fx.values[b]})`);
-    fs.writeFileSync(path.join(dir, 'Q.tla'), valueSpec(expr));
-    fs.writeFileSync(path.join(dir, 'Q.cfg'), 'INIT Init\nNEXT Next\nCONSTANTS m = m\n mt = a_x\n mt2 = b_y\n');
-    const out = await run(dir, ['-workers', '1', '-nowarning', '-deadlock', '-metadir', path.join(dir, 'm'), 'Q']);
-    const m = /^<<"R", (.*)>>$/m.exec(out);
-    return m ? m[1] : 'error';
+    return printed(fx.exprs[e].replace(/\b[AB]\b/g, (t) => `(${fx.values[t === 'A' ? a : b]})`), dir);
   });
-  const accepts = new Set(fx.esAccepts);
+  const rejects = new Set(fx.esRejects);
+  const accepted: string[] = [];
   const wrong: string[] = [];
   keys.forEach((key, i) => {
     const want = fx.tlc[key];
-    if (want !== 'error') {
-      if (got[i] !== want) wrong.push(`${key}: TLC ${want}, everystate ${got[i]}`);
-    } else if (accepts.has(key)) {
-      if (got[i] === 'error') wrong.push(`${key}: listed in esAccepts but now an error as in TLC; drop it from the list`);
-    } else if (got[i] !== 'error') {
-      wrong.push(`${key}: TLC rejects it, everystate answers ${got[i]}`);
+    if (want === 'error') {
+      if (got[i] !== 'error') accepted.push(`${key}: TLC rejects it, everystate answers ${got[i]}`);
+    } else if (got[i] === 'error') {
+      if (!rejects.has(key)) wrong.push(`${key}: TLC answers ${want}, everystate fails; list it in esRejects or fix it`);
+    } else if (got[i] !== want) {
+      wrong.push(`${key}: TLC ${want}, everystate ${got[i]}`);
+    } else if (rejects.has(key)) {
+      wrong.push(`${key}: listed in esRejects but answered as TLC does; drop it from the list`);
     }
   });
+  assert.deepEqual(accepted, []);
   assert.deepEqual(wrong, []);
 });
 
-test('values: a string met by a tuple is the tuple of its characters, tuple first', async () => {
-  const dir = path.join(scratch, 'mixed');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(path.resolve(here, '../repro/MixedEq.tla'), path.join(dir, 'MixedEq.tla'));
-  fs.writeFileSync(path.join(dir, 'MixedEq.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Ok\n');
-  const out = await run(dir, ['-deadlock', '-metadir', path.join(dir, 'm'), 'MixedEq']);
-  assert.match(out, /2 distinct states found/);
-  assert.match(out, /No error has been found/);
+// Whole model runs: TLC's verdict with its state count or trace length, or an evaluation error where the model
+// relies on TLC 1.7.4 reading a string beside a tuple as the tuple of its characters (gone in TLC 1.8).
+test('values: whole models give TLC\'s verdict, or are refused where one set mixes strings and tuples', async () => {
+  const models: Record<string, { tlc: string; es: 'tlc' | 'error' }> = load('models.json');
+  const names = Object.keys(models);
+  const got = await pool(names, 4, async (name, dir) => {
+    for (const ext of ['tla', 'cfg']) fs.copyFileSync(path.join(fixtures, 'models', `${name}.${ext}`), path.join(dir, `${name}.${ext}`));
+    const out = await run(dir, ['-workers', '1', '-deadlock', '-metadir', path.join(dir, 'm'), name]);
+    const states = /(\d+) distinct states found/.exec(out)?.[1];
+    if (/No error has been found/.test(out)) return `ok ${states}`;
+    const inv = /Invariant (\S+) is violated/.exec(out);
+    if (inv) return `invariant ${inv[1]} trace ${(out.match(/^State \d+: /gm) ?? []).length}`;
+    return /Parsing or semantic analysis failed/.test(out) ? 'parse error' : /^Error:/m.test(out) ? 'error' : 'unknown';
+  });
+  const want = Object.fromEntries(names.map((n) => [n, models[n].es === 'tlc' ? models[n].tlc : 'error']));
+  assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, got[i]])), want);
 });
 
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
