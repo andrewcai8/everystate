@@ -969,8 +969,7 @@ pub fn level(ck: &mut Checker, events: &mut dyn Events) -> bool {
     r
 }
 
-/// Called when the search is over: the workers leave, and the states are rebuilt when the caller will
-/// read them all (`-dump`, liveness).
+/// Called when the search is over: the workers leave.
 pub fn finish(ck: &mut Checker) {
     if let Some(mut par) = ck.par.take() {
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
@@ -985,20 +984,6 @@ pub fn finish(ck: &mut Checker) {
         par.engine = None;
         ck.par = Some(par);
     }
-    if ck.opts.record_graph {
-        materialize(ck);
-    }
-}
-
-/// Rebuilds the states that are held in serialized form only.
-fn materialize(ck: &mut Checker) {
-    for i in ck.base..ck.count() {
-        let k = i - ck.base;
-        if Rc::ptr_eq(&ck.states[k], &ck.empty) {
-            ck.states[k] = ck.queue.get(i, ck.model.vars.len());
-        }
-    }
-    ck.queue = Default::default();
 }
 
 impl Par {

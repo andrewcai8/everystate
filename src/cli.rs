@@ -909,7 +909,7 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
 }
 
 fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> Result<(), String> {
-    let states = &checker.states;
+    let states: Vec<StateRef> = (0..checker.count()).map(|i| checker.state_at(i)).collect();
     if !dump.dot {
         let mut out = String::new();
         for (i, s) in states.iter().enumerate() {
@@ -921,7 +921,7 @@ fn write_dump(model: &Model, checker: &Checker, dump: &Dump, host: &HostRef) -> 
     let labels = dump.opts.contains("actionlabels");
     let esc = |s: &str| -> String { s.replace('\\', "\\\\").replace('"', "\\\"").trim().replace('\n', "\\n") };
     let mut ids: Vec<String> = Vec::with_capacity(states.len());
-    for s in states {
+    for s in &states {
         ids.push((crate::tshash::fingerprint(checker, s).map_err(|_| "cannot fingerprint a state".to_string())?).to_string());
     }
     let mut lines: Vec<String> = vec!["strict digraph DiskGraph {".into(), "nodesep=0.35;".into(), "subgraph cluster_graph {".into(), "color=\"white\";".into()];
