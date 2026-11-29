@@ -437,6 +437,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         if with_states {
             self.e_state = Some(e_state);
         }
+        #[cfg(feature = "memstats")]
+        eprintln!("mem build-graph states={} edges={} live={:.1}MB peak={:.1}MB", s_count, self.e_to.len(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
     }
 
     fn eval_atom(&self, id: usize, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
@@ -842,6 +844,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
             n += 1;
         }
         let n_count = n_state.len();
+        #[cfg(feature = "memstats")]
+        eprintln!("mem product parts={} nodes={} edges={} live={:.1}MB peak={:.1}MB", p_count, n_count, adj.iter().map(|v| v.len()).sum::<usize>(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
         // group PEMs by their EA constraints
         let mut by_ea: Vec<(String, Vec<usize>)> = vec![];
         for (pi, pem) in pems.iter().enumerate() {
@@ -1252,6 +1256,8 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
         if result.status == "ok" {
             events.liveness("end", branches, checker.depth, checker.generated, checker.states.len() as u64);
         }
+        #[cfg(feature = "memstats")]
+        checker.mem_report("after-liveness");
     }
     if result.status == "ok" {
         if let Some(r) = check_postconditions(model, &checker) {

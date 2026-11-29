@@ -3,8 +3,12 @@
 use everystate::host::NativeHost;
 use std::rc::Rc;
 
+#[cfg(not(feature = "memstats"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(feature = "memstats")]
+#[global_allocator]
+static GLOBAL: everystate::memstats::Counting = everystate::memstats::Counting;
 
 fn main() {
     let mut argv: Vec<String> = std::env::args().collect();

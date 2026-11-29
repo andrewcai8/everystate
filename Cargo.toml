@@ -33,3 +33,7 @@ debug = false
 inherits = "release"
 debug = true
 lto = "thin"
+
+[features]
+# counts live heap bytes and prints where they go at every level (EVERYSTATE_MEM_STATS=1); measurement only
+memstats = []

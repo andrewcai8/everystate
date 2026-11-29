@@ -1012,6 +1012,10 @@ pub fn finish(ck: &mut Checker) {
 }
 
 impl Par {
+    #[cfg(feature = "memstats")]
+    pub fn store_bytes(&self) -> usize {
+        self.store.iter().map(|b| b.bytes.capacity() + b.offs.capacity() * 8).sum()
+    }
     /// State `i`, which the parallel search found.
     pub fn load(&self, i: usize, nvars: usize) -> StateRef {
         let k = self.store.partition_point(|b| b.base <= i) - 1;
