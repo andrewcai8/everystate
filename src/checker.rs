@@ -384,29 +384,6 @@ pub struct Checker<'a> {
 
 pub const NO_PARENT: u32 = u32::MAX;
 
-/// The resident memory at which the process stops (`cli::exact_run`), in bytes; 0 = none.
-#[cfg(not(target_arch = "wasm32"))]
-pub static MEMORY_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Gives up the new search (`cli::exact_give_up`) once its resident memory passes `MEMORY_CAP`, or once
-/// it has run for its time limit.
-#[cfg(not(target_arch = "wasm32"))]
-fn over_limits(now: f64) {
-    let cap = MEMORY_CAP.load(std::sync::atomic::Ordering::Relaxed);
-    if cap == 0 {
-        return;
-    }
-    // the second field of statm: resident pages
-    let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|t| t.split_whitespace().nth(1).and_then(|x| x.parse::<usize>().ok()));
-    if pages.is_some_and(|p| p.saturating_mul(4096) > cap) {
-        crate::cli::exact_give_up("a new search to print it needs more memory than is available");
-    }
-    if crate::cli::exact_deadline().is_some_and(|d| now > d) {
-        crate::cli::exact_give_up("a new search to print it took too long");
-    }
-}
-/// The exit status of a new search that gives up with nothing to print instead.
-pub const EXIT_NO_MEMORY: i32 = 249;
-
 /// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
 /// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
 pub static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(target_arch = "wasm32"));
@@ -1514,8 +1491,6 @@ impl<'a> Checker<'a> {
             }
             if sid & 1023 == 0 {
                 let now = ev.host.borrow().now_ms();
-                #[cfg(not(target_arch = "wasm32"))]
-                over_limits(now);
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;
                     events.progress(self.depth, self.generated, self.count() as u64, (self.count() - self.head) as u64);

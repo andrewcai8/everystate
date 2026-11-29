@@ -1,0 +1,44 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/AliasEffectsWorkers.tla
+Semantic processing of module Folds
+Semantic processing of module Functions
+Semantic processing of module FiniteSetsExt
+Semantic processing of module SequencesExt
+Semantic processing of module IOUtils
+Semantic processing of module AliasEffectsWorkers
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 6 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+<<"alias", 5>>
+State 1: <Initial predicate>
+/\ x = 5
+/\ p = TRUE
+/\ r = 0
+
+<<"alias", 6>>
+State 2: <Next line 8, col 9 to line 8, col 28 of module AliasEffectsWorkers>
+/\ x = 6
+/\ p = TRUE
+/\ r = 0
+
+<<"alias", 7>>
+State 3: <Next line 8, col 9 to line 8, col 28 of module AliasEffectsWorkers>
+/\ x = 7
+/\ p = TRUE
+/\ r = 0
+
+<<"alias", 8>>
+State 4: <Next line 8, col 9 to line 8, col 28 of module AliasEffectsWorkers>
+/\ x = 8
+/\ p = TRUE
+/\ r = 0
+
+14 states generated, 9 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in at (T)
+exit 12
+side.log:
+alias_ran
