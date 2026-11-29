@@ -335,7 +335,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1,\n                      and a violation is printed as 1 worker prints it (TLC's workers vary)\n  -frontier-mb N      memory for the states still to be expanded before they go to temporary files\n                      (default: a quarter of the available memory); a counterexample whose states\n                      were dropped is printed by a new search with 1 worker that keeps them all\n  -fp N, -lncheck S, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the verdict and counts are the same\n                      as with 1, and what the search prints up to a violation is its own; the\n                      violation is reported as 1 worker reports it if a search with 1 worker finds\n                      the same one, else without the counterexample (TLC's workers vary too)\n  -frontier-mb N      memory for the states still to be expanded before they go to temporary files\n                      (default: a quarter of the available memory); a counterexample whose states\n                      were dropped is printed by a new search with 1 worker that keeps them all\n  -fp N, -lncheck S, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// The number of cores, which is what `-workers auto` means.
 fn cores() -> usize {
@@ -642,20 +642,20 @@ fn exact_report_run(code: i32, limit_s: f64, expect: &Expect, fallback: &str, re
     });
     let mut stopped: Option<&str> = None;
     let out = loop {
+        if stopped.is_none() {
+            if now() >= deadline {
+                stopped = Some("a new search to print it took too long");
+            } else if cap.is_some_and(|c| rss(child.id()).is_some_and(|r| r > c)) {
+                stopped = Some("a new search to print it needs more memory than is available");
+            }
+            if stopped.is_some() {
+                let _ = child.kill();
+            }
+        }
         match rx.recv_timeout(std::time::Duration::from_millis(10)) {
             Ok(b) => break b,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break vec![],
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stopped.is_none() => {
-                if now() > deadline {
-                    stopped = Some("a new search to print it took too long");
-                } else if cap.is_some_and(|c| rss(child.id()).is_some_and(|r| r > c)) {
-                    stopped = Some("a new search to print it needs more memory than is available");
-                }
-                if stopped.is_some() {
-                    let _ = child.kill();
-                }
-            }
-            Err(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
     let status = child.wait();

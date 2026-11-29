@@ -123,12 +123,19 @@ operators.
 ## Multiple workers
 
 `-workers N` (or `-workers auto`, one per core) searches on N threads in the native binary. State
-counts, depth and verdict are the same as with one worker, and a violation is reported as one
-worker reports it: its counterexample, verdict and counts are printed by a new search with one
-worker (see Memory). TLC's workers, and those of everystate 0.4.1, can print another
-counterexample from one run to the next, since which worker gets where first decides it. As with
-0.4.1, a specification whose steps read how a set is written (ToString or PrintT of `1..3` against
-`{1, 2, 3}`) can be searched otherwise by workers, each of which has its own step cache. Operators
+counts, depth and verdict are the same as with one worker. What the search prints up to a violation
+(the initial states, progress, the start of the temporal checking, what PrintT printed) is its own,
+and the report of the violation (the error, the counterexample and the counts after it) is what one
+worker prints: a new search with one worker prints it (see Memory) when it finds the same kind of
+violation of the same property with the same counts, at the same point of the search's output.
+TLC's workers, and those of everystate 0.4.1, can print another counterexample from one run to the
+next, since which worker gets where first decides it. As with 0.4.1, a specification whose
+evaluation depends on what each thread has cached can be searched otherwise by workers: steps that
+read how a set is written (ToString or PrintT of `1..3` against `{1, 2, 3}`), each worker having its
+own step cache, or a definition holding a set filter that reads `TLCGet("level")`, evaluated first
+at another level in each thread. Where the search with one worker then finds another result, the
+verdict and counts printed are the workers' search's, without the counterexample, and a line on
+standard error says so: no verdict but the search's is printed, and no line twice. Operators
 whose effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
@@ -276,10 +283,13 @@ and a counterexample among them is printed from them. A counterexample some of w
 dropped, or that workers found, is printed by a new run of the same binary, which takes the
 process over: one worker, every state held from the start, as everystate 0.4.1 held them, up to the
 violation. It takes about as long again as the search did to get there and as much memory as 0.4.1
-takes. If the search ran a command, wrote a file or read the clock, which a new run would do again,
-or the new run runs out of memory or time, the verdict and counts are printed without the
-counterexample and a line on standard error says why. The WebAssembly build keeps every state. See
-[MEMORY.md](MEMORY.md).
+takes. The new run's report is printed only once it has ended and said it printed one for the
+violation the search found. If the search ran a command or wrote a file anywhere (in a constant, an
+ASSUME, a step, a temporal property) or read the clock, which a new run would do again, or the new
+run fails, finds another result, or runs out of memory or time (it is stopped at nine tenths of the
+available memory, `EVERYSTATE_TRACE_MB`, or after `EVERYSTATE_TRACE_TIMEOUT` seconds), the verdict
+and counts are printed without the counterexample and a line on standard error says why. The
+WebAssembly build keeps every state. See [MEMORY.md](MEMORY.md).
 
 ## Not supported
 
