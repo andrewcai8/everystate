@@ -1,0 +1,20 @@
+---- MODULE ViewSubsetDefinition ----
+EXTENDS Naturals
+VARIABLES x, y, z
+
+S == SUBSET {0, 1}
+Init == x = 0 /\ y = 0 /\ z = 0
+
+Next ==
+  \/ /\ x = 0
+     /\ \/ (x' = 0 /\ z' = 1 /\ y' = S)
+        \/ (x' = 1 /\ z' = 0 /\ y' = S)
+        \/ (x' = 1 /\ z' = 0 /\ y' = {{}, {0}, {1}, {0, 1}})
+  \/ /\ x = 1 /\ x' = 2 /\ y' = 0 /\ z' = 0
+  \/ /\ x = 2 /\ x' = 3 /\ y' = 0 /\ z' = 0
+  \/ /\ x = 3 /\ x' = 3 /\ y' = 0 /\ z' = 0
+
+View == x
+ActProp == [][z' = 1 => \E a \in y' : TRUE]_<<x, y, z>>
+Inv == x # 3
+====

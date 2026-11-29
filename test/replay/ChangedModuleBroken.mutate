@@ -1,0 +1,6 @@
+{
+ "after": "Finished computing initial states",
+ "write": {
+  "ChangedModuleBrokenDefs.tla": "---- MODULE ChangedModuleBrokenDefs ----\nBROKEN\n"
+ }
+}

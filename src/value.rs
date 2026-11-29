@@ -214,13 +214,11 @@ impl SetV {
                 }
             },
             SetK::Subset(base) => {
+                // (TLC's SubsetValue.member: what it cannot enumerate, a set or not, is an error)
                 let s = match v {
-                    Value::Set(s) => s,
-                    _ => return eval_err(format!("Attempted to check if the non-set value:\n{}\nis in {}", fmt(v), fmt_set(self))),
+                    Value::Set(s) if s.enumerable() => s,
+                    _ => return eval_err(format!("Attempted to check if the non-enumerable value\n{}\nis element of\n{}", fmt(v), fmt_set(self))),
                 };
-                if !s.enumerable() {
-                    return eval_err("Attempted to check if a non-enumerable set is an element of SUBSET".into());
-                }
                 for x in s.elems()? {
                     if !base.contains(x)? {
                         return Ok(false);
@@ -247,13 +245,7 @@ impl SetV {
                 let d = match domain_of(v) {
                     None => {
                         return match v {
-                            Value::Model(m) => {
-                                if model_type(*m).is_none() {
-                                    Ok(false)
-                                } else {
-                                    eval_err(format!("Attempted to check if the typed model value {} is an element of\n{}", str_of(*m), fmt_set(self)))
-                                }
-                            }
+                            Value::Model(m) => model_member(*m, self),
                             Value::Set(_) | Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Undef => {
                                 eval_err(format!("Attempted to check if \n{}\nwhich is not a TLC function value, is in the set of functions:\n{}", fmt(v), fmt_set(self)))
                             }
@@ -272,14 +264,21 @@ impl SetV {
                 }
                 Ok(true)
             }
+            // As TLC's SetOfRcdsValue, SetOfTuplesValue and Seq: a value is taken as a record or a tuple if
+            // TLC converts it to one (`as_tuple`; the empty tuple is also the empty record), an untyped model
+            // value is in none, and any other value is an error (a difference tests its sides, so these fail
+            // where TLC's do).
             SetK::RecSet(names, sets) => {
                 let r = match v {
-                    Value::Record(r) if r.names.len() == names.len() => r,
-                    Value::Record(_) => return Ok(false),
+                    Value::Record(r) => r,
                     Value::Tuple(t) if t.is_empty() => return Ok(false),
                     Value::Model(m) => return model_member(*m, self),
+                    // TLC fails on anything it cannot convert to a record, a function over Nat or STRING included
                     _ => return eval_err(format!("Attempted to check if non-record\n{}\nis in the set of records:\n{}", fmt(v), fmt_set(self))),
                 };
+                if r.names.len() != names.len() {
+                    return Ok(false);
+                }
                 for i in 0..names.len() {
                     if r.names[i] != names[i] || !sets[i].contains(&r.vals[i])? {
                         return Ok(false);
@@ -288,14 +287,21 @@ impl SetV {
                 Ok(true)
             }
             SetK::Cross(sets) => {
-                let t = match v {
-                    Value::Tuple(t) if t.len() == sets.len() => t,
-                    Value::Tuple(_) => return Ok(false),
-                    // TLC reads a function over integers as a tuple that is not there, and fails on any other
-                    Value::Fcn(f) if f.dom.iter().all(|d| matches!(d, Value::Int(_))) => return Ok(false),
-                    Value::Model(m) => return model_member(*m, self),
-                    _ => return eval_err(format!("Attempted to check if non-tuple\n{}\nis in the set of tuples:\n{}", fmt(v), fmt_set(self))),
+                let t = match as_tuple(v) {
+                    Some(t) => t,
+                    None => {
+                        return match v {
+                            Value::Model(m) => model_member(*m, self),
+                            // a function whose domain holds only numbers is a function, not a tuple
+                            Value::Fcn(f) if f.dom.iter().all(|d| matches!(d, Value::Int(_))) => Ok(false),
+                            // TLC fails on any other value, a function over Nat or STRING included
+                            _ => eval_err(format!("Attempted to check if non-tuple\n{}\nis in the set of tuples:\n{}", fmt(v), fmt_set(self))),
+                        };
+                    }
                 };
+                if t.len() != sets.len() {
+                    return Ok(false);
+                }
                 for i in 0..sets.len() {
                     if !sets[i].contains(&t[i])? {
                         return Ok(false);
@@ -304,10 +310,14 @@ impl SetV {
                 Ok(true)
             }
             SetK::Seq(base) => {
-                let t = match v {
-                    Value::Tuple(t) => t,
-                    Value::Model(m) => return model_member(*m, self),
-                    _ => return eval_err(format!("Attempted to check if the value:\n{}\nis an element of {}", fmt(v), fmt_set(self))),
+                let t = match as_tuple(v) {
+                    Some(t) => t,
+                    None => {
+                        return match v {
+                            Value::Model(m) => model_member(*m, self),
+                            _ => eval_err(format!("Attempted to check if the value:\n{}\nis an element of {}.", fmt(v), fmt_set(self))),
+                        };
+                    }
                 };
                 for x in t.iter() {
                     if !base.contains(x)? {
@@ -345,26 +355,27 @@ impl SetV {
                 }
                 Ok(true)
             }
-            _ => {
-                if let Some(c) = self.cache.get() {
-                    return Ok(bsearch(c, v)?.is_some());
-                }
-                match &self.k {
-                    SetK::Cup(a, b) => Ok(a.contains(v)? || b.contains(v)?),
-                    SetK::Cap(a, b) => Ok(a.contains(v)? && b.contains(v)?),
-                    SetK::Diff(a, b) => Ok(a.contains(v)? && !b.contains(v)?),
-                    SetK::Union(ss) => {
-                        for x in ss {
-                            if x.contains(v)? {
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
+            // A difference, union, intersection or UNION tests its parts in TLC's order however often its
+            // elements were computed (SetDiffValue, SetCupValue, SetCapValue and UnionValue.member), so a type
+            // error there is reported whether or not anything enumerated the set, in memory and read back
+            // from the queue alike. (An intersection or union with an explicit side was reduced when it was
+            // built, as TLC reduces it: `eval::set_cap`, `eval::set_union`.)
+            SetK::Diff(a, b) => Ok(a.contains(v)? && !b.contains(v)?),
+            SetK::Cup(a, b) => Ok(a.contains(v)? || b.contains(v)?),
+            SetK::Cap(a, b) => Ok(a.contains(v)? && b.contains(v)?),
+            SetK::Union(ss) => {
+                for x in ss {
+                    if x.contains(v)? {
+                        return Ok(true);
                     }
-                    SetK::Filter(f) => Ok(f.s.contains(v)? && ev().filter_test(f, v)?),
-                    _ => unreachable!(),
                 }
+                Ok(false)
             }
+            // a filter answers from its elements once they are known, as TLC's does once converted
+            SetK::Filter(f) => match self.cache.get() {
+                Some(c) => Ok(bsearch(c, v)?.is_some()),
+                None => Ok(f.s.contains(v)? && ev().filter_test(f, v)?),
+            },
         }
     }
 
@@ -1118,6 +1129,17 @@ pub fn domain_elems(f: &Value) -> R<std::borrow::Cow<'_, [Value]>> {
         _ => eval_err(format!("Attempted to compute the domain of the non-function value:\n{}", fmt(f))),
     }
 }
+/// The value as a tuple, where TLC converts it to one for a membership test (`toTuple`): a tuple, or a
+/// string as the tuple of its characters. (A function whose domain is 1..n is a tuple already, and the
+/// empty record the empty tuple.)
+fn as_tuple(v: &Value) -> Option<std::borrow::Cow<'_, [Value]>> {
+    match v {
+        Value::Tuple(t) => Some(std::borrow::Cow::Borrowed(&t.e[..])),
+        Value::Str(s) => Some(std::borrow::Cow::Owned(str_of(*s).chars().map(|c| Value::Str(str_id(&c.to_string()))).collect())),
+        _ => None,
+    }
+}
+
 pub fn domain_of(f: &Value) -> Option<Rc<SetV>> {
     match f {
         Value::Tuple(t) => Some(Rc::new(SetV::new(SetK::Interval(1, t.len() as i64)))),

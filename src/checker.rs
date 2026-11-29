@@ -5,6 +5,7 @@ use crate::intern::*;
 use crate::model::*;
 use crate::value::*;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -41,6 +42,9 @@ pub struct CheckResult {
     pub init_distinct: u64,
     pub print_summary: bool,
     pub outdegree: Option<Outdegree>,
+    /// The result has a behaviour, but some of its states were no longer held, so `trace` is None: the
+    /// CLI takes the behaviour from a new search (see `cli::exact_run`).
+    pub trace_dropped: bool,
 }
 
 /// Progress notifications (the CLI prints TLC's progress messages from these).
@@ -77,7 +81,7 @@ pub struct ParConfig {
     pub chunk: usize,
 }
 
-/// Open-addressing hash set of 64-bit fingerprints mapping to state ids.
+/// Open-addressing hash set (linear probing) of 64-bit fingerprints mapping to state ids.
 pub struct FpSet {
     keys: Vec<u64>, // 0 = empty
     ids: Vec<u32>,
@@ -111,10 +115,11 @@ impl FpSet {
             i = (i + 1) & self.mask;
         }
     }
-    /// Returns the existing id, or None after inserting `id`.
+    /// Returns the existing id, or None after inserting `id`. The table is at most three quarters full,
+    /// so a search always meets an empty slot.
     #[inline]
     pub fn put(&mut self, fp: u64, id: u32) -> Option<u32> {
-        if self.size * 2 >= self.keys.len() {
+        if (self.size + 1) * 4 > self.keys.len() * 3 {
             self.grow();
         }
         let fp = if fp == 0 { 0x9E37_79B9_7F4A_7C15 } else { fp };
@@ -309,9 +314,22 @@ pub struct Checker<'a> {
     pub model: &'a Model,
     pub ev: &'static Evaluator,
     pub opts: CheckOptions,
-    pub states: Vec<StateRef>,
+    /// The states held, ids `base ..` (see `state_at`): every state while the graph is recorded or once
+    /// `keep` is set, else only those not yet expanded.
+    pub states: VecDeque<StateRef>,
+    pub base: usize,
+    /// Every state is kept: the graph is recorded, the search evaluated an operator whose result depends
+    /// on the order of exploration or on the outside world, or every state is wanted (`KEEP_ALL`). A
+    /// behaviour to a state is then printed from the states themselves, as the search found them.
+    pub(crate) keep: bool,
+    /// A behaviour was asked for (`trace_to`) and one of its states was no longer held.
+    pub(crate) trace_lost: std::cell::Cell<bool>,
+    /// The states found so far take little memory, and are all kept (see `release`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    cheap: bool,
     pub parent: Vec<u32>,
-    pub level: Vec<u32>,
+    /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
+    pub level_start: Vec<usize>,
     pub act: Vec<i32>,
     /// recorded graph: successor ids / actions per state (if record_graph)
     pub succ: Vec<Vec<u32>>,
@@ -330,10 +348,10 @@ pub struct Checker<'a> {
     perms: Vec<Vec<u32>>,
     /// memo of `permute` for compound values: (value hash, permutation index) -> (value, its image)
     perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>)>>,
-    pub(crate) outdeg: Vec<u32>,
+    /// how many expanded states found a number of new states, by that number
+    pub(crate) outdeg: Vec<u64>,
     pub(crate) cur_level: u32,
-    /// Also the placeholder in `states` for a state that the parallel search holds in serialized form
-    /// only (see `state_at`).
+    /// Also the placeholder in `states` for a state held in serialized form only (see `state_at`).
     pub(crate) empty: StateRef,
     /// Index of the first state of the next level while the search may still go parallel; usize::MAX otherwise.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -343,6 +361,15 @@ pub struct Checker<'a> {
     pub(crate) t_start: f64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) par: Option<Box<crate::par::Par>>,
+    /// The held states that are kept in serialized form (`empty` in `states`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queue: crate::queue::Queue,
+    /// The sequential search holds the states it finds serialized, not as values (see `hold`).
+    #[cfg(not(target_arch = "wasm32"))]
+    serialize: bool,
+    /// about what a state held as a value costs, in bytes
+    #[cfg(not(target_arch = "wasm32"))]
+    value_bytes: usize,
     /// Successors are kept as rows of a reusable buffer and a state is allocated only when its fingerprint
     /// is new. Possible when nothing but the fingerprint set looks at a generated state: no CONSTRAINT,
     /// ACTION_CONSTRAINT, VIEW, SYMMETRY, action property or recorded graph. EVERYSTATE_ENGINE=classic
@@ -350,9 +377,16 @@ pub struct Checker<'a> {
     flat: bool,
     /// EVERYSTATE_EVAL=compiled: the compiled actions and invariants (see compile.rs)
     plans: Option<crate::compile::Plans>,
+    /// live heap bytes when the search started (feature `memstats`)
+    #[cfg(feature = "memstats")]
+    pub(crate) mem_base: usize,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
+
+/// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
+/// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
+pub static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(target_arch = "wasm32"));
 
 /// EVERYSTATE_ENGINE=classic selects the code paths as they were before the data-layout work (for
 /// differential testing: both settings must give identical results).
@@ -405,9 +439,13 @@ impl<'a> Checker<'a> {
             model,
             ev,
             opts,
-            states: vec![],
+            states: VecDeque::new(),
+            base: 0,
+            keep: opts_record || KEEP_ALL.load(std::sync::atomic::Ordering::Relaxed),
+            trace_lost: Default::default(),
+            cheap: true,
             parent: vec![],
-            level: vec![],
+            level_start: vec![],
             act: vec![],
             succ: vec![],
             succ_act: vec![],
@@ -449,17 +487,71 @@ impl<'a> Checker<'a> {
             t_start: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             par: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            queue: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            serialize: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            value_bytes: 0,
+            #[cfg(feature = "memstats")]
+            mem_base: 0,
         }
     }
 
-    /// State `i`. The states found by the parallel search are kept serialized and rebuilt on demand.
+    /// EVERYSTATE_MEM_STATS (feature `memstats`): where the live heap bytes are, in total and per state.
+    /// `rest` is what no structure below accounts for: the states held as values, the step caches and
+    /// the workers' own memory.
+    #[cfg(feature = "memstats")]
+    pub(crate) fn mem_report(&self, tag: &str) {
+        if std::env::var_os("EVERYSTATE_MEM_STATS").is_none() {
+            return;
+        }
+        let mb = |b: usize| b as f64 / 1048576.0;
+        let n = self.count().max(1);
+        let fps = self.fps.keys.capacity() * 8 + self.fps.ids.capacity() * 4;
+        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
+        let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
+        #[cfg(not(target_arch = "wasm32"))]
+        let store = self.queue.bytes();
+        #[cfg(target_arch = "wasm32")]
+        let store = 0;
+        let live = crate::memstats::live();
+        let rest = live as isize - self.mem_base as isize - (fps + vecs + graph + store) as isize;
+        eprintln!(
+            "mem {} lvl={} states={} queue={} live={:.1}MB peak={:.1}MB base={:.1}MB fps={:.1}MB vecs={:.1}MB graph={:.1}MB store={:.1}MB rest={:.1}MB | per state: live={:.0}B fps={:.1}B vecs={:.1}B graph={:.1}B store={:.1}B rest={:.0}B",
+            tag,
+            self.cur_level,
+            self.count(),
+            self.count() - self.head.min(self.count()),
+            mb(live),
+            mb(crate::memstats::peak()),
+            mb(self.mem_base),
+            mb(fps),
+            mb(vecs),
+            mb(graph),
+            mb(store),
+            rest as f64 / 1048576.0,
+            (live - self.mem_base.min(live)) as f64 / n as f64,
+            fps as f64 / n as f64,
+            vecs as f64 / n as f64,
+            graph as f64 / n as f64,
+            store as f64 / n as f64,
+            rest as f64 / n as f64,
+        );
+    }
+
+    /// The number of distinct states found.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.base + self.states.len()
+    }
+
+    /// State `i`, which must be held (`i >= base`). A state held in serialized form (`queue`) is rebuilt.
     pub fn state_at(&self, i: usize) -> StateRef {
-        let s = &self.states[i];
+        let s = &self.states[i - self.base];
         #[cfg(not(target_arch = "wasm32"))]
         if Rc::ptr_eq(s, &self.empty) {
-            if let Some(p) = &self.par {
-                return p.load(i, self.nvars);
-            }
+            return self.queue.get(i, self.nvars);
         }
         s.clone()
     }
@@ -467,9 +559,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn sync_stats(&self) {
         let st = &self.ev.stats;
         st.level.set(self.cur_level as i64);
-        st.distinct.set(self.states.len() as i64);
+        st.distinct.set(self.count() as i64);
         st.generated.set(self.generated as i64);
-        st.queue.set(self.states.len() as i64 - self.head as i64);
+        st.queue.set(self.count() as i64 - self.head as i64);
         st.diameter.set(self.depth as i64);
     }
     pub(crate) fn set_level(&mut self, l: u32) {
@@ -571,8 +663,22 @@ impl<'a> Checker<'a> {
     }
 
     pub fn fingerprint(&self, s: &StateRef) -> R<u64> {
-        let sum = if self.model.symmetry.is_none() && self.model.view.is_none() { s.with(|vals| fp_sum(&vals[..self.nvars]))? } else { fp_sum(&self.fingerprint_input(s)?)? };
-        Ok(fp_finish(sum))
+        if self.model.symmetry.is_none() && self.model.view.is_none() {
+            return self.full_fingerprint(s);
+        }
+        Ok(fp_finish(fp_sum(&self.fingerprint_input(s)?)?))
+    }
+    /// The fingerprint of all the variables of `s`: `fingerprint` with no VIEW and no SYMMETRY.
+    #[inline]
+    pub(crate) fn full_fingerprint(&self, s: &StateRef) -> R<u64> {
+        Ok(fp_finish(s.with(|vals| fp_sum(&vals[..self.nvars]))?))
+    }
+    /// Whether workers searched some of the states (`-workers N`).
+    pub fn searched_in_parallel(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.par.as_ref().is_some_and(|p| p.used());
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
@@ -621,13 +727,14 @@ impl<'a> Checker<'a> {
             call_stack: None,
             code: None,
             generated: self.generated,
-            distinct: self.states.len() as u64,
-            queue: (self.states.len() - self.head.min(self.states.len())) as u64,
+            distinct: self.count() as u64,
+            queue: (self.count() - self.head.min(self.count())) as u64,
             depth: self.depth,
             init_generated: self.init_generated,
             init_distinct: self.init_distinct,
             print_summary: true,
             outdegree: self.outdegree(),
+            trace_dropped: false,
         }
     }
     pub fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
@@ -637,36 +744,155 @@ impl<'a> Checker<'a> {
         r
     }
 
-    fn outdegree(&self) -> Option<Outdegree> {
-        if self.outdeg.is_empty() {
-            return None;
+    /// The level of state `i` (1 for an initial state).
+    #[inline]
+    pub fn level_of(&self, i: usize) -> u32 {
+        self.level_start.partition_point(|&s| s <= i) as u32
+    }
+    /// Notes that the next state found is at level `l`.
+    #[inline]
+    pub(crate) fn note_level(&mut self, l: u32) {
+        if l as usize > self.level_start.len() {
+            self.level_start.push(self.count());
         }
-        let mut d = self.outdeg.clone();
-        d.sort_unstable();
-        let sum: u64 = d.iter().map(|x| *x as u64).sum();
-        let avg = (sum as f64 / d.len() as f64 + 0.5).floor() as u32;
-        let p = ((d.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(d.len() - 1);
-        Some(Outdegree { min: d[0], avg, p95: d[p], max: d[d.len() - 1] })
+    }
+    /// Notes that an expanded state found `fresh` new states.
+    #[inline]
+    pub(crate) fn note_outdegree(&mut self, fresh: u32) {
+        let d = fresh as usize;
+        if d >= self.outdeg.len() {
+            self.outdeg.resize(d + 1, 0);
+        }
+        self.outdeg[d] += 1;
     }
 
-    pub fn trace_to(&self, id: usize) -> Vec<TraceStep> {
-        let mut out = vec![];
+    fn outdegree(&self) -> Option<Outdegree> {
+        let n: u64 = self.outdeg.iter().sum();
+        if n == 0 {
+            return None;
+        }
+        let sum: u64 = self.outdeg.iter().enumerate().map(|(d, c)| d as u64 * c).sum();
+        let avg = (sum as f64 / n as f64 + 0.5).floor() as u32;
+        // the degree at a position of the sorted list of degrees
+        let at = |p: u64| -> u32 {
+            let mut seen = 0;
+            for (d, c) in self.outdeg.iter().enumerate() {
+                seen += c;
+                if seen > p {
+                    return d as u32;
+                }
+            }
+            unreachable!()
+        };
+        let p = ((n as f64 * 0.95).ceil() as u64).saturating_sub(1).min(n - 1);
+        Some(Outdegree { min: at(0), avg, p95: at(p), max: at(n - 1) })
+    }
+
+    /// The shortest behaviour to state `id`: the states along its parent links, as the search found them.
+    /// None when one of them is no longer held (`trace_lost` says so).
+    pub fn trace_to(&self, id: usize) -> Option<Vec<TraceStep>> {
+        let mut ids = vec![];
         let mut i = id as u32;
-        loop {
-            let a = self.act[i as usize];
-            out.push(TraceStep { state: self.state_at(i as usize), action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
+        while i != NO_PARENT {
+            if (i as usize) < self.base {
+                self.trace_lost.set(true);
+                return None;
+            }
+            ids.push(i as usize);
             i = self.parent[i as usize];
-            if i == NO_PARENT {
-                break;
+        }
+        ids.reverse();
+        Some(ids.into_iter().map(|i| TraceStep { state: self.state_at(i), action: usize::try_from(self.act[i]).ok(), id: i as i64 }).collect())
+    }
+
+    /// Whether initial state `s` is in the model: the constraints, at level 1. The level stays 1, at which
+    /// the search takes the state's fingerprint.
+    pub(crate) fn init_in_model(&self, s: &StateRef) -> R<bool> {
+        self.ev.stats.level.set(1);
+        for c in &self.model.constraints {
+            if !self.eval_pred(c, s, None)? {
+                return Ok(false);
             }
         }
-        out.reverse();
-        out
+        Ok(true)
     }
-    fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Vec<TraceStep> {
-        let mut tr = self.trace_to(sid);
+    /// Whether successor `t` of `s`, a state at level `lvl`, is in the model: the constraints at the
+    /// successor's level, then the action constraints at the parent's. The level is then the successor's,
+    /// at which the search takes its fingerprint and checks the invariants.
+    pub(crate) fn in_model(&self, s: &StateRef, t: &StateRef, lvl: u32) -> R<bool> {
+        let level = &self.ev.stats.level;
+        level.set(lvl as i64 + 1);
+        for c in &self.model.constraints {
+            if !self.eval_pred(c, t, None)? {
+                return Ok(false);
+            }
+        }
+        level.set(lvl as i64);
+        for c in &self.model.action_constraints {
+            if !self.eval_pred(c, s, Some(t))? {
+                level.set(lvl as i64 + 1);
+                return Ok(false);
+            }
+        }
+        level.set(lvl as i64 + 1);
+        Ok(true)
+    }
+
+    /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
+    /// would take more than the queue's memory budget as values. What a value costs is estimated from the
+    /// serialized size of one state in 1024.
+    fn hold(&mut self, t: &StateRef) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = self.count();
+            if self.serialize || id % 1024 == 0 {
+                let mut buf = vec![];
+                if crate::par::ser_state(t, self.nvars, &mut buf) {
+                    if self.serialize {
+                        self.queue.push(id, &buf);
+                        self.states.push_back(self.empty.clone());
+                        return;
+                    }
+                    let one = 48 + 16 * self.nvars + buf.len();
+                    self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
+                    self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
+                }
+            }
+        }
+        self.states.push_back(t.clone());
+    }
+
+    /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
+    /// search turns out to depend on the order of exploration, every state from here on is kept. Until the
+    /// states found take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too:
+    /// a violation among them is printed from them, with no new search (`cli::exact_run`).
+    pub(crate) fn release(&mut self) {
+        if self.keep {
+            return;
+        }
+        if crate::intern::order_dependent() {
+            self.keep = true;
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.cheap {
+            let held = self.states.len().saturating_mul(self.value_bytes).saturating_add(self.queue.bytes());
+            if held < (self.queue.budget() / 16).min(256 << 20) {
+                return;
+            }
+            self.cheap = false;
+        }
+        while self.base < self.head {
+            self.states.pop_front();
+            self.base += 1;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.queue.release(self.base);
+    }
+    fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Option<Vec<TraceStep>> {
+        let mut tr = self.trace_to(sid)?;
         tr.push(TraceStep { state: t.clone(), action: Some(a), id });
-        tr
+        Some(tr)
     }
 
     pub fn eval_pred(&self, p: &Pred, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
@@ -794,6 +1020,7 @@ impl<'a> Checker<'a> {
         ev.set_state(&buf, None);
         ev.init_mode.set(true);
         ev.prime_depth.set(0);
+        ev.call_depth.set(0);
         ev.n_assigned.set(0);
         fn go(ck: &Checker, preds: &[Pred], i: usize, buf: &StateRef, found: &mut Vec<StateRef>) -> R<()> {
             if i == preds.len() {
@@ -870,22 +1097,15 @@ impl<'a> Checker<'a> {
             let mut unseen = true;
             let mut id: i64 = -1;
             let step: R<()> = (|| {
-                let mut in_model = true;
-                for c in &m.constraints {
-                    if !self.eval_pred(c, &s, None)? {
-                        in_model = false;
-                        break;
-                    }
-                }
-                if in_model {
+                if self.init_in_model(&s)? {
                     let fp = self.fingerprint(&s)?;
-                    let nid = self.states.len();
+                    let nid = self.count();
                     id = nid as i64;
                     unseen = self.fps.put(fp, nid as u32).is_none();
                     if unseen {
-                        self.states.push(s.clone());
+                        self.note_level(1);
+                        self.hold(&s);
                         self.parent.push(NO_PARENT);
-                        self.level.push(1);
                         self.act.push(-1);
                         self.inits.push(nid as u32);
                         if self.opts.record_graph {
@@ -1043,9 +1263,14 @@ impl<'a> Checker<'a> {
     }
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
-        let r = self.search(events);
+        let mut r = self.search(events);
+        r.trace_dropped = r.trace.is_none() && self.trace_lost.get();
+        #[cfg(feature = "memstats")]
+        self.mem_report("search-end");
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::finish(self);
+        #[cfg(feature = "memstats")]
+        self.mem_report("after-finish");
         if self.ev.steps.enabled.get() {
             let m = self.model;
             let report = self.ev.steps.report(&|ai| format!("{}{}", m.actions[ai].name, m.actions[ai].params));
@@ -1058,11 +1283,19 @@ impl<'a> Checker<'a> {
     }
 
     fn search(&mut self, events: &mut dyn Events) -> CheckResult {
-        let m = self.model;
         self.t_start = self.ev.host.borrow().now_ms();
+        #[cfg(feature = "memstats")]
+        {
+            self.mem_base = crate::memstats::live();
+        }
+        // From here on, evaluating anything whose result depends on the order of exploration or on the
+        // outside world keeps every state (see `release`). ASSUME too: a register it sets, a file it writes
+        // or a command it runs is part of what the steps after it see.
+        crate::intern::clear_order_dependent();
         if let Some(r) = self.check_assumptions() {
             return r;
         }
+        let m = self.model;
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::prepare(self);
         if let Some(r) = self.compute_init(events) {
@@ -1089,19 +1322,27 @@ impl<'a> Checker<'a> {
             r.print_summary = false;
             return r;
         }
-        while self.head < self.states.len() && !ev.stats.stop_requested.get() {
+        #[cfg(feature = "memstats")]
+        let mut last_lvl = 0u32;
+        while self.head < self.count() && !ev.stats.stop_requested.get() {
+            self.release();
             let sid = self.head;
+            #[cfg(feature = "memstats")]
+            if self.level_of(sid) != last_lvl {
+                last_lvl = self.level_of(sid);
+                self.mem_report("level");
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if sid == self.level_end {
                 // a level starts here: it is searched by the workers when that pays
-                self.level_end = self.states.len();
+                self.level_end = self.count();
                 if crate::par::level(self, events) {
                     continue;
                 }
             }
             self.head += 1;
-            let s = self.states[sid].clone();
-            let lvl = self.level[sid];
+            let s = self.state_at(sid);
+            let lvl = self.level_of(sid);
             self.cur_level = lvl;
             self.sync_stats();
             succs.clear();
@@ -1113,11 +1354,11 @@ impl<'a> Checker<'a> {
                     Fail::Check { status, message } => {
                         let mut r = self.result(status);
                         r.message = Some(message);
-                        r.trace = Some(self.trace_to(sid));
-                        r.queue = (self.states.len() - self.head) as u64;
+                        r.trace = self.trace_to(sid);
+                        r.queue = (self.count() - self.head) as u64;
                         r
                     }
-                    ref other => self.error(self.describe_err(other, true), Some(self.trace_to(sid))),
+                    ref other => self.error(self.describe_err(other, true), self.trace_to(sid)),
                 };
             }
             let extra = ev.extra_generated.replace(0);
@@ -1125,7 +1366,7 @@ impl<'a> Checker<'a> {
             let mut fresh = 0u32;
             if flat && !succ_act.is_empty() {
                 if let Err(e) = self.parent_terms(&s, &mut pterms) {
-                    return self.error(self.describe_err(&e, true), Some(self.trace_to(sid)));
+                    return self.error(self.describe_err(&e, true), self.trace_to(sid));
                 }
             }
             for i in 0..succ_act.len() {
@@ -1149,35 +1390,19 @@ impl<'a> Checker<'a> {
                 let mut unseen = true;
                 let mut id: i64 = -1;
                 let step: R<()> = (|| {
-                    self.set_level(lvl + 1);
-                    for c in &m.constraints {
-                        if !self.eval_pred(c, &t, None)? {
-                            in_model = false;
-                            break;
-                        }
-                    }
-                    self.set_level(lvl);
-                    if in_model {
-                        for c in &m.action_constraints {
-                            if !self.eval_pred(c, &s, Some(&t))? {
-                                in_model = false;
-                                break;
-                            }
-                        }
-                    }
-                    self.set_level(lvl + 1);
+                    in_model = self.in_model(&s, &t, lvl)?;
                     if in_model {
                         let fp = match known_fp {
                             Some(fp) => fp,
                             None => self.fingerprint(&t)?,
                         };
-                        let nid = self.states.len();
+                        let nid = self.count();
                         match self.fps.put(fp, nid as u32) {
                             None => {
                                 id = nid as i64;
-                                self.states.push(t.clone());
+                                self.note_level(lvl + 1);
+                                self.hold(&t);
                                 self.parent.push(sid as u32);
-                                self.level.push(lvl + 1);
                                 self.act.push(ai as i32);
                                 if record {
                                     self.succ.push(vec![]);
@@ -1191,8 +1416,8 @@ impl<'a> Checker<'a> {
                                     ev.stats.diameter.set(self.depth as i64);
                                 }
                                 fresh += 1;
-                                ev.stats.distinct.set(self.states.len() as i64);
-                                ev.stats.queue.set(self.states.len() as i64 - self.head as i64);
+                                ev.stats.distinct.set(self.count() as i64);
+                                ev.stats.queue.set(self.count() as i64 - self.head as i64);
                             }
                             Some(ex) => {
                                 unseen = false;
@@ -1210,13 +1435,13 @@ impl<'a> Checker<'a> {
                     Ok(())
                 })();
                 if let Err(e) = step {
-                    return self.error(self.describe_err(&e, true), Some(self.trace_plus(sid, &t, ai, -1)));
+                    return self.error(self.describe_err(&e, true), self.trace_plus(sid, &t, ai, -1));
                 }
                 if unseen {
                     for (ii, inv) in m.invariants.iter().enumerate() {
                         match self.eval_invariant(ii, &t) {
                             Err(e) => {
-                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), Some(self.trace_plus(sid, &t, ai, id)));
+                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), self.trace_plus(sid, &t, ai, id));
                                 r.code = Some(2111);
                                 if !in_model {
                                     r.call_stack = Some(self.nested_expressions(inv, &t, None));
@@ -1229,7 +1454,7 @@ impl<'a> Checker<'a> {
                             Ok(false) => {
                                 let mut r = self.result("invariant");
                                 r.name = Some(inv.name.clone());
-                                r.trace = Some(self.trace_plus(sid, &t, ai, id));
+                                r.trace = self.trace_plus(sid, &t, ai, id);
                                 if in_model {
                                     r.queue = r.queue.saturating_sub(1);
                                 }
@@ -1243,12 +1468,12 @@ impl<'a> Checker<'a> {
                 for p in &m.implied_actions {
                     match self.eval_pred(p, &s, Some(&t)) {
                         Err(e) => {
-                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), Some(self.trace_plus(sid, &t, ai, id)));
+                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), self.trace_plus(sid, &t, ai, id));
                         }
                         Ok(false) => {
                             let mut r = self.result("action-property");
                             r.name = Some(p.name.clone());
-                            r.trace = Some(self.trace_plus(sid, &t, ai, id));
+                            r.trace = self.trace_plus(sid, &t, ai, id);
                             if in_model && unseen {
                                 r.queue = r.queue.saturating_sub(1);
                             }
@@ -1258,17 +1483,17 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.outdeg.push(fresh);
+            self.note_outdegree(fresh);
             if succ_act.is_empty() && self.opts.check_deadlock {
                 let mut r = self.result("deadlock");
-                r.trace = Some(self.trace_to(sid));
+                r.trace = self.trace_to(sid);
                 return r;
             }
             if sid & 1023 == 0 {
                 let now = ev.host.borrow().now_ms();
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;
-                    events.progress(self.depth, self.generated, self.states.len() as u64, (self.states.len() - self.head) as u64);
+                    events.progress(self.depth, self.generated, self.count() as u64, (self.count() - self.head) as u64);
                 }
             }
         }

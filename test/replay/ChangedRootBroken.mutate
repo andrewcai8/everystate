@@ -1,0 +1,6 @@
+{
+ "after": "Finished computing initial states",
+ "write": {
+  "ChangedRootBroken.tla": "---- MODULE ChangedRootBroken ----\nBROKEN SYNTAX ====\n"
+ }
+}

@@ -49,6 +49,130 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
+/// The host of every evaluator (`model::build_model`), from the specification's constants to the last
+/// state printed: what the specification reads from files may change while the search runs (by its own
+/// writes or anyone else's), and a file written or a command run is an effect, so each makes what it
+/// evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
+/// happen again in a second run (`intern::unrepeatable`, which nothing clears). A worker thread's host
+/// refuses every effect, and the sequential search then has it (see `par`), so only effects on the main
+/// thread are noted.
+pub struct Watched(pub HostRef);
+fn note(effect: bool) {
+    if !crate::intern::is_worker() {
+        crate::intern::note_order_dependent();
+        if effect {
+            crate::intern::note_unrepeatable();
+        }
+    }
+}
+impl Host for Watched {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        note(false);
+        self.0.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        note(true);
+        self.0.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        note(true);
+        self.0.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        note(false);
+        self.0.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.0.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        note(true);
+        self.0.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.0.print(s)
+    }
+    fn now_ms(&self) -> f64 {
+        self.0.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.0.cwd()
+    }
+}
+
+/// A host that prints nothing until it is opened: the new search of `cli::exact_run` prints only its
+/// report, since the first search has printed the rest.
+pub struct Gate {
+    pub inner: HostRef,
+    pub open: std::cell::Cell<bool>,
+}
+impl Host for Gate {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.inner.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        if self.open.get() {
+            self.inner.print(s)
+        }
+    }
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.inner.cwd()
+    }
+}
+
+/// A host that keeps what is printed instead of printing it.
+pub struct Capture {
+    pub inner: HostRef,
+    pub text: std::cell::RefCell<String>,
+}
+impl Host for Capture {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.inner.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.text.borrow_mut().push_str(s)
+    }
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.inner.cwd()
+    }
+}
+
 /// "yyyy-MM-dd HH:mm:ss" (UTC) for a time in milliseconds since the epoch.
 pub fn timestamp(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;

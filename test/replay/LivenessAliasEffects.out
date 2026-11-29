@@ -1,0 +1,32 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/LivenessAliasEffects.tla
+Semantic processing of module Folds
+Semantic processing of module Functions
+Semantic processing of module FiniteSetsExt
+Semantic processing of module SequencesExt
+Semantic processing of module IOUtils
+Semantic processing of module LivenessAliasEffects
+Starting... (T)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 6 distinct states generated at T.
+Progress(1) at T: 12 states generated, 6 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 6 total distinct states at (T)
+Error: Temporal properties were violated.
+
+Error: The following behavior constitutes a counter-example:
+
+<<"live-alias", 0>>
+State 1: <Initial predicate>
+/\ x = 0
+/\ p = TRUE
+/\ r = 0
+
+State 2: Stuttering
+Finished checking temporal properties in 00s at T
+12 states generated, 6 distinct states found, 0 states left on queue.
+Finished in at (T)
+exit 13
+side.log:
+live_alias

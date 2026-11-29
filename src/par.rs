@@ -38,8 +38,8 @@ use crate::eval::{set_stack_limit, StateData, StateRef};
 use crate::host::Host;
 use crate::intern::*;
 use crate::model::{build_model, Model};
+use crate::queue::Batch;
 use crate::value::*;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher as StdHasher};
 use std::rc::Rc;
@@ -262,7 +262,7 @@ fn ser_var(v: &Value, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
     }
 }
 /// Appends the variables of a state; false when one of them cannot be serialized.
-fn ser_state(s: &StateRef, nvars: usize, out: &mut Vec<u8>) -> bool {
+pub(crate) fn ser_state(s: &StateRef, nvars: usize, out: &mut Vec<u8>) -> bool {
     let mut tmp = Vec::new();
     s.with(|vals| vals[..nvars].iter().all(|v| ser_var(v, out, &mut tmp)))
 }
@@ -494,24 +494,6 @@ impl De {
     }
 }
 
-/// Consecutive states in serialized form: state `base + i` is `bytes[offs[i]..offs[i + 1]]`.
-pub struct Batch {
-    base: usize,
-    offs: Vec<usize>,
-    bytes: Vec<u8>,
-}
-impl Batch {
-    fn new(base: usize) -> Batch {
-        Batch { base, offs: vec![0], bytes: Vec::new() }
-    }
-    fn len(&self) -> usize {
-        self.offs.len() - 1
-    }
-    fn get(&self, i: usize) -> &[u8] {
-        &self.bytes[self.offs[i]..self.offs[i + 1]]
-    }
-}
-
 // ---------- the workers ----------
 const CAND: u8 = 0; // not in the fingerprint set, first occurrence in this worker: carries the state
 const DUP: u8 = 1; // seen earlier in this level by the same worker
@@ -545,7 +527,10 @@ struct ChunkOut {
 struct Job {
     /// the states are the candidates for initial states, not a level
     init: bool,
+    /// the states to expand: `frontier` from position `lo`, `n` of them
     frontier: Arc<Batch>,
+    lo: usize,
+    n: usize,
     lvl: u32,
     chunk: usize,
     next: AtomicUsize,
@@ -651,7 +636,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
         let mut local = FpSet::with_capacity(1 << 10);
         {
             let fps = job.fps.read().unwrap_or_else(|e| e.into_inner());
-            let n = job.frontier.len();
+            let n = job.n;
             loop {
                 let start = job.next.fetch_add(1, Ordering::Relaxed).saturating_mul(job.chunk);
                 if start >= n || start > job.stop.load(Ordering::Relaxed) {
@@ -663,7 +648,7 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let sb = job.frontier.get(i);
+                    let sb = job.frontier.get(job.lo + i);
                     let s = de.state(sb, nvars);
                     let mark = (out.ent.len(), out.bytes.len());
                     let mut event = if job.init { expand_init(&ck, &s, &mut local, &mut out) } else { expand(&ck, &s, sb, job.lvl, &fps, &mut local, &mut out, &mut succs, &mut acts, flags, &mut scratch) };
@@ -763,20 +748,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         let t = &succs[i];
         let act = acts[i];
         let fp: R<Option<u64>> = (|| {
-            level.set(lvl as i64 + 1);
-            for c in &m.constraints {
-                if !ck.eval_pred(c, t, None)? {
-                    return Ok(None);
-                }
+            if !ck.in_model(s, t, lvl)? {
+                return Ok(None);
             }
-            level.set(lvl as i64);
-            for c in &m.action_constraints {
-                if !ck.eval_pred(c, s, Some(t))? {
-                    level.set(lvl as i64 + 1);
-                    return Ok(None);
-                }
-            }
-            level.set(lvl as i64 + 1);
             Ok(Some(ck.fingerprint(t)?))
         })();
         let fp = match fp {
@@ -826,12 +800,9 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
 /// predicates, as in `Checker::compute_init`.
 fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut) -> Option<Event> {
     let m = ck.model;
-    ck.ev.stats.level.set(1);
     let fp: R<Option<u64>> = (|| {
-        for c in &m.constraints {
-            if !ck.eval_pred(c, s, None)? {
-                return Ok(None);
-            }
+        if !ck.init_in_model(s)? {
+            return Ok(None);
         }
         Ok(Some(ck.fingerprint(s)?))
     })();
@@ -901,8 +872,8 @@ impl Engine {
         }
     }
     /// Has the workers expand a level; the reports sorted by position, and where they stopped.
-    fn run(&mut self, init: bool, frontier: Arc<Batch>, lvl: u32, chunk: usize) -> (Vec<ChunkOut>, usize) {
-        let job = Arc::new(Job { init, frontier, lvl, chunk, next: AtomicUsize::new(0), stop: AtomicUsize::new(usize::MAX), fps: self.fps.clone() });
+    fn run(&mut self, init: bool, frontier: Arc<Batch>, lo: usize, n: usize, lvl: u32, chunk: usize) -> (Vec<ChunkOut>, usize) {
+        let job = Arc::new(Job { init, frontier, lo, n, lvl, chunk, next: AtomicUsize::new(0), stop: AtomicUsize::new(usize::MAX), fps: self.fps.clone() });
         for tx in &self.txs {
             tx.send(ToWorker::Level(job.clone())).expect("a worker thread stopped unexpectedly");
         }
@@ -928,15 +899,10 @@ impl Drop for Engine {
 }
 
 // ---------- the main thread ----------
-/// The parallel side of a `Checker`.
+/// The parallel side of a `Checker`. The states the workers find are held in `Checker::queue`.
 pub struct Par {
     cfg: ParConfig,
     engine: Option<Engine>,
-    /// the states found by parallel levels, by ascending first id
-    store: Vec<Arc<Batch>>,
-    /// the states the last parallel level found: the next level, already serialized
-    next: Option<Arc<Batch>>,
-    de: RefCell<De>,
     t0: f64,
     off: bool,
     /// how often a level went back to the sequential search because of an order-dependent operator
@@ -952,7 +918,7 @@ pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
         if cfg.workers > 1 {
             let t0 = ck.t_start;
-            ck.par = Some(Box::new(Par { cfg, engine: None, store: vec![], next: None, de: RefCell::new(De::default()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0) }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0) }));
             ck.level_end = ck.head;
         }
     }
@@ -989,8 +955,7 @@ pub fn level(ck: &mut Checker, events: &mut dyn Events) -> bool {
     r
 }
 
-/// Called when the search is over: the workers leave, and the states are rebuilt when the caller will
-/// read them all (`-dump`, liveness).
+/// Called when the search is over: the workers leave.
 pub fn finish(ck: &mut Checker) {
     if let Some(mut par) = ck.par.take() {
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
@@ -999,39 +964,23 @@ pub fn finish(ck: &mut Checker) {
             let main = cpu(std::path::Path::new("/proc/thread-self/schedstat"));
             let all: f64 = std::fs::read_dir("/proc/self/task").map(|d| d.flatten().map(|e| cpu(&e.path().join("schedstat"))).sum()).unwrap_or(0.0);
             eprintln!("par cpu: {:.0} ms main thread, {:.0} ms other threads", main, all - main);
-            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back{}", par.stats.0, par.stats.1, ck.head, par.strikes, par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
+            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back, {} bytes of states spilled{}", par.stats.0, par.stats.1, ck.head, par.strikes, ck.queue.spilled, par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
             eprintln!("par times: {:.0} ms before, {:.0} ms workers, {:.0} ms merge, {:.0} ms total", par.times.0, par.times.1, par.times.2, ck.ev.host.borrow().now_ms() - par.t0);
         }
         par.engine = None;
-        if ck.opts.record_graph {
-            par.materialize(ck, 0);
-            par.store = vec![];
-        }
         ck.par = Some(par);
     }
 }
 
 impl Par {
-    /// State `i`, which the parallel search found.
-    pub fn load(&self, i: usize, nvars: usize) -> StateRef {
-        let k = self.store.partition_point(|b| b.base <= i) - 1;
-        let b = &self.store[k];
-        self.de.borrow_mut().state(b.get(i - b.base), nvars)
-    }
-    /// Rebuilds the states from `from` on that exist in serialized form only.
-    fn materialize(&mut self, ck: &mut Checker, from: usize) {
-        for i in from..ck.states.len() {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                ck.states[i] = self.load(i, ck.model.vars.len());
-            }
-        }
+    /// Whether the workers have searched any state.
+    pub(crate) fn used(&self) -> bool {
+        self.stats.1 > 0
     }
     /// From here on the search is sequential.
-    fn give_up(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
+    fn give_up(&mut self, events: &mut dyn Events, why: &str) {
         self.off = true;
         self.engine = None;
-        self.next = None;
-        self.materialize(ck, ck.head);
         self.stats.2 = Some(why.to_string());
         events.note(&format!("The search continues with 1 worker instead of {}: {}.", self.cfg.workers, why));
     }
@@ -1041,20 +990,18 @@ impl Par {
     /// this level from that state on, which keeps every such effect in its sequential order; the next
     /// level goes to the workers again. They are replaced, because the abandoned evaluation may have left
     /// something behind in their evaluators. The third time is the last.
-    fn strike(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
+    fn strike(&mut self, events: &mut dyn Events, why: &str) {
         self.strikes += 1;
         if self.strikes >= 3 {
-            return self.give_up(ck, events, why);
+            return self.give_up(events, why);
         }
         self.engine = None;
-        self.next = None;
-        self.materialize(ck, ck.head);
     }
 
     /// Whether `n` states are worth handing to the workers; starts them when they are.
     fn ready(&mut self, ck: &mut Checker, events: &mut dyn Events, n: usize) -> bool {
         if !self.off && crate::eval::WORKERS.load(Ordering::Relaxed) < 2 {
-            self.give_up(ck, events, "the specification reads TLCGet(\"config\")");
+            self.give_up(events, "the specification reads TLCGet(\"config\")");
         }
         if self.off || n < self.cfg.min_frontier || !(self.cfg.eager || ck.ev.host.borrow().now_ms() - self.t0 >= 50.0) {
             return false;
@@ -1064,7 +1011,7 @@ impl Par {
             match Engine::start(&self.cfg, flags) {
                 Ok(e) => self.engine = Some(e),
                 Err(why) => {
-                    self.give_up(ck, events, &why);
+                    self.give_up(events, &why);
                     return false;
                 }
             }
@@ -1073,6 +1020,21 @@ impl Par {
     }
     fn chunk(&self, n: usize) -> usize {
         if self.cfg.chunk > 0 { self.cfg.chunk } else { (n / (self.cfg.workers * 8)).clamp(1, 256) }
+    }
+
+    /// Has the workers expand `n` states of `frontier` from position `lo`; the reports sorted by
+    /// position, and where they stopped. The fingerprint set is theirs to read while they run.
+    fn run(&mut self, ck: &mut Checker, init: bool, frontier: Arc<Batch>, lo: usize, n: usize, lvl: u32, chunk: usize) -> (Vec<ChunkOut>, usize) {
+        let t1 = ck.ev.host.borrow().now_ms();
+        if self.stats.0 == 0 && self.times.0 == 0.0 {
+            self.times.0 = t1 - self.t0;
+        }
+        let eng = self.engine.as_mut().unwrap();
+        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
+        let out = eng.run(init, frontier, lo, n, lvl, chunk);
+        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
+        self.times.1 += ck.ev.host.borrow().now_ms() - t1;
+        out
     }
 
     fn init(&mut self, ck: &mut Checker, cands: &[StateRef], events: &mut dyn Events) -> usize {
@@ -1084,27 +1046,17 @@ impl Par {
         let mut f = Batch::new(0);
         for s in cands {
             if !ser_state(s, nvars, &mut f.bytes) {
-                self.give_up(ck, events, UNSENDABLE);
+                self.give_up(events, UNSENDABLE);
                 return 0;
             }
             f.offs.push(f.bytes.len());
         }
         let frontier = Arc::new(f);
-        let t1 = ck.ev.host.borrow().now_ms();
-        if self.stats.0 == 0 && self.times.0 == 0.0 {
-            self.times.0 = t1 - self.t0;
-        }
         let chunk = self.chunk(n);
-        let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
-        let (chunks, stop) = eng.run(true, frontier.clone(), 1, chunk);
-        let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
+        let (chunks, stop) = self.run(ck, true, frontier.clone(), 0, n, 1, chunk);
         let t2 = ck.ev.host.borrow().now_ms();
-        self.times.1 += t2 - t1;
         let p = stop.min(n);
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(ck.states.len());
         let mut pos = 0;
         let mut event: Option<Event> = None;
         for c in chunks {
@@ -1125,11 +1077,11 @@ impl Par {
                 }
                 let e = &c.ent[ei];
                 ei += 1;
-                let nid = ck.states.len() as u32;
+                let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
-                    ck.states.push(ck.empty.clone());
+                    ck.note_level(1);
+                    ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
-                    ck.level.push(1);
                     ck.act.push(-1);
                     ck.inits.push(nid);
                     if record {
@@ -1141,8 +1093,7 @@ impl Par {
                     }
                     ck.depth = ck.depth.max(1);
                     ck.init_distinct += 1;
-                    found.bytes.extend_from_slice(frontier.get(c.start + k));
-                    found.offs.push(found.bytes.len());
+                    ck.queue.push(nid as usize, frontier.get(c.start + k));
                 }
             }
             pos += upto;
@@ -1150,21 +1101,12 @@ impl Par {
         assert_eq!(pos, p, "parallel search: a part of the initial states is missing");
         self.stats.1 += p as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
-        if found.len() > 0 {
-            let found = Arc::new(found);
-            self.store.push(found.clone());
-            if p == n {
-                self.next = Some(found);
-            }
-        }
         if p < n {
             match event {
-                Some(Event::Fallback(why)) => self.strike(ck, events, &why),
+                Some(Event::Fallback(why)) => self.strike(events, &why),
                 _ => {
                     self.off = true;
                     self.engine = None;
-                    self.next = None;
-                    self.materialize(ck, 0);
                     self.stats.2 = Some("violation or error".into());
                 }
             }
@@ -1172,49 +1114,37 @@ impl Par {
         p
     }
 
-    fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
-        let (a, b) = (ck.head, ck.states.len());
-        let n = b - a;
+    /// The states from `a` on, up to `b`, as one batch in memory: a batch of the queue (read back from
+    /// disk when it went there), or the states found by the sequential search serialized now. None when
+    /// one of them cannot be serialized.
+    fn slice(ck: &mut Checker, a: usize, b: usize) -> Option<(Arc<Batch>, usize, usize)> {
+        if Rc::ptr_eq(&ck.states[a - ck.base], &ck.empty) {
+            return Some(ck.queue.slice(a, b));
+        }
         let nvars = ck.model.vars.len();
-        if !self.ready(ck, events, n) {
-            // this level is searched sequentially
-            self.next = None;
-            self.materialize(ck, a);
-            return false;
-        }
-        let frontier = match self.next.take() {
-            Some(f) if f.base == a && f.len() == n => f,
-            _ => {
-                let mut f = Batch::new(a);
-                for i in a..b {
-                    if !ser_state(&ck.states[i], nvars, &mut f.bytes) {
-                        self.give_up(ck, events, UNSENDABLE);
-                        return false;
-                    }
-                    f.offs.push(f.bytes.len());
-                }
-                Arc::new(f)
+        let mut f = Batch::new(a);
+        let mut i = a;
+        while i < b && f.bytes.len() < ck.queue.chunk() {
+            let s = &ck.states[i - ck.base];
+            if Rc::ptr_eq(s, &ck.empty) {
+                break;
             }
-        };
-        let lvl = ck.level[a];
-        let chunk = self.chunk(n);
-        let t1 = ck.ev.host.borrow().now_ms();
-        if self.stats.0 == 0 && self.times.0 == 0.0 {
-            self.times.0 = t1 - self.t0;
+            if !ser_state(s, nvars, &mut f.bytes) {
+                return None;
+            }
+            f.offs.push(f.bytes.len());
+            i += 1;
         }
-        let eng = self.engine.as_mut().unwrap();
-        // the workers read the fingerprint set while they run; nobody writes
-        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
-        let (chunks, stop) = eng.run(false, frontier, lvl, chunk);
-        let eng = self.engine.as_mut().unwrap();
-        std::mem::swap(&mut ck.fps, &mut *eng.fps.write().unwrap_or_else(|e| e.into_inner()));
+        let n = f.len();
+        Some((Arc::new(f), 0, n))
+    }
 
-        let t2 = ck.ev.host.borrow().now_ms();
-        self.times.1 += t2 - t1;
-        // merge, in state order, everything before the first state a worker stopped at
-        let p = stop.min(n);
+    /// Takes in the reports for the states from `at` on, in state order, up to position `p`, where the
+    /// first worker stopped: the first occurrence of a fingerprint gets the next id, as in the sequential
+    /// search. The event that stopped the worker at `p`, if one did.
+    fn merge(ck: &mut Checker, chunks: Vec<ChunkOut>, at: usize, p: usize, lvl: u32) -> Option<Event> {
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(b);
+        let nvars = ck.model.vars.len();
         let mut pos = 0;
         let mut event: Option<Event> = None;
         for c in chunks {
@@ -1228,7 +1158,7 @@ impl Par {
             let upto = c.done.min(p - c.start);
             let (mut ei, mut boff) = (0, 0);
             for k in 0..upto {
-                let sid = a + c.start + k;
+                let sid = at + c.start + k;
                 let (generated, entries) = c.src[k];
                 ck.generated += generated;
                 let mut fresh = 0u32;
@@ -1239,12 +1169,12 @@ impl Par {
                     boff += e.len as usize;
                     let id = match e.kind {
                         CAND => {
-                            let nid = ck.states.len() as u32;
+                            let nid = ck.count() as u32;
                             match ck.fps.put(e.fp, nid) {
                                 None => {
-                                    ck.states.push(ck.empty.clone());
+                                    ck.note_level(lvl + 1);
+                                    ck.states.push_back(ck.empty.clone());
                                     ck.parent.push(sid as u32);
-                                    ck.level.push(lvl + 1);
                                     ck.act.push(e.act as i32);
                                     if record {
                                         ck.succ.push(vec![]);
@@ -1253,8 +1183,8 @@ impl Par {
                                             ss.push(vec![]);
                                         }
                                     }
-                                    found.bytes.extend_from_slice(bytes);
-                                    found.offs.push(found.bytes.len());
+                                    ck.queue.push(nid as usize, bytes);
+                                    ck.depth = ck.depth.max(lvl + 1);
                                     fresh += 1;
                                     nid
                                 }
@@ -1268,48 +1198,69 @@ impl Par {
                         ck.succ[sid].push(id);
                         ck.succ_act[sid].push(e.act);
                         if let Some(ss) = &mut ck.succ_state {
-                            ss[sid].push(self.de.borrow_mut().state(bytes, nvars));
+                            ss[sid].push(ck.queue.decode(bytes, nvars));
                         }
                     }
                 }
-                ck.outdeg.push(fresh);
+                ck.note_outdegree(fresh);
             }
             pos += upto;
         }
         assert_eq!(pos, p, "parallel search: a part of the level is missing");
-        debug_assert!(NO_PARENT as usize > ck.states.len());
-        ck.head = a + p;
-        ck.cur_level = lvl;
-        self.stats.0 += 1;
-        self.stats.1 += p as u64;
-        self.times.2 += ck.ev.host.borrow().now_ms() - t2;
-        let complete = p == n;
-        if found.len() > 0 {
-            ck.depth = ck.depth.max(lvl + 1);
-            let found = Arc::new(found);
-            self.store.push(found.clone());
-            if complete {
-                self.next = Some(found);
-            }
+        debug_assert!(NO_PARENT as usize > ck.count());
+        event
+    }
+
+    /// Searches the level that starts at `ck.head` with the workers, a slice of it at a time, so that
+    /// only one slice of the frontier has to be in memory.
+    fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
+        let (a, b) = (ck.head, ck.count());
+        let n = b - a;
+        if !self.ready(ck, events, n) {
+            // this level is searched sequentially
+            return false;
         }
-        if !complete {
-            match event {
-                Some(Event::Fallback(why)) => self.strike(ck, events, &why),
-                _ => {
-                    // the sequential search re-expands state `head` and reports what the worker met
-                    self.off = true;
-                    self.engine = None;
-                    self.next = None;
-                    self.materialize(ck, ck.head);
-                    self.stats.2 = Some("violation or error".into());
+        let lvl = ck.level_of(a);
+        let chunk = self.chunk(n);
+        let mut first = true;
+        while ck.head < b {
+            let at = ck.head;
+            let (frontier, lo, hi) = match Self::slice(ck, at, b) {
+                Some(f) => f,
+                None => {
+                    self.give_up(events, UNSENDABLE);
+                    return !first;
                 }
+            };
+            let (chunks, stop) = self.run(ck, false, frontier, lo, hi - lo, lvl, chunk);
+            let t2 = ck.ev.host.borrow().now_ms();
+            // merge, in state order, everything before the first state a worker stopped at
+            let p = stop.min(hi - lo);
+            let event = Self::merge(ck, chunks, at, p, lvl);
+            ck.head = at + p;
+            ck.cur_level = lvl;
+            self.stats.0 += first as u64;
+            first = false;
+            self.stats.1 += p as u64;
+            self.times.2 += ck.ev.host.borrow().now_ms() - t2;
+            ck.release();
+            if p < hi - lo {
+                match event {
+                    Some(Event::Fallback(why)) => self.strike(events, &why),
+                    _ => {
+                        // the sequential search re-expands state `head` and reports what the worker met
+                        self.off = true;
+                        self.engine = None;
+                        self.stats.2 = Some("violation or error".into());
+                    }
+                }
+                return true;
             }
-            return true;
         }
         let now = ck.ev.host.borrow().now_ms();
         if now - ck.last_progress > 60000.0 {
             ck.last_progress = now;
-            events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
+            events.progress(ck.depth, ck.generated, ck.count() as u64, (ck.count() - ck.head) as u64);
         }
         true
     }

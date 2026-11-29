@@ -117,6 +117,8 @@ pub struct Liveness<'a, 'b> {
     e_state: Option<Vec<Option<StateRef>>>,
     state_cache: HashMap<usize, Vec<u8>>,
     edge_cache: HashMap<usize, Vec<u8>>,
+    /// the states read, by id modulo its length (see `state`)
+    states: Vec<Option<(usize, StateRef)>>,
     groups: Option<Vec<Group>>,
     pub tautology: bool,
 }
@@ -136,6 +138,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             e_state: None,
             state_cache: HashMap::new(),
             edge_cache: HashMap::new(),
+            states: vec![],
             groups: None,
             tautology: false,
         }
@@ -397,8 +400,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
     // ---- graph ----
     fn build_graph(&mut self) {
         let c = self.checker;
-        let s_count = c.states.len();
+        let s_count = c.count();
         self.s = s_count;
+        self.states = vec![None; state_table_len(c)];
         let mut e_count = s_count;
         for i in 0..s_count {
             e_count += c.succ[i].len();
@@ -437,6 +441,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         if with_states {
             self.e_state = Some(e_state);
         }
+        #[cfg(feature = "memstats")]
+        eprintln!("mem build-graph states={} edges={} live={:.1}MB peak={:.1}MB", s_count, self.e_to.len(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
     }
 
     fn eval_atom(&self, id: usize, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
@@ -464,6 +470,21 @@ impl<'a, 'b> Liveness<'a, 'b> {
         ev.n_assigned.set(0);
     }
 
+    /// State `i`. Most states are held serialized (see `Checker::state_at`), so the states read are kept
+    /// in a table with room for as many as the memory budget of the queue allows: when all of them fit,
+    /// each is decoded once.
+    fn state(&mut self, i: usize) -> StateRef {
+        let k = i & (self.states.len() - 1);
+        match &self.states[k] {
+            Some((j, s)) if *j == i => s.clone(),
+            _ => {
+                let s = self.checker.state_at(i);
+                self.states[k] = Some((i, s.clone()));
+                s
+            }
+        }
+    }
+
     // Evaluate a non-temporal live expression at a state (and, for action level, along edge `e`).
     fn eval_le(&mut self, x: &LE, s: usize, e: i64) -> R<bool> {
         match x {
@@ -486,14 +507,14 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 Ok(false)
             }
             LE::Atom { id, lvl } => {
-                let c = self.checker;
                 if *lvl <= 1 {
                     let n = self.s;
                     let hit = self.state_cache.entry(*id).or_insert_with(|| vec![0; n])[s];
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
-                    let v = self.eval_atom(*id, &c.states[s], None)?;
+                    let st = self.state(s);
+                    let v = self.eval_atom(*id, &st, None)?;
                     self.state_cache.get_mut(id).unwrap()[s] = if v { 2 } else { 1 };
                     return Ok(v);
                 }
@@ -508,9 +529,10 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 }
                 let next = match self.e_state.as_ref().and_then(|es| es[e].clone()) {
                     Some(t) => t,
-                    None => c.states[self.e_to[e] as usize].clone(),
+                    None => self.state(self.e_to[e] as usize),
                 };
-                let v = self.eval_atom(*id, &c.states[s], Some(&next))?;
+                let st = self.state(s);
+                let v = self.eval_atom(*id, &st, Some(&next))?;
                 self.edge_cache.get_mut(id).unwrap()[e] = if v { 2 } else { 1 };
                 Ok(v)
             }
@@ -842,6 +864,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
             n += 1;
         }
         let n_count = n_state.len();
+        #[cfg(feature = "memstats")]
+        eprintln!("mem product parts={} nodes={} edges={} live={:.1}MB peak={:.1}MB", p_count, n_count, adj.iter().map(|v| v.len()).sum::<usize>(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
         // group PEMs by their EA constraints
         let mut by_ea: Vec<(String, Vec<usize>)> = vec![];
         for (pi, pem) in pems.iter().enumerate() {
@@ -1151,7 +1175,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             if s == last {
                 continue;
             }
-            steps.push(TraceStep { state: c.states[s as usize].clone(), action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s });
+            steps.push(TraceStep { state: c.state_at(s as usize), action: if i == 0 { None } else { act_of(pre_edges[i - 1]) }, id: s });
             last = s;
         }
         let loop_start = steps.len() - 1;
@@ -1168,7 +1192,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 have_loop_action = loop_action.is_some();
                 break;
             }
-            steps.push(TraceStep { state: c.states[s as usize].clone(), action: act_of(cyc_edges[i - 1]), id: s });
+            steps.push(TraceStep { state: c.state_at(s as usize), action: act_of(cyc_edges[i - 1]), id: s });
             last = s;
         }
         if !have_loop_action && steps.len() - 1 > loop_start && steps[steps.len() - 1].id == steps[loop_start].id {
@@ -1184,6 +1208,33 @@ impl<'a, 'b> Liveness<'a, 'b> {
         r.loop_action = loop_action;
         Ok(r)
     }
+}
+
+/// The room for decoded states in `Liveness::states`: a power of two, at least 4096, at most one slot
+/// per state, and no more states than take the queue's memory budget, by the size of a sample of them.
+fn state_table_len(c: &Checker) -> usize {
+    let n = c.count();
+    let all = n.max(1).next_power_of_two();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // no state to sample: the initial states or the constraints left none
+        if n == 0 {
+            return all;
+        }
+        let k = n.min(64);
+        let mut bytes = 0usize;
+        for j in 0..k {
+            let s = c.state_at(j * n / k);
+            bytes = s.with(|vals| vals.iter().map(crate::stepcache::vsize).fold(bytes.saturating_add(48 + 16 * vals.len()), usize::saturating_add));
+        }
+        let fit = c.queue.budget() / (bytes / k).max(1);
+        if fit >= n {
+            return all;
+        }
+        return (1usize << fit.max(1).ilog2()).max(1 << 12).min(all);
+    }
+    #[cfg(target_arch = "wasm32")]
+    all.min(1 << 12)
 }
 
 struct Graph<'g> {
@@ -1234,11 +1285,11 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             return (r, checker);
         }
         prepared = Some((live.atoms, live.atom_ids, live.groups.take().unwrap_or_default()));
-        events.liveness("branches", branches, checker.depth, checker.generated, checker.states.len() as u64);
+        events.liveness("branches", branches, checker.depth, checker.generated, checker.count() as u64);
     }
     let mut result = checker.run(events);
     if result.status == "ok" && branches > 0 {
-        events.liveness("start", branches, checker.depth, checker.generated, checker.states.len() as u64);
+        events.liveness("start", branches, checker.depth, checker.generated, checker.count() as u64);
         let (atoms, atom_ids, groups) = prepared.take().unwrap();
         let mut live = Liveness::new(model, &checker);
         live.atoms = atoms;
@@ -1250,8 +1301,10 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             Err(e) => result = checker.error(checker.describe_err(&e, true), None),
         }
         if result.status == "ok" {
-            events.liveness("end", branches, checker.depth, checker.generated, checker.states.len() as u64);
+            events.liveness("end", branches, checker.depth, checker.generated, checker.count() as u64);
         }
+        #[cfg(feature = "memstats")]
+        checker.mem_report("after-liveness");
     }
     if result.status == "ok" {
         if let Some(r) = check_postconditions(model, &checker) {

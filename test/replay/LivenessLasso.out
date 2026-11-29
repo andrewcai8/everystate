@@ -1,0 +1,100 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/LivenessLasso.tla
+Semantic processing of module LivenessLasso
+Starting... (T)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 5 distinct states generated at T.
+Progress(5) at T: 692 states generated, 283 distinct states found, 0 states left on queue.
+Checking temporal properties for the complete state space with 283 total distinct states at (T)
+Error: Temporal properties were violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+/\ x = 3
+/\ y = 0
+/\ pad = <<0, 0, 0>>
+
+State 2: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 4
+/\ y = 1
+/\ pad = <<0, 0, 0>>
+
+State 3: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 5
+/\ y = 0
+/\ pad = <<0, 1, 0>>
+
+State 4: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 6
+/\ y = 2
+/\ pad = <<0, 1, 0>>
+
+State 5: <Loop line 7, col 9 to line 7, col 75 of module LivenessLasso>
+/\ x = 4
+/\ y = 0
+/\ pad = <<2, 1, 0>>
+
+State 6: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 5
+/\ y = 2
+/\ pad = <<2, 0, 0>>
+
+State 7: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 6
+/\ y = 2
+/\ pad = <<2, 0, 2>>
+
+State 8: <Loop line 7, col 9 to line 7, col 75 of module LivenessLasso>
+/\ x = 4
+/\ y = 0
+/\ pad = <<2, 0, 2>>
+
+State 9: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 5
+/\ y = 0
+/\ pad = <<2, 0, 2>>
+
+State 10: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 6
+/\ y = 2
+/\ pad = <<2, 0, 0>>
+
+State 11: <Loop line 7, col 9 to line 7, col 75 of module LivenessLasso>
+/\ x = 4
+/\ y = 0
+/\ pad = <<2, 0, 0>>
+
+State 12: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 5
+/\ y = 2
+/\ pad = <<2, 0, 0>>
+
+State 13: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 6
+/\ y = 2
+/\ pad = <<2, 0, 2>>
+
+State 14: <Loop line 7, col 9 to line 7, col 75 of module LivenessLasso>
+/\ x = 4
+/\ y = 0
+/\ pad = <<2, 0, 2>>
+
+State 15: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 5
+/\ y = 0
+/\ pad = <<2, 0, 2>>
+
+State 16: <Inc line 6, col 8 to line 6, col 88 of module LivenessLasso>
+/\ x = 6
+/\ y = 0
+/\ pad = <<2, 0, 0>>
+
+Back to state 2: <Loop line 7, col 9 to line 7, col 75 of module LivenessLasso>
+
+Finished checking temporal properties in 00s at T
+692 states generated, 283 distinct states found, 0 states left on queue.
+Finished in at (T)
+exit 13

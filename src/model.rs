@@ -323,7 +323,8 @@ pub fn build_model(root_name: &str, resolve: SourceResolver, cfg: &Config, host:
     // native overrides for bundled modules
     apply_overrides(&loader);
     let ev = Evaluator::create();
-    *ev.host.borrow_mut() = host;
+    // every effect of the specification, from its constants on, is noted (see `Watched`)
+    *ev.host.borrow_mut() = Rc::new(crate::host::Watched(host));
     let vars = tlc_variable_order(&root);
     for (i, v) in vars.iter().enumerate() {
         v.idx.set(i as i32);

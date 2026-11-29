@@ -123,8 +123,20 @@ operators.
 ## Multiple workers
 
 `-workers N` (or `-workers auto`, one per core) searches on N threads in the native binary. State
-counts, depth, verdict and the counterexample are the same as with one worker. Operators whose
-effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
+counts, depth and verdict are the same as with one worker. What the search prints up to a violation
+(the initial states, progress, the start of the temporal checking, what PrintT printed) is its own,
+and the report of the violation (the error, the counterexample and the counts after it) is what one
+worker prints: a new search with one worker prints it (see Memory) when it finds the same kind of
+violation of the same property with the same counts, at the same point of the search's output.
+TLC's workers, and those of everystate 0.4.1, can print another counterexample from one run to the
+next, since which worker gets where first decides it. As with 0.4.1, a specification whose
+evaluation depends on what each thread has cached can be searched otherwise by workers: steps that
+read how a set is written (ToString or PrintT of `1..3` against `{1, 2, 3}`), each worker having its
+own step cache, or a definition holding a set filter that reads `TLCGet("level")`, evaluated first
+at another level in each thread. Where the search with one worker then finds another result, the
+verdict and counts printed are the workers' search's, without the counterexample, and a line on
+standard error says so: no verdict but the search's is printed, and no line twice. Operators
+whose effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
 the WebAssembly build is single-threaded.
@@ -258,10 +270,30 @@ With one worker everystate is 1.3x to 6.7x faster than tla-ts and 1.2x to 11.6x 
 the 14 models that run long enough to measure, and uses less memory than TLC on all of them. All 15
 models, four-worker results, memory and the method are in [BENCHMARK.md](BENCHMARK.md).
 
+## Memory
+
+As TLC does, everystate keeps a fingerprint and a parent link for each state it has expanded, not
+the state. The states still to be expanded are held within `-frontier-mb N` (by default a quarter
+of the available memory), and past it in temporary files in `TMPDIR` (where that is a tmpfs, they
+take memory too). A model with 141 million states runs in 8 GB. Liveness checking and `-dump` keep
+every state, serialized and spilled past the budget.
+
+While the states found take less than a sixteenth of that budget (at most 256 MB), none is dropped,
+and a counterexample among them is printed from them. A counterexample some of whose states were
+dropped, or that workers found, is printed by a new run of the same binary, which takes the
+process over: one worker, every state held from the start, as everystate 0.4.1 held them, up to the
+violation. It takes about as long again as the search did to get there and as much memory as 0.4.1
+takes. The new run's report is printed only once it has ended and said it printed one for the
+violation the search found. If the search ran a command or wrote a file anywhere (in a constant, an
+ASSUME, a step, a temporal property) or read the clock, which a new run would do again, or the new
+run fails, finds another result, or runs out of memory or time (it is stopped at nine tenths of the
+available memory, `EVERYSTATE_TRACE_MB`, or after `EVERYSTATE_TRACE_TIMEOUT` seconds), the verdict
+and counts are printed without the counterexample and a line on standard error says why. The
+WebAssembly build keeps every state. See [MEMORY.md](MEMORY.md).
+
 ## Not supported
 
-Disk-backed state storage (everything is in memory, so a few
-million distinct states is the practical limit), Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs
+Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs
 are parsed and skipped).
 
 ## Development

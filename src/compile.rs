@@ -1681,16 +1681,19 @@ impl Comp {
                     }
                     let x = as_set(x(cx)?)?;
                     let y = as_set(y(cx)?)?;
-                    if x.reducible() && (diff || y.reducible()) {
+                    if !diff {
+                        return cx.ev.set_cap(x, y);
+                    }
+                    if x.reducible() {
                         let mut out = Vec::new();
                         for e in x.elems()? {
-                            if y.contains(e)? != diff {
+                            if !y.contains(e)? {
                                 out.push(e.clone());
                             }
                         }
                         return Ok(SetV::of(out));
                     }
-                    Ok(Value::Set(Rc::new(SetV::new(if diff { SetK::Diff(x, y) } else { SetK::Cap(x, y) }))))
+                    Ok(Value::Set(Rc::new(SetV::new(SetK::Diff(x, y)))))
                 })
             }
             K::SetEnum if a.len() == 1 => {
