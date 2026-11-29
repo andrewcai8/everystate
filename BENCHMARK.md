@@ -302,7 +302,7 @@ Each was checked against Java TLC; repro specs are in `repro/`
 | `LazyUnion` | `UNION` of a non-enumerable set stays lazy | fixed in `src/` meanwhile |
 | `LazyParam` | an operator parameter applied as a function is forced only at the point used | fixed in `src/` meanwhile |
 | `MCBase` + `Base` | `Op <- Replacement` does not replace `Op` inside its own instance | fixed in `src/` meanwhile |
-| `PrecConflict` | `SUBSET S \cup T` is a parse error ("Precedence conflict between ops ...") | accepted |
+| `PrecConflict` | `SUBSET S \cup T` parses: SANY gives SUBSET, UNION and DOMAIN precedence 10-13, not the book's 8 and 9 (`DOMAIN a + b` is the conflict) | accepted |
 | `PrecConflict2` | `2 * -x` is a parse error: unary minus as right operand of an infix operator of precedence 13 or more | accepted |
 | `StepRef` | a step reference with arguments, `<1>1!(v)`, parses | parse error |
 | `AxiomSkip` | `AXIOM` is parsed and resolved but never evaluated; only `ASSUME` / `ASSUMPTION` are | evaluated, so the model fails |

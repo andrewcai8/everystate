@@ -1,5 +1,6 @@
 ---- MODULE PrecConflict ----
-\* SANY: "Precedence conflict between ops SUBSET ... and \cup" (prefix 8-8 against infix 8-8).
+\* TLC 1.7.4 accepts this: SANY puts SUBSET, UNION and DOMAIN at precedence 10-13, so `\cup` (8) ends the SUBSET operand.
+\* `DOMAIN x + y` is the conflict (10-13 against 10).
 EXTENDS Naturals
 VARIABLE x
 S == {1}
