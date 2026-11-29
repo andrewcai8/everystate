@@ -49,6 +49,73 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
+/// The host of the search: a file written or a command run makes what the specification evaluates
+/// depend on the order of exploration (see `intern::order_dependent`).
+pub struct Watched(pub HostRef);
+impl Host for Watched {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        crate::intern::note_order_dependent();
+        self.0.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        crate::intern::note_order_dependent();
+        self.0.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.0.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        crate::intern::note_order_dependent();
+        self.0.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.0.print(s)
+    }
+    fn now_ms(&self) -> f64 {
+        self.0.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.0.cwd()
+    }
+}
+
+/// The host while a trace is rebuilt: the steps were taken once, so what they print or write is not
+/// printed or written again.
+pub struct Muted(pub HostRef);
+impl Host for Muted {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read_file(path)
+    }
+    fn write_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn append_file(&self, _: &str, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.0.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.0.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.0.exec(command, env)
+    }
+    fn print(&self, _: &str) {}
+    fn now_ms(&self) -> f64 {
+        self.0.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.0.cwd()
+    }
+}
+
 /// "yyyy-MM-dd HH:mm:ss" (UTC) for a time in milliseconds since the epoch.
 pub fn timestamp(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;

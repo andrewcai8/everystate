@@ -5,6 +5,7 @@ use crate::intern::*;
 use crate::model::*;
 use crate::value::*;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -309,7 +310,14 @@ pub struct Checker<'a> {
     pub model: &'a Model,
     pub ev: &'static Evaluator,
     pub opts: CheckOptions,
-    pub states: Vec<StateRef>,
+    /// The full states held, ids `base ..` (see `state_at`): every state while the graph is recorded or
+    /// once `keep` is set, else only those not yet expanded. A trace rebuilds the others from the parent
+    /// links (`trace_to`).
+    pub states: VecDeque<StateRef>,
+    pub base: usize,
+    /// Every state is kept: the graph is recorded, or the search evaluated an operator whose result depends
+    /// on the order of exploration, so that a state might not be rebuilt by evaluating its steps again.
+    pub(crate) keep: bool,
     pub parent: Vec<u32>,
     pub level: Vec<u32>,
     pub act: Vec<i32>,
@@ -408,7 +416,9 @@ impl<'a> Checker<'a> {
             model,
             ev,
             opts,
-            states: vec![],
+            states: VecDeque::new(),
+            base: 0,
+            keep: opts_record,
             parent: vec![],
             level: vec![],
             act: vec![],
@@ -466,7 +476,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let mb = |b: usize| b as f64 / 1048576.0;
-        let n = self.states.len().max(1);
+        let n = self.count().max(1);
         let fps = self.fps.keys.capacity() * 8 + self.fps.ids.capacity() * 4;
         let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.level.capacity() + self.act.capacity() + self.outdeg.capacity() + self.inits.capacity()) * 4;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
@@ -480,8 +490,8 @@ impl<'a> Checker<'a> {
             "mem {} lvl={} states={} queue={} live={:.1}MB peak={:.1}MB base={:.1}MB fps={:.1}MB vecs={:.1}MB graph={:.1}MB store={:.1}MB rest={:.1}MB | per state: live={:.0}B fps={:.1}B vecs={:.1}B graph={:.1}B store={:.1}B rest={:.0}B",
             tag,
             self.cur_level,
-            self.states.len(),
-            self.states.len() - self.head.min(self.states.len()),
+            self.count(),
+            self.count() - self.head.min(self.count()),
             mb(live),
             mb(crate::memstats::peak()),
             mb(self.mem_base),
@@ -499,9 +509,16 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// State `i`. The states found by the parallel search are kept serialized and rebuilt on demand.
+    /// The number of distinct states found.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.base + self.states.len()
+    }
+
+    /// State `i`, which must be held (`i >= base`). The states found by the parallel search are kept
+    /// serialized and rebuilt on demand.
     pub fn state_at(&self, i: usize) -> StateRef {
-        let s = &self.states[i];
+        let s = &self.states[i - self.base];
         #[cfg(not(target_arch = "wasm32"))]
         if Rc::ptr_eq(s, &self.empty) {
             if let Some(p) = &self.par {
@@ -514,9 +531,9 @@ impl<'a> Checker<'a> {
     pub(crate) fn sync_stats(&self) {
         let st = &self.ev.stats;
         st.level.set(self.cur_level as i64);
-        st.distinct.set(self.states.len() as i64);
+        st.distinct.set(self.count() as i64);
         st.generated.set(self.generated as i64);
-        st.queue.set(self.states.len() as i64 - self.head as i64);
+        st.queue.set(self.count() as i64 - self.head as i64);
         st.diameter.set(self.depth as i64);
     }
     pub(crate) fn set_level(&mut self, l: u32) {
@@ -668,8 +685,8 @@ impl<'a> Checker<'a> {
             call_stack: None,
             code: None,
             generated: self.generated,
-            distinct: self.states.len() as u64,
-            queue: (self.states.len() - self.head.min(self.states.len())) as u64,
+            distinct: self.count() as u64,
+            queue: (self.count() - self.head.min(self.count())) as u64,
             depth: self.depth,
             init_generated: self.init_generated,
             init_distinct: self.init_distinct,
@@ -696,19 +713,87 @@ impl<'a> Checker<'a> {
         Some(Outdegree { min: d[0], avg, p95: d[p], max: d[d.len() - 1] })
     }
 
+    /// The shortest behaviour to state `id`: the states along its parent links. A state that is no longer
+    /// held is rebuilt as TLC does, by taking the same steps again from the initial state: the first
+    /// successor of its parent (in the order the search met them) that is in the model and has its id.
     pub fn trace_to(&self, id: usize) -> Vec<TraceStep> {
-        let mut out = vec![];
+        let mut ids = vec![];
         let mut i = id as u32;
-        loop {
-            let a = self.act[i as usize];
-            out.push(TraceStep { state: self.state_at(i as usize), action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
+        while i != NO_PARENT {
+            ids.push(i as usize);
             i = self.parent[i as usize];
-            if i == NO_PARENT {
-                break;
-            }
         }
-        out.reverse();
+        ids.reverse();
+        let ev = self.ev;
+        let rebuild = ids.first().is_some_and(|&i| i < self.base);
+        let saved = rebuild.then(|| {
+            let host = ev.host.borrow().clone();
+            *ev.host.borrow_mut() = Rc::new(crate::host::Muted(host.clone()));
+            (host, ev.stats.level.get(), ev.extra_generated.get())
+        });
+        let mut out: Vec<TraceStep> = Vec::with_capacity(ids.len());
+        for &i in &ids {
+            let a = self.act[i];
+            let state = if i >= self.base {
+                self.state_at(i)
+            } else {
+                let prev = out.last().map(|t| (&t.state, self.level[out.last().unwrap().id as usize]));
+                self.rebuild(prev, i as u32).unwrap_or_else(|| panic!("internal error: state {} of a trace could not be rebuilt from its parent", i + 1))
+            };
+            out.push(TraceStep { state, action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
+        }
+        if let Some((host, level, extra)) = saved {
+            *ev.host.borrow_mut() = host;
+            ev.stats.level.set(level);
+            ev.extra_generated.set(extra);
+        }
         out
+    }
+    /// State `id` again: the first initial state (`parent` None) or successor of `parent` (a state at the
+    /// given level) that the search would have given this id.
+    fn rebuild(&self, parent: Option<(&StateRef, u32)>, id: u32) -> Option<StateRef> {
+        let m = self.model;
+        let ev = self.ev;
+        let has_id = |t: &StateRef| matches!(self.fingerprint(t), Ok(fp) if self.fps.get(fp) == Some(id));
+        let (s, lvl) = match parent {
+            None => {
+                ev.stats.level.set(1);
+                let found = self.enumerate_init().ok()?;
+                return found.into_iter().find(|t| m.constraints.iter().all(|c| matches!(self.eval_pred(c, t, None), Ok(true))) && has_id(t));
+            }
+            Some(p) => p,
+        };
+        ev.stats.level.set(lvl as i64);
+        let (mut succs, mut acts) = (vec![], vec![]);
+        self.successors(s, &mut succs, &mut acts).ok()?;
+        succs.into_iter().find(|t| {
+            ev.stats.level.set(lvl as i64 + 1);
+            let in_model = m.constraints.iter().all(|c| matches!(self.eval_pred(c, t, None), Ok(true)));
+            ev.stats.level.set(lvl as i64);
+            let in_model = in_model && m.action_constraints.iter().all(|c| matches!(self.eval_pred(c, s, Some(t)), Ok(true)));
+            ev.stats.level.set(lvl as i64 + 1);
+            in_model && has_id(t)
+        })
+    }
+
+    /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
+    /// search turns out to depend on the order of exploration, every state from here on is kept.
+    pub(crate) fn release(&mut self) {
+        if self.keep {
+            return;
+        }
+        if crate::intern::order_dependent() {
+            self.keep = true;
+            return;
+        }
+        while self.base < self.head {
+            self.states.pop_front();
+            self.base += 1;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(p) = &mut self.par {
+            p.release(self.base);
+        }
     }
     fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Vec<TraceStep> {
         let mut tr = self.trace_to(sid);
@@ -926,11 +1011,11 @@ impl<'a> Checker<'a> {
                 }
                 if in_model {
                     let fp = self.fingerprint(&s)?;
-                    let nid = self.states.len();
+                    let nid = self.count();
                     id = nid as i64;
                     unseen = self.fps.put(fp, nid as u32).is_none();
                     if unseen {
-                        self.states.push(s.clone());
+                        self.states.push_back(s.clone());
                         self.parent.push(NO_PARENT);
                         self.level.push(1);
                         self.act.push(-1);
@@ -1090,7 +1175,10 @@ impl<'a> Checker<'a> {
     }
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
+        let host = self.ev.host.borrow().clone();
+        *self.ev.host.borrow_mut() = Rc::new(crate::host::Watched(host.clone()));
         let r = self.search(events);
+        *self.ev.host.borrow_mut() = host;
         #[cfg(feature = "memstats")]
         self.mem_report("search-end");
         #[cfg(not(target_arch = "wasm32"))]
@@ -1118,6 +1206,7 @@ impl<'a> Checker<'a> {
         if let Some(r) = self.check_assumptions() {
             return r;
         }
+        crate::intern::clear_order_dependent();
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::prepare(self);
         if let Some(r) = self.compute_init(events) {
@@ -1146,7 +1235,8 @@ impl<'a> Checker<'a> {
         }
         #[cfg(feature = "memstats")]
         let mut last_lvl = 0u32;
-        while self.head < self.states.len() && !ev.stats.stop_requested.get() {
+        while self.head < self.count() && !ev.stats.stop_requested.get() {
+            self.release();
             let sid = self.head;
             #[cfg(feature = "memstats")]
             if self.level[sid] != last_lvl {
@@ -1156,13 +1246,13 @@ impl<'a> Checker<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             if sid == self.level_end {
                 // a level starts here: it is searched by the workers when that pays
-                self.level_end = self.states.len();
+                self.level_end = self.count();
                 if crate::par::level(self, events) {
                     continue;
                 }
             }
             self.head += 1;
-            let s = self.states[sid].clone();
+            let s = self.state_at(sid);
             let lvl = self.level[sid];
             self.cur_level = lvl;
             self.sync_stats();
@@ -1176,7 +1266,7 @@ impl<'a> Checker<'a> {
                         let mut r = self.result(status);
                         r.message = Some(message);
                         r.trace = Some(self.trace_to(sid));
-                        r.queue = (self.states.len() - self.head) as u64;
+                        r.queue = (self.count() - self.head) as u64;
                         r
                     }
                     ref other => self.error(self.describe_err(other, true), Some(self.trace_to(sid))),
@@ -1233,11 +1323,11 @@ impl<'a> Checker<'a> {
                             Some(fp) => fp,
                             None => self.fingerprint(&t)?,
                         };
-                        let nid = self.states.len();
+                        let nid = self.count();
                         match self.fps.put(fp, nid as u32) {
                             None => {
                                 id = nid as i64;
-                                self.states.push(t.clone());
+                                self.states.push_back(t.clone());
                                 self.parent.push(sid as u32);
                                 self.level.push(lvl + 1);
                                 self.act.push(ai as i32);
@@ -1253,8 +1343,8 @@ impl<'a> Checker<'a> {
                                     ev.stats.diameter.set(self.depth as i64);
                                 }
                                 fresh += 1;
-                                ev.stats.distinct.set(self.states.len() as i64);
-                                ev.stats.queue.set(self.states.len() as i64 - self.head as i64);
+                                ev.stats.distinct.set(self.count() as i64);
+                                ev.stats.queue.set(self.count() as i64 - self.head as i64);
                             }
                             Some(ex) => {
                                 unseen = false;
@@ -1330,7 +1420,7 @@ impl<'a> Checker<'a> {
                 let now = ev.host.borrow().now_ms();
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;
-                    events.progress(self.depth, self.generated, self.states.len() as u64, (self.states.len() - self.head) as u64);
+                    events.progress(self.depth, self.generated, self.count() as u64, (self.count() - self.head) as u64);
                 }
             }
         }

@@ -932,8 +932,8 @@ impl Drop for Engine {
 pub struct Par {
     cfg: ParConfig,
     engine: Option<Engine>,
-    /// the states found by parallel levels, by ascending first id
-    store: Vec<Arc<Batch>>,
+    /// the states found by parallel levels that are held (see `Checker::states`), by ascending first id
+    store: std::collections::VecDeque<Arc<Batch>>,
     /// the states the last parallel level found: the next level, already serialized
     next: Option<Arc<Batch>>,
     de: RefCell<De>,
@@ -952,7 +952,7 @@ pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
         if cfg.workers > 1 {
             let t0 = ck.t_start;
-            ck.par = Some(Box::new(Par { cfg, engine: None, store: vec![], next: None, de: RefCell::new(De::default()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0) }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, store: Default::default(), next: None, de: RefCell::new(De::default()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0) }));
             ck.level_end = ck.head;
         }
     }
@@ -1005,7 +1005,7 @@ pub fn finish(ck: &mut Checker) {
         par.engine = None;
         if ck.opts.record_graph {
             par.materialize(ck, 0);
-            par.store = vec![];
+            par.store.clear();
         }
         ck.par = Some(par);
     }
@@ -1016,6 +1016,12 @@ impl Par {
     pub fn store_bytes(&self) -> usize {
         self.store.iter().map(|b| b.bytes.capacity() + b.offs.capacity() * 8).sum()
     }
+    /// Forgets the batches whose states all come before `base`.
+    pub(crate) fn release(&mut self, base: usize) {
+        while self.store.front().is_some_and(|b| b.base + b.len() <= base) {
+            self.store.pop_front();
+        }
+    }
     /// State `i`, which the parallel search found.
     pub fn load(&self, i: usize, nvars: usize) -> StateRef {
         let k = self.store.partition_point(|b| b.base <= i) - 1;
@@ -1024,9 +1030,10 @@ impl Par {
     }
     /// Rebuilds the states from `from` on that exist in serialized form only.
     fn materialize(&mut self, ck: &mut Checker, from: usize) {
-        for i in from..ck.states.len() {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                ck.states[i] = self.load(i, ck.model.vars.len());
+        for i in from.max(ck.base)..ck.count() {
+            let k = i - ck.base;
+            if Rc::ptr_eq(&ck.states[k], &ck.empty) {
+                ck.states[k] = self.load(i, ck.model.vars.len());
             }
         }
     }
@@ -1108,7 +1115,7 @@ impl Par {
         self.times.1 += t2 - t1;
         let p = stop.min(n);
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(ck.states.len());
+        let mut found = Batch::new(ck.count());
         let mut pos = 0;
         let mut event: Option<Event> = None;
         for c in chunks {
@@ -1129,9 +1136,9 @@ impl Par {
                 }
                 let e = &c.ent[ei];
                 ei += 1;
-                let nid = ck.states.len() as u32;
+                let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
-                    ck.states.push(ck.empty.clone());
+                    ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
                     ck.level.push(1);
                     ck.act.push(-1);
@@ -1156,7 +1163,7 @@ impl Par {
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
         if found.len() > 0 {
             let found = Arc::new(found);
-            self.store.push(found.clone());
+            self.store.push_back(found.clone());
             if p == n {
                 self.next = Some(found);
             }
@@ -1177,7 +1184,7 @@ impl Par {
     }
 
     fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
-        let (a, b) = (ck.head, ck.states.len());
+        let (a, b) = (ck.head, ck.count());
         let n = b - a;
         let nvars = ck.model.vars.len();
         if !self.ready(ck, events, n) {
@@ -1191,7 +1198,7 @@ impl Par {
             _ => {
                 let mut f = Batch::new(a);
                 for i in a..b {
-                    if !ser_state(&ck.states[i], nvars, &mut f.bytes) {
+                    if !ser_state(&ck.states[i - ck.base], nvars, &mut f.bytes) {
                         self.give_up(ck, events, UNSENDABLE);
                         return false;
                     }
@@ -1243,10 +1250,10 @@ impl Par {
                     boff += e.len as usize;
                     let id = match e.kind {
                         CAND => {
-                            let nid = ck.states.len() as u32;
+                            let nid = ck.count() as u32;
                             match ck.fps.put(e.fp, nid) {
                                 None => {
-                                    ck.states.push(ck.empty.clone());
+                                    ck.states.push_back(ck.empty.clone());
                                     ck.parent.push(sid as u32);
                                     ck.level.push(lvl + 1);
                                     ck.act.push(e.act as i32);
@@ -1281,7 +1288,7 @@ impl Par {
             pos += upto;
         }
         assert_eq!(pos, p, "parallel search: a part of the level is missing");
-        debug_assert!(NO_PARENT as usize > ck.states.len());
+        debug_assert!(NO_PARENT as usize > ck.count());
         ck.head = a + p;
         ck.cur_level = lvl;
         self.stats.0 += 1;
@@ -1291,7 +1298,7 @@ impl Par {
         if found.len() > 0 {
             ck.depth = ck.depth.max(lvl + 1);
             let found = Arc::new(found);
-            self.store.push(found.clone());
+            self.store.push_back(found.clone());
             if complete {
                 self.next = Some(found);
             }
@@ -1313,7 +1320,7 @@ impl Par {
         let now = ck.ev.host.borrow().now_ms();
         if now - ck.last_progress > 60000.0 {
             ck.last_progress = now;
-            events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
+            events.progress(ck.depth, ck.generated, ck.count() as u64, (ck.count() - ck.head) as u64);
         }
         true
     }

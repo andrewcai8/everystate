@@ -397,7 +397,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
     // ---- graph ----
     fn build_graph(&mut self) {
         let c = self.checker;
-        let s_count = c.states.len();
+        let s_count = c.count();
         self.s = s_count;
         let mut e_count = s_count;
         for i in 0..s_count {
@@ -1238,11 +1238,11 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             return (r, checker);
         }
         prepared = Some((live.atoms, live.atom_ids, live.groups.take().unwrap_or_default()));
-        events.liveness("branches", branches, checker.depth, checker.generated, checker.states.len() as u64);
+        events.liveness("branches", branches, checker.depth, checker.generated, checker.count() as u64);
     }
     let mut result = checker.run(events);
     if result.status == "ok" && branches > 0 {
-        events.liveness("start", branches, checker.depth, checker.generated, checker.states.len() as u64);
+        events.liveness("start", branches, checker.depth, checker.generated, checker.count() as u64);
         let (atoms, atom_ids, groups) = prepared.take().unwrap();
         let mut live = Liveness::new(model, &checker);
         live.atoms = atoms;
@@ -1254,7 +1254,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             Err(e) => result = checker.error(checker.describe_err(&e, true), None),
         }
         if result.status == "ok" {
-            events.liveness("end", branches, checker.depth, checker.generated, checker.states.len() as u64);
+            events.liveness("end", branches, checker.depth, checker.generated, checker.count() as u64);
         }
         #[cfg(feature = "memstats")]
         checker.mem_report("after-liveness");
