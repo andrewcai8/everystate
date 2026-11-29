@@ -13,10 +13,18 @@
 //   states so that the step cache warms (`stepCache`); intersections, differences and unions of lazy sets
 //   held in a state and tested for membership with values of another type, past the 1024 states at which
 //   the sequential search starts spilling (`lazyOps`).
-// The whole output (verdict, counts, every trace state and action, what PrintT printed, exit status),
-// apart from times and the worker count, must be the one 0.4.1 prints with one worker, in every mode of
-// test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3 workers on every level, and 3
-// workers with every state spilled.
+// - (round 5) effects (`effects`): an ALIAS that prints and runs a command, a command or a file write in
+//   a constant (CONSTANT C <- Op), in the set an action is split over, in the symmetry set, in an ASSUME,
+//   in a temporal property or the set it quantifies over, or in a step; what they leave in side.log and
+//   side.csv is part of the output. Workers and one worker that disagree (`disagree`): a set filter
+//   reading the level in a definition the initial predicate uses, and z' = y across an interval and its
+//   elements under a temporal property, so that each thread's caches decide what the search finds.
+// The whole output (verdict, counts, every trace state and action, what PrintT printed, the files the
+// specification wrote, exit status), apart from times and the worker count, must be the one 0.4.1 prints
+// with one worker, in every mode of test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3
+// workers on every level, and 3 workers with every state spilled. Every output must also be coherent
+// (`incoherent`): no line twice or out of order, no pass after a violation, the counts after the start of
+// the temporal checking those of the line before it.
 //
 // usage: node test/replay-fuzz.mjs --base <0.4.1 binary> [--bin <binary>] [--n 1000] [--seed 1]
 //          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print] [--tlc <command>]
@@ -25,12 +33,17 @@
 //   --tlc runs TLC (a command that takes TLC's arguments) on a specification whose output is the same in
 //   every mode but not 0.4.1's: it is counted apart when its verdict is TLC's and not 0.4.1's (TLC tests
 //   both sides of a difference on membership, which 0.4.1 did not once it had the elements).
-// A specification whose output under 0.4.1 is not the same twice is counted apart, not compared, and so
-// is a passing one that differs only with workers where 0.4.1 with the same workers prints the same:
-// 0.4.1's own workers can differ from its one worker (a definition is cached in each thread when first
-// evaluated, so a set filter that reads TLCGet("level") is enumerated at another level in a worker, and
-// which thread does it first is a race). A violation found with workers is printed as one worker prints
-// it, so a violating specification is compared with 0.4.1's one worker in every mode.
+// A specification whose output under 0.4.1 is not the same twice is counted apart, not compared. Where the
+// output is not 0.4.1's at one worker by design, it is counted apart when it is what the design says:
+// - a behaviour of dropped states, or found with workers, after the search ran a command or wrote a file:
+//   0.4.1's verdict, counts and files without the behaviour (and without what an ALIAS printed or ran),
+//   with a line on standard error;
+// - with workers (0.4.1's own workers differ from its one worker: each thread caches a definition when it
+//   first evaluates it, and its own steps), what the search printed is the search's own, as 0.4.1's
+//   workers print it: a pass as 0.4.1 with 3 workers prints it; a violation with the report one worker
+//   prints, when the new search with one worker finds the same violation with the same counts at the same
+//   point of the output; otherwise the search's verdict and counts without the behaviour, as 0.4.1 with 3
+//   workers prints them, with a line on standard error.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -350,23 +363,115 @@ function specLazyOps(r, name) {
   return finish(L, ['INIT Init', 'NEXT Next', 'INVARIANT Inv'], view, r);
 }
 
+// ---- round 5 ----
+// Effects: what a second search would do again (`unrepeatable`), wherever the specification has them, and
+// an ALIAS that prints and runs a command, which only the report of a behaviour evaluates.
+const sh = tag => `IOExec(<<"sh", "-c", "echo ${tag} >> side.log">>).exitValue`;
+function specEffects(r, name) {
+  const width = r.pick([0, 3, 20, 1100]);
+  const end = width + 2 + r.int(4);
+  const where = r.shuffle(['const', 'split', 'sym', 'assume', 'live', 'bound', 'step', 'csv']).slice(0, r.int(3));
+  const alias = r.chance(0.6) ? r.pick(['print', 'run', 'both', 'csv']) : '';
+  const sym = where.includes('sym');
+  const vars = sym ? ['x', 'p'] : ['x'];
+  const vt = `<<${vars.join(', ')}>>`;
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, TLC, IOUtils, CSV'];
+  if (sym) L.push('CONSTANT P');
+  if (where.includes('const')) L.push('CONSTANT C', `MakeC == ${sh('const')}`);
+  L.push(`VARIABLES ${vars.join(', ')}`);
+  if (where.includes('assume')) L.push(`ASSUME ${sh('assume')} = 0`);
+  if (sym) L.push(`Perms == IF ${sh('sym')} = 0 THEN Permutations(P) ELSE {}`);
+  L.push(`Init == x \\in 0..${width}${sym ? ' /\\ p \\in P' : ''}`);
+  const c = where.includes('const') ? ' + C' : '';
+  const step = where.includes('step') ? ` /\\ (x = ${width + 1} => ${sh('step')} = 0)` : '';
+  const stutter = r.chance(0.7) ? `\n  \\/ x = ${end} /\\ UNCHANGED ${vt}` : '';
+  const move = `x < ${end} /\\ x' = x + 1${c}${sym ? " /\\ p' = p" : ''}${step}`;
+  L.push(where.includes('split') ? `Next == \\E i \\in {${sh('split')}} : (${move.replace("x + 1", "x + 1 + i")})${stutter}` : `Next ==\n  \\/ ${move}${stutter}`);
+  const fair = r.chance(0.5) ? ` /\\ WF_${vt}(Next)` : '';
+  L.push(`Spec == Init /\\ [][Next]_${vt}${fair}`);
+  const props = [];
+  if (where.includes('live')) props.push(['Live', `<>(x = ${r.pick([end, end + 7])} /\\ ${sh('live')} = ${r.pick([0, 9])})`]);
+  if (where.includes('csv')) props.push(['LiveCsv', `<>(x = ${end} /\\ CSVWrite("%s", <<x>>, "side.csv") /\\ x = ${r.pick([end, end + 7])})`]);
+  if (where.includes('bound')) props.push(['Bound', `\\E i \\in {${sh('bound')}} : <>(x = ${r.pick([end, end + 7])} + i)`]);
+  if (r.chance(0.2)) props.push(['LivePlain', `<>(x = ${r.pick([end, end + 7])})`]);
+  for (const [n, d] of props) L.push(`${n} == ${d}`);
+  L.push(`Inv == x # ${r.chance(0.6) ? end - r.int(2) : end + 5}`);
+  if (alias) {
+    const f = { print: 'p |-> PrintT(<<"alias", x>>)', run: `r |-> IF x = ${end - 1} THEN IOExec(<<"sh", "-c", "echo alias >> side.log">>).exitValue ELSE 0`,
+      both: `p |-> PrintT(<<"alias", x>>), r |-> IF x = ${end - 1} THEN IOExec(<<"sh", "-c", "echo alias >> side.log">>).exitValue ELSE 0`,
+      csv: 'w |-> CSVWrite("alias %s", <<x>>, "side.csv")' }[alias];
+    L.push(`Alias == [x |-> x, ${f}]`);
+  }
+  L.push('====');
+  const cfg = [];
+  if (sym) cfg.push('CONSTANT P = {p1, p2}', 'SYMMETRY Perms');
+  if (where.includes('const')) cfg.push('CONSTANT C <- MakeC');
+  cfg.push(props.length ? 'SPECIFICATION Spec' : r.pick(['SPECIFICATION Spec', 'INIT Init\nNEXT Next']));
+  for (const [n] of props) cfg.push(`PROPERTY ${n}`);
+  cfg.push('INVARIANT Inv');
+  if (alias) cfg.push('ALIAS Alias');
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: stutter || r.chance(0.5) ? [] : ['-deadlock'] };
+}
+
+// Workers and one worker that disagree: a definition holding a level-reading filter that the initial
+// predicate or an invariant uses (each thread evaluates it first at its own level), and z' = y across an
+// interval and its elements past the step cache's warm-up, under a temporal property or an invariant.
+function specDisagree(r, name) {
+  if (r.chance(0.5)) {
+    const width = r.pick([10, 20, 300]);
+    const lvl = r.pick(['= 0', '= 1', '>= 1', '< 2']);
+    const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', 'VARIABLES x, y',
+      `D == {e \\in SUBSET {0, 1} : TLCGet("level") ${lvl}}`,
+      `Init == x \\in 0..${width} /\\ y = IF x = 0 THEN Cardinality(D) ELSE 0`,
+      `Next == x < ${width + 10} /\\ x' = x + 1 /\\ y' = ${r.pick(['y', 'Cardinality(D)'])}`,
+      `Inv == (x = ${1 + r.int(width)} => Cardinality(D) ${r.pick(['= 0', '= 4', '>= 1'])}) /\\ (x # ${width + 5 + r.int(10)})`];
+    const live = r.chance(0.3);
+    if (live) L.push('Spec == Init /\\ [][Next]_<<x, y>>', `Live == <>(Cardinality(D) ${r.pick(['= 4', '= 0'])})`);
+    L.push('====');
+    const cfg = live ? ['SPECIFICATION Spec', 'INVARIANT Inv', 'PROPERTY Live'] : ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+    return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: r.chance(0.5) ? [] : ['-deadlock'] };
+  }
+  const [t, elems] = r.pick([['1..3', '{1, 2, 3}'], ['0..1', '{0, 1}'], ['SUBSET {0}', '{{}, {0}}']]);
+  const width = r.pick([300, 600, 1100]);
+  const str = x => JSON.stringify(x);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, TLC', 'VARIABLES x, y, z, f',
+    'Init ==', `  /\\ x \\in 0..${width}`, `  /\\ y = IF x = 0 THEN ${t} ELSE IF x = 1 THEN ${elems} ELSE {x + 10}`, '  /\\ z = {}', '  /\\ f = 0',
+    'Next ==', "  \\/ /\\ f = 0 /\\ z' = y /\\ x' = x /\\ y' = y /\\ f' = 1",
+    `  \\/ /\\ x = 1 /\\ f = 1 /\\ ToString(z) = ${str(elems)} /\\ x' = 1000 /\\ y' = y /\\ z' = z /\\ f' = 1`,
+    '  \\/ /\\ x = 1000 /\\ UNCHANGED <<x, y, z, f>>',
+    '  \\/ /\\ x # 1 /\\ x < 1000 /\\ f = 1 /\\ UNCHANGED <<x, y, z, f>>',
+    `  \\/ /\\ x = 1 /\\ f = 1 /\\ ToString(z) # ${str(elems)} /\\ UNCHANGED <<x, y, z, f>>`,
+    'Spec == Init /\\ [][Next]_<<x, y, z, f>>'];
+  const kind = r.pick(['live', 'live', 'inv']);
+  if (kind === 'live') L.push(`Live == ${r.pick(['<>(x # 1000)', '<>(x = 9999)', '[](x = 1000 => <>(x = 2000))', '<>[](x # 1000)'])}`);
+  L.push(`Inv == x # ${r.pick([1000, 2000])}`, '====');
+  const cfg = kind === 'live' ? ['SPECIFICATION Spec', 'PROPERTY Live'] : ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: [] };
+}
+
 function spec(r, name) {
-  const k = r.int(10);
-  return k < 4 ? specViews(r, name) : k < 6 ? specLevelDef(r, name) : k < 8 ? specStepCache(r, name) : specLazyOps(r, name);
+  const k = r.int(14);
+  return k < 4 ? specViews(r, name) : k < 6 ? specLevelDef(r, name) : k < 8 ? specStepCache(r, name) : k < 10 ? specLazyOps(r, name) : k < 12 ? specEffects(r, name) : specDisagree(r, name);
 }
 
 // ---- running ----
 const norm = (s, dir) => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T').replace(/with \d+ workers? on \d+ cores/, 'with W')
   .replace(/Finished in \d+\w*( \d+\w+)?/, 'Finished in').replace(/\(([\d,]+) s\/min\)|\(([\d,]+) ds\/min\)/g, '(R)')
   .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
+const SIDE = ['side.log', 'side.csv'];
 function run(bin, dir, name, flags, env) {
+  for (const f of SIDE) fs.rmSync(path.join(dir, f), { force: true });
   return new Promise(resolve => {
     const p = spawn(bin, [...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir, env: { ...process.env, ...env } });
-    let out = '';
+    let out = '', err = '';
     p.stdout.on('data', d => { out += d; });
-    p.stderr.on('data', d => { out += d; });
+    p.stderr.on('data', d => { err += d; });
     const t = setTimeout(() => p.kill('SIGKILL'), TIMEOUT);
-    p.on('close', (code, sig) => { clearTimeout(t); resolve({ out: norm(out, dir) + `exit ${code ?? sig}\n`, timedOut: sig === 'SIGKILL' }); });
+    p.on('close', (code, sig) => {
+      clearTimeout(t);
+      const files = SIDE.filter(f => fs.existsSync(path.join(dir, f))).map(f => `${f}:\n${fs.readFileSync(path.join(dir, f), 'utf8')}`).join('');
+      resolve({ out: norm(out + err, dir) + `exit ${code ?? sig}\n` + files, timedOut: sig === 'SIGKILL' });
+    });
   });
 }
 
@@ -379,7 +484,33 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersVerdict: 0, workersPrints: 0, workersLevel: 0, tlc: 0, tlcView: 0 }, outcomes = {}, diffs = [];
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, effects: 0, tlc: 0, tlcView: 0 }, outcomes = {}, diffs = [];
+// Why an output cannot be a run's: a line twice or out of order, or a verdict after another.
+export function incoherent(out) {
+  const lines = out.split('\n'), why = [];
+  const count = re => lines.filter(l => re.test(l)).length;
+  if (count(/^Computing initial states\.\.\.$/) > 1) why.push('the initial states announced twice');
+  if (count(/^Finished computing initial states/) > 1) why.push('the initial states finished twice');
+  const fin = lines.findIndex(l => l.startsWith('Finished computing initial states'));
+  if (fin >= 0 && lines.slice(fin).some(l => /violated by the initial state|^While working on the initial state/.test(l))) why.push('an initial state violated after the initial states finished');
+  const pass = lines.some(l => l.startsWith('Model checking completed. No error has been found.'));
+  if (pass && lines.some(l => /^Error: /.test(l))) why.push('a pass and an error');
+  const t = lines.findIndex(l => /^Checking (\d+ branches of )?temporal properties for the complete state space/.test(l));
+  if (t >= 0) {
+    const p = lines[t - 1]?.match(/^Progress\(\d+\) at T: ([\d,]+) states generated, ([\d,]+) distinct states found, 0 states left on queue\.$/);
+    const end = lines.slice(t).find(l => /^\d+ states generated, \d+ distinct states found, \d+ states left on queue\.$/.test(l))?.match(/^(\d+) states generated, (\d+) distinct/);
+    if (p && end && (p[1].replaceAll(',', '') !== end[1] || p[2].replaceAll(',', '') !== end[2])) why.push('the counts after the temporal checking differ from those before it');
+    if ((pass || lines.some(l => l.startsWith('Error: Temporal properties were violated'))) && !lines.slice(t).some(l => l.startsWith('Finished checking temporal properties'))) why.push('the temporal checking never finished');
+  }
+  return why;
+}
+// The output without the behaviour and what only the report of a behaviour evaluates (an ALIAS: what it
+// printed, the commands it ran, the lines it wrote), and without the line that says it is not printed.
+const NOT_PRINTED = /^everystate: the behavior is not printed: .*\n/gm;
+const bare = out => out.replace(NOT_PRINTED, '')
+  .replace(/^Error: The behavior up to this point is:\n[\s\S]*?(?=^(\d+ states generated|Finished in|The error occurred when|Error: ))/m, '')
+  .replace(/^Error: The following behavior constitutes a counter-example:\n[\s\S]*?(?=^Finished checking temporal properties)/m, '')
+  .replace(/^<<"alias", \d+>>\n/gm, '').replace(/^alias( \d+)?\n/gm, '').replace(/^(side\.log|side\.csv):\n(?=side\.|$)/gm, '');
 const passes = out => out.includes('No error has been found');
 const verdict = out => passes(out) ? 'no error' : (out.match(/^Error: (.*)$/m)?.[1] ?? 'other').replace(/\d+/g, 'N');
 const counts = out => out.match(/^\d+ states generated, \d+ distinct states found, \d+ states left on queue\.$/m)?.[0];
@@ -422,21 +553,39 @@ async function one(i) {
     console.log(`${line} ${dir}`);
     if (!keep) fs.rmSync(dir, { recursive: true, force: true });
   };
+  // an output a run cannot have is a difference whatever else holds
+  const broken = bad.find(([, out]) => incoherent(out).length);
+  if (broken) {
+    tally.diff++;
+    diffs.push(`DIFF ${dir} with ${broken[0]}: ${incoherent(broken[1]).join(', ')}`);
+    fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+    for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+    console.log(diffs.at(-1));
+    return;
+  }
   if (bad.length) {
     const again = await run(BASE, dir, name, s.flags, {});
     if (again.out !== want.out) { tally.unstable++; return; }
-    // With workers, a passing search prints what 0.4.1's workers print (each thread has its own caches,
-    // and so can 0.4.1's), and a violation is reported as one worker reports it, after what the search
-    // printed (PrintT), which 0.4.1's workers print too. Up to three tries of 0.4.1 with 3 workers.
+    // the search ran a command or wrote a file, so a behaviour of dropped states or found with workers is
+    // not printed: 0.4.1's verdict, counts and files, each effect once, with a line on standard error
+    const unrepeatable = /the behavior is not printed: the search ran a command, wrote a file or read the clock/;
+    if (bad.every(([, out]) => unrepeatable.test(out) && bare(out) === bare(want.out))) return done('effects', 'EFFECTS-ONCE-NO-BEHAVIOUR');
+    // With workers, what the search printed is its own, as 0.4.1's workers print it (each thread has its
+    // own caches, and so do 0.4.1's): a pass as 0.4.1 with 3 workers prints it; a violation with the report
+    // one worker prints; or, where the new search with one worker finds another result, the search's own
+    // verdict and counts without the behaviour, with a line on standard error. Up to six tries of 0.4.1
+    // with 3 workers.
     if (bad.every(([label]) => label.startsWith('3 workers'))) {
       const seen = [];
-      const as = out => (passes(out) && seen.includes(out)) || (reportPart(out) === reportPart(want.out) && [want.out, ...seen].some(w => searchPart(w) === searchPart(out)));
-      for (let k = 0; k < 5 && !bad.every(([, out]) => as(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+      const own = /the behavior is not printed: a new search with one worker does not find the same violation/;
+      const as = out => own.test(out) ? [want.out, ...seen].some(w => !passes(w) && bare(w) === bare(out))
+        : (passes(out) && seen.includes(out)) || (!passes(out) && reportPart(out) === reportPart(want.out) && [want.out, ...seen].some(w => searchPart(w) === searchPart(out)));
+      for (let k = 0; k < 6 && !bad.every(([, out]) => as(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
       if (bad.every(([, out]) => as(out))) {
         fs.writeFileSync(path.join(dir, 'base-3-workers.out'), seen.join('----\n'));
-        if (bad.some(([, out]) => verdict(out) !== v)) {
+        if (bad.some(([, out]) => own.test(out))) {
           const t = TLC ? kind(await tlc(dir, name, s.flags)) : 'not run';
-          return done('workersVerdict', `AS-0.4.1-WITH-WORKERS (with one worker: ${v}; with workers: ${verdict(bad[0][1])}; TLC: ${t})`);
+          return done('workersOwn', `THE-SEARCH-VERDICT-WITHOUT-BEHAVIOUR (with one worker: ${v}; with workers: ${verdict(bad.find(([, out]) => own.test(out))[1])}; TLC: ${t})`);
         }
         if (bad.some(([, out]) => !passes(out))) return done('workersPrints', 'AS-ONE-WORKER-AFTER-THE-SEARCH-PRINTS');
         return done('workers', 'AS-0.4.1-WITH-WORKERS');
@@ -477,7 +626,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersVerdict} different only with workers, and in their verdict, as 0.4.1 with 3 workers (each thread's step cache), ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state)`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where the search ran a command or wrote a file and a behaviour of dropped states or found with workers is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state)`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
