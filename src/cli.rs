@@ -437,6 +437,8 @@ fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, elap
     // EVERYSTATE_TRACE_TIMEOUT (seconds), else a generous bound on a search like the first one
     let limit = std::env::var("EVERYSTATE_TRACE_TIMEOUT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0 + 3.0 * elapsed_ms / 1000.0 * workers.max(1) as f64);
     let start = std::time::Instant::now();
+    // looked at often at first: most new searches take milliseconds
+    let mut nap = std::time::Duration::from_micros(100);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -445,7 +447,10 @@ fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, elap
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            }
             Err(e) => return Err(format!("the new search could not be waited for ({})", e)),
         }
     };
