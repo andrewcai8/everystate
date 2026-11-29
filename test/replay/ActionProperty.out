@@ -1,0 +1,41 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/ActionProperty.tla
+Semantic processing of module ActionProperty
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+Error: Action property ActProp is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ pad = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 2: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 1
+/\ pad = <<0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 3: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 2
+/\ pad = <<0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 4: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 3
+/\ pad = <<0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 5: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 4
+/\ pad = <<0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 6: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 5
+/\ pad = <<0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+State 7: <Next line 6, col 9 to line 6, col 71 of module ActionProperty>
+/\ x = 6
+/\ pad = <<0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20>>
+
+7 states generated, 7 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 7.
+Finished in at (T)
+exit 13

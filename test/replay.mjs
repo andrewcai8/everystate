@@ -1,0 +1,53 @@
+// Traces of states that are no longer held, against everystate 0.4.1, which held every state: for each
+// case in test/replay/ the whole output (verdict, counts, every trace state and action, exit status) must
+// be the one 0.4.1 printed, in <Case>.out, apart from times, the worker count and the clock. Each case runs
+// with one worker, with every state serialized and spilled (-frontier-mb 0), with 4 workers on every level,
+// and with the trace taken from a new search instead of the replay (EVERYSTATE_REBUILD=rerun).
+//
+// usage: node test/replay.mjs [--bin path/to/everystate] [--update]
+//   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2);
+const opt = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
+const here = import.meta.dirname;
+const bin = path.resolve(opt('--bin', process.env.EVERYSTATE_CMD ?? path.resolve(here, '../target/release/everystate')));
+const update = args.includes('--update');
+const cases = path.join(here, 'replay');
+const runs = [
+  ['1 worker', [], {}],
+  ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
+  ['4 workers', ['-workers', '4'], { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' }],
+  ['rerun', [], { EVERYSTATE_REBUILD: 'rerun' }],
+];
+// the case's own directory, so that a module it instantiates and the file it reads are found
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-test-'));
+for (const f of fs.readdirSync(cases)) if (/\.(tla|cfg)$/.test(f)) fs.copyFileSync(path.join(cases, f), path.join(dir, f));
+const norm = s => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T').replace(/with \d+ workers? on \d+ cores/, 'with W')
+  .replace(/Finished in \d+\w*( \d+\w+)?/, 'Finished in').replace(/\(([\d,]+) s\/min\)|\(([\d,]+) ds\/min\)/g, '(R)')
+  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
+function run(name, flags, env) {
+  fs.writeFileSync(path.join(dir, 'data.json'), '[1]');
+  const r = spawnSync(bin, [...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 120000, maxBuffer: 1 << 28 });
+  return norm((r.stdout ?? '') + (r.stderr ?? '')) + `exit ${r.status ?? r.signal}\n`;
+}
+let failed = 0;
+for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f => f.slice(0, -4)).sort()) {
+  const expected = path.join(cases, `${name}.out`);
+  if (update) {
+    fs.writeFileSync(expected, run(name, [], {}));
+    console.log(`wrote ${name}.out`);
+    continue;
+  }
+  const want = fs.readFileSync(expected, 'utf8');
+  const bad = runs.filter(([, flags, env]) => run(name, flags, env) !== want).map(([what]) => what);
+  if (bad.length) failed++;
+  console.log(`${bad.length ? 'FAIL' : 'ok  '} ${name}${bad.length ? ': output differs from 0.4.1 with ' + bad.join(', ') : ''}`);
+}
+fs.rmSync(dir, { recursive: true, force: true });
+if (failed) {
+  console.log(`${failed} case(s) failed (bin: ${bin})`);
+  process.exit(1);
+}
