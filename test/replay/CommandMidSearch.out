@@ -1,0 +1,50 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/CommandMidSearch.tla
+Semantic processing of module Folds
+Semantic processing of module Functions
+Semantic processing of module FiniteSetsExt
+Semantic processing of module SequencesExt
+Semantic processing of module IOUtils
+Semantic processing of module CommandMidSearch
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 4 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 1
+
+State 2: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 5
+
+State 3: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 9
+
+State 4: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 13
+
+State 5: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 17
+
+State 6: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 21
+
+State 7: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 25
+
+State 8: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 29
+
+State 9: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 33
+
+State 10: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+x = 37
+
+38 states generated, 38 distinct states found, 3 states left on queue.
+The depth of the complete state graph search is 10.
+Finished in at (T)
+exit 12
+side.log:
+ran

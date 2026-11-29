@@ -9,7 +9,9 @@
 // What a case leaves in side.log (a command it ran, say) is part of its output. A case with a
 // <Case>.limit file runs, on Linux, with that many KB of address space: what 0.4.1 never builds must not
 // be built. A case with a <Case>.timeout file is stopped after that many seconds: what 0.4.1 never walks
-// through must not be walked through. A case with a <Case>.env file (JSON) runs with that environment.
+// through must not be walked through. A case with a <Case>.env file (JSON) runs with that environment. A
+// case with a <Case>.new.out file is compared with that instead: where this branch prints otherwise by
+// design, which the case's module says.
 //
 // usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
@@ -63,7 +65,9 @@ for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f =
     console.log(`wrote ${name}.out`);
     continue;
   }
-  const want = fs.readFileSync(expected, 'utf8');
+  // where this branch prints otherwise than 0.4.1 by design, the case says why and <Case>.new.out has it
+  const own = path.join(cases, `${name}.new.out`);
+  const want = fs.readFileSync(fs.existsSync(own) ? own : expected, 'utf8');
   const bad = runs.filter(([, flags, env]) => run(name, flags, env) !== want).map(([what]) => what);
   if (bad.length) failed++;
   console.log(`${bad.length ? 'FAIL' : 'ok  '} ${name}${bad.length ? ': output differs from 0.4.1 with ' + bad.join(', ') : ''}`);
