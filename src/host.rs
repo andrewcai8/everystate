@@ -49,11 +49,13 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
-/// The host of the search: a file written or a command run makes what the specification evaluates
-/// depend on the order of exploration (see `intern::order_dependent`).
+/// The host of the search: what the specification reads from files may change while the search runs (by
+/// its own writes or anyone else's), and a file written or a command run is an effect, so each makes what
+/// it evaluates depend on the order of exploration (see `intern::order_dependent`).
 pub struct Watched(pub HostRef);
 impl Host for Watched {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        crate::intern::note_order_dependent();
         self.0.read_file(path)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
@@ -65,6 +67,7 @@ impl Host for Watched {
         self.0.append_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
+        crate::intern::note_order_dependent();
         self.0.exists(path)
     }
     fn env(&self) -> Vec<(String, String)> {

@@ -631,6 +631,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", fmt(v))),
     });
     m.op("JavaTime", 0, |ev, _| {
+        worker_impure("the clock");
         let s = (ev.host.borrow().now_ms() / 1000.0).floor() as i64;
         Ok(Value::Int(s & 0x7fffffff))
     });

@@ -319,6 +319,13 @@ pub struct Checker<'a> {
     /// Every state is kept: the graph is recorded, or the search evaluated an operator whose result depends
     /// on the order of exploration, so that a state might not be rebuilt by evaluating its steps again.
     pub(crate) keep: bool,
+    /// The fingerprint of all the variables of each state, kept when the fingerprint set tells states
+    /// apart by their VIEW or symmetry orbit only and states may be dropped: a rebuilt state must be the
+    /// one the search found, not another with the same view (see `is_state`). 0 = not fingerprintable
+    /// (the state is kept, see `note_full`). Otherwise empty: the fingerprint already covers every variable.
+    pub(crate) full: Vec<u64>,
+    /// The search stops once it has found this many states (see `rerun`).
+    stop_at: usize,
     pub parent: Vec<u32>,
     /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
     pub level_start: Vec<usize>,
@@ -430,6 +437,8 @@ impl<'a> Checker<'a> {
             states: VecDeque::new(),
             base: 0,
             keep: opts_record,
+            full: vec![],
+            stop_at: usize::MAX,
             parent: vec![],
             level_start: vec![],
             act: vec![],
@@ -649,8 +658,31 @@ impl<'a> Checker<'a> {
     }
 
     pub fn fingerprint(&self, s: &StateRef) -> R<u64> {
-        let sum = if self.model.symmetry.is_none() && self.model.view.is_none() { s.with(|vals| fp_sum(&vals[..self.nvars]))? } else { fp_sum(&self.fingerprint_input(s)?)? };
-        Ok(fp_finish(sum))
+        if self.model.symmetry.is_none() && self.model.view.is_none() {
+            return self.full_fingerprint(s);
+        }
+        Ok(fp_finish(fp_sum(&self.fingerprint_input(s)?)?))
+    }
+    /// The fingerprint of all the variables of `s`: `fingerprint` with no VIEW and no SYMMETRY.
+    #[inline]
+    pub(crate) fn full_fingerprint(&self, s: &StateRef) -> R<u64> {
+        Ok(fp_finish(s.with(|vals| fp_sum(&vals[..self.nvars]))?))
+    }
+    /// Whether each state keeps its full fingerprint (`full`).
+    pub(crate) fn tracks_full(&self) -> bool {
+        !self.opts.record_graph && (self.model.view.is_some() || self.model.symmetry.is_some())
+    }
+    /// Records the full fingerprint of the state just given the next id (0 when it has none, and then it
+    /// and every later state are kept).
+    pub(crate) fn note_full(&mut self, full: u64) {
+        self.keep |= full == 0;
+        self.full.push(full);
+    }
+    fn note_full_of(&mut self, s: &StateRef) {
+        if self.tracks_full() {
+            let full = self.full_fingerprint(s).unwrap_or(0);
+            self.note_full(full);
+        }
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
@@ -760,9 +792,12 @@ impl<'a> Checker<'a> {
     }
 
     /// The shortest behaviour to state `id`: the states along its parent links. A state that is no longer
-    /// held is rebuilt as TLC does, by taking the same steps again from the initial state: the first
-    /// successor of its parent (in the order the search met them) that is in the model and has its id.
-    pub fn trace_to(&self, id: usize) -> Vec<TraceStep> {
+    /// held is found again as TLC does, by taking the search's steps again from the initial state
+    /// (`replay`), or else by searching again (`rerun`). Both take each step in the context the search took
+    /// it in, check that each state is the one the search found (`is_state`), and print or write nothing.
+    /// None only when neither gives the states back, which no known specification does: the verdict then
+    /// stands without its behaviour.
+    pub fn trace_to(&self, id: usize) -> Option<Vec<TraceStep>> {
         let mut ids = vec![];
         let mut i = id as u32;
         while i != NO_PARENT {
@@ -770,56 +805,123 @@ impl<'a> Checker<'a> {
             i = self.parent[i as usize];
         }
         ids.reverse();
-        let ev = self.ev;
-        let rebuild = ids.first().is_some_and(|&i| i < self.base);
-        let saved = rebuild.then(|| {
+        let states = if ids[0] >= self.base {
+            ids.iter().map(|&i| self.state_at(i)).collect()
+        } else {
+            let ev = self.ev;
+            let st = &ev.stats;
             let host = ev.host.borrow().clone();
+            let saved = (st.level.get(), st.distinct.get(), st.generated.get(), st.queue.get(), st.diameter.get(), ev.extra_generated.get(), crate::intern::order_dependent());
             *ev.host.borrow_mut() = Rc::new(crate::host::Muted(host.clone()));
-            (host, ev.stats.level.get(), ev.extra_generated.get())
-        });
-        let mut out: Vec<TraceStep> = Vec::with_capacity(ids.len());
-        for &i in &ids {
-            let a = self.act[i];
-            let state = if i >= self.base {
-                self.state_at(i)
-            } else {
-                let prev = out.last().map(|t| (&t.state, self.level_of(t.id as usize)));
-                self.rebuild(prev, i as u32).unwrap_or_else(|| panic!("internal error: state {} of a trace could not be rebuilt from its parent", i + 1))
-            };
-            out.push(TraceStep { state, action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
-        }
-        if let Some((host, level, extra)) = saved {
+            // EVERYSTATE_REBUILD=rerun: no replay (differential testing of the two ways)
+            let replayed = if std::env::var_os("EVERYSTATE_REBUILD").is_some_and(|v| v == "rerun") { None } else { self.replay(&ids) };
+            let states = replayed.or_else(|| self.rerun(&ids));
             *ev.host.borrow_mut() = host;
-            ev.stats.level.set(level);
-            ev.extra_generated.set(extra);
-        }
-        out
-    }
-    /// State `id` again: the first initial state (`parent` None) or successor of `parent` (a state at the
-    /// given level) that the search would have given this id.
-    fn rebuild(&self, parent: Option<(&StateRef, u32)>, id: u32) -> Option<StateRef> {
-        let m = self.model;
-        let ev = self.ev;
-        let has_id = |t: &StateRef| matches!(self.fingerprint(t), Ok(fp) if self.fps.get(fp) == Some(id));
-        let (s, lvl) = match parent {
-            None => {
-                ev.stats.level.set(1);
-                let found = self.enumerate_init().ok()?;
-                return found.into_iter().find(|t| m.constraints.iter().all(|c| matches!(self.eval_pred(c, t, None), Ok(true))) && has_id(t));
+            st.level.set(saved.0);
+            st.distinct.set(saved.1);
+            st.generated.set(saved.2);
+            st.queue.set(saved.3);
+            st.diameter.set(saved.4);
+            ev.extra_generated.set(saved.5);
+            if saved.6 {
+                crate::intern::note_order_dependent();
+            } else {
+                crate::intern::clear_order_dependent();
             }
-            Some(p) => p,
+            match states {
+                Some(states) => states,
+                None => {
+                    eprintln!("everystate: internal error: the behavior to state {} could not be rebuilt, so it is not printed", id + 1);
+                    return None;
+                }
+            }
         };
-        ev.stats.level.set(lvl as i64);
-        let (mut succs, mut acts) = (vec![], vec![]);
-        self.successors(s, &mut succs, &mut acts).ok()?;
-        succs.into_iter().find(|t| {
-            ev.stats.level.set(lvl as i64 + 1);
-            let in_model = m.constraints.iter().all(|c| matches!(self.eval_pred(c, t, None), Ok(true)));
-            ev.stats.level.set(lvl as i64);
-            let in_model = in_model && m.action_constraints.iter().all(|c| matches!(self.eval_pred(c, s, Some(t)), Ok(true)));
-            ev.stats.level.set(lvl as i64 + 1);
-            in_model && has_id(t)
-        })
+        Some(ids.iter().zip(states).map(|(&i, state)| TraceStep { state, action: usize::try_from(self.act[i]).ok(), id: i as i64 }).collect())
+    }
+    /// The states `ids`, a behaviour from an initial state, by taking the search's steps again: a state
+    /// that is not held is the first initial state, or successor of the state before it, in the order the
+    /// search met them, that is in the model and is the state the search found. None when one is not found.
+    fn replay(&self, ids: &[usize]) -> Option<Vec<StateRef>> {
+        let mut out: Vec<StateRef> = Vec::with_capacity(ids.len());
+        for (k, &id) in ids.iter().enumerate() {
+            if id >= self.base {
+                out.push(self.state_at(id));
+                continue;
+            }
+            let found = match out.last() {
+                None => self.search_init().ok()?.into_iter().find(|t| matches!(self.init_in_model(t), Ok(true)) && self.is_state(id, t)),
+                Some(s) => {
+                    let lvl = self.level_of(ids[k - 1]);
+                    self.ev.stats.level.set(lvl as i64);
+                    let (mut succs, mut acts) = (vec![], vec![]);
+                    self.successors(s, &mut succs, &mut acts).ok()?;
+                    succs.into_iter().find(|t| matches!(self.in_model(s, t, lvl), Ok(true)) && self.is_state(id, t))
+                }
+            };
+            out.push(found?);
+        }
+        Some(out)
+    }
+    /// The states `ids` from a new search that keeps every state and stops once it has found the last of
+    /// them that is not held. A state is dropped only once it has been expanded and the search has not yet
+    /// evaluated anything whose result depends on the order of exploration (see `release`), so up to there
+    /// this search takes the same steps and gives the same ids. None when it does not give them back.
+    fn rerun(&self, ids: &[usize]) -> Option<Vec<StateRef>> {
+        let last = ids.iter().copied().filter(|&i| i < self.base).max()?;
+        let mut ck = Checker::new(self.model, CheckOptions { check_deadlock: self.opts.check_deadlock, record_graph: false, par: None });
+        ck.keep = true;
+        ck.stop_at = last + 1;
+        ck.search(&mut NoEvents);
+        ids.iter()
+            .map(|&i| {
+                if i >= self.base {
+                    return Some(self.state_at(i));
+                }
+                let s = (i < ck.count()).then(|| ck.state_at(i))?;
+                self.is_state(i, &s).then_some(s)
+            })
+            .collect()
+    }
+    /// Whether `t` is state `id` as the search found it: its fingerprint, taken at the state's level as the
+    /// search took it, has that id, and so does its full fingerprint when the fingerprint set tells states
+    /// apart by VIEW or symmetry only.
+    fn is_state(&self, id: usize, t: &StateRef) -> bool {
+        self.ev.stats.level.set(self.level_of(id) as i64);
+        matches!(self.fingerprint(t), Ok(fp) if self.fps.get(fp) == Some(id as u32))
+            && (!self.tracks_full() || self.full.get(id).is_some_and(|&f| matches!(self.full_fingerprint(t), Ok(g) if g == f)))
+    }
+
+    /// Whether initial state `s` is in the model: the constraints, at level 1. The level stays 1, at which
+    /// the search takes the state's fingerprint.
+    pub(crate) fn init_in_model(&self, s: &StateRef) -> R<bool> {
+        self.ev.stats.level.set(1);
+        for c in &self.model.constraints {
+            if !self.eval_pred(c, s, None)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Whether successor `t` of `s`, a state at level `lvl`, is in the model: the constraints at the
+    /// successor's level, then the action constraints at the parent's. The level is then the successor's,
+    /// at which the search takes its fingerprint and checks the invariants.
+    pub(crate) fn in_model(&self, s: &StateRef, t: &StateRef, lvl: u32) -> R<bool> {
+        let level = &self.ev.stats.level;
+        level.set(lvl as i64 + 1);
+        for c in &self.model.constraints {
+            if !self.eval_pred(c, t, None)? {
+                return Ok(false);
+            }
+        }
+        level.set(lvl as i64);
+        for c in &self.model.action_constraints {
+            if !self.eval_pred(c, s, Some(t))? {
+                level.set(lvl as i64 + 1);
+                return Ok(false);
+            }
+        }
+        level.set(lvl as i64 + 1);
+        Ok(true)
     }
 
     /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
@@ -863,10 +965,10 @@ impl<'a> Checker<'a> {
         #[cfg(not(target_arch = "wasm32"))]
         self.queue.release(self.base);
     }
-    fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Vec<TraceStep> {
-        let mut tr = self.trace_to(sid);
+    fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Option<Vec<TraceStep>> {
+        let mut tr = self.trace_to(sid)?;
         tr.push(TraceStep { state: t.clone(), action: Some(a), id });
-        tr
+        Some(tr)
     }
 
     pub fn eval_pred(&self, p: &Pred, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
@@ -994,6 +1096,7 @@ impl<'a> Checker<'a> {
         ev.set_state(&buf, None);
         ev.init_mode.set(true);
         ev.prime_depth.set(0);
+        ev.call_depth.set(0);
         ev.n_assigned.set(0);
         fn go(ck: &Checker, preds: &[Pred], i: usize, buf: &StateRef, found: &mut Vec<StateRef>) -> R<()> {
             if i == preds.len() {
@@ -1037,13 +1140,20 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The initial states as the search enumerates them: before any state has a level (TLCGet("level")
+    /// is 0).
+    fn search_init(&self) -> R<Vec<StateRef>> {
+        self.ev.stats.level.set(0);
+        self.enumerate_init()
+    }
+
     // Enumerate initial states.
     fn compute_init(&mut self, #[allow(unused_variables)] events: &mut dyn Events) -> Option<CheckResult> {
         let m = self.model;
         if m.inits.is_empty() {
             return None;
         }
-        let found = match self.enumerate_init() {
+        let found = match self.search_init() {
             Ok(f) => f,
             Err(e) => {
                 return Some(match *e {
@@ -1070,14 +1180,7 @@ impl<'a> Checker<'a> {
             let mut unseen = true;
             let mut id: i64 = -1;
             let step: R<()> = (|| {
-                let mut in_model = true;
-                for c in &m.constraints {
-                    if !self.eval_pred(c, &s, None)? {
-                        in_model = false;
-                        break;
-                    }
-                }
-                if in_model {
+                if self.init_in_model(&s)? {
                     let fp = self.fingerprint(&s)?;
                     let nid = self.count();
                     id = nid as i64;
@@ -1085,6 +1188,7 @@ impl<'a> Checker<'a> {
                     if unseen {
                         self.note_level(1);
                         self.hold(&s);
+                        self.note_full_of(&s);
                         self.parent.push(NO_PARENT);
                         self.act.push(-1);
                         self.inits.push(nid as u32);
@@ -1303,7 +1407,7 @@ impl<'a> Checker<'a> {
         }
         #[cfg(feature = "memstats")]
         let mut last_lvl = 0u32;
-        while self.head < self.count() && !ev.stats.stop_requested.get() {
+        while self.head < self.count() && self.count() < self.stop_at && !ev.stats.stop_requested.get() {
             self.release();
             let sid = self.head;
             #[cfg(feature = "memstats")]
@@ -1333,11 +1437,11 @@ impl<'a> Checker<'a> {
                     Fail::Check { status, message } => {
                         let mut r = self.result(status);
                         r.message = Some(message);
-                        r.trace = Some(self.trace_to(sid));
+                        r.trace = self.trace_to(sid);
                         r.queue = (self.count() - self.head) as u64;
                         r
                     }
-                    ref other => self.error(self.describe_err(other, true), Some(self.trace_to(sid))),
+                    ref other => self.error(self.describe_err(other, true), self.trace_to(sid)),
                 };
             }
             let extra = ev.extra_generated.replace(0);
@@ -1345,7 +1449,7 @@ impl<'a> Checker<'a> {
             let mut fresh = 0u32;
             if flat && !succ_act.is_empty() {
                 if let Err(e) = self.parent_terms(&s, &mut pterms) {
-                    return self.error(self.describe_err(&e, true), Some(self.trace_to(sid)));
+                    return self.error(self.describe_err(&e, true), self.trace_to(sid));
                 }
             }
             for i in 0..succ_act.len() {
@@ -1369,23 +1473,7 @@ impl<'a> Checker<'a> {
                 let mut unseen = true;
                 let mut id: i64 = -1;
                 let step: R<()> = (|| {
-                    self.set_level(lvl + 1);
-                    for c in &m.constraints {
-                        if !self.eval_pred(c, &t, None)? {
-                            in_model = false;
-                            break;
-                        }
-                    }
-                    self.set_level(lvl);
-                    if in_model {
-                        for c in &m.action_constraints {
-                            if !self.eval_pred(c, &s, Some(&t))? {
-                                in_model = false;
-                                break;
-                            }
-                        }
-                    }
-                    self.set_level(lvl + 1);
+                    in_model = self.in_model(&s, &t, lvl)?;
                     if in_model {
                         let fp = match known_fp {
                             Some(fp) => fp,
@@ -1397,6 +1485,7 @@ impl<'a> Checker<'a> {
                                 id = nid as i64;
                                 self.note_level(lvl + 1);
                                 self.hold(&t);
+                                self.note_full_of(&t);
                                 self.parent.push(sid as u32);
                                 self.act.push(ai as i32);
                                 if record {
@@ -1430,13 +1519,13 @@ impl<'a> Checker<'a> {
                     Ok(())
                 })();
                 if let Err(e) = step {
-                    return self.error(self.describe_err(&e, true), Some(self.trace_plus(sid, &t, ai, -1)));
+                    return self.error(self.describe_err(&e, true), self.trace_plus(sid, &t, ai, -1));
                 }
                 if unseen {
                     for (ii, inv) in m.invariants.iter().enumerate() {
                         match self.eval_invariant(ii, &t) {
                             Err(e) => {
-                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), Some(self.trace_plus(sid, &t, ai, id)));
+                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), self.trace_plus(sid, &t, ai, id));
                                 r.code = Some(2111);
                                 if !in_model {
                                     r.call_stack = Some(self.nested_expressions(inv, &t, None));
@@ -1449,7 +1538,7 @@ impl<'a> Checker<'a> {
                             Ok(false) => {
                                 let mut r = self.result("invariant");
                                 r.name = Some(inv.name.clone());
-                                r.trace = Some(self.trace_plus(sid, &t, ai, id));
+                                r.trace = self.trace_plus(sid, &t, ai, id);
                                 if in_model {
                                     r.queue = r.queue.saturating_sub(1);
                                 }
@@ -1463,12 +1552,12 @@ impl<'a> Checker<'a> {
                 for p in &m.implied_actions {
                     match self.eval_pred(p, &s, Some(&t)) {
                         Err(e) => {
-                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), Some(self.trace_plus(sid, &t, ai, id)));
+                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), self.trace_plus(sid, &t, ai, id));
                         }
                         Ok(false) => {
                             let mut r = self.result("action-property");
                             r.name = Some(p.name.clone());
-                            r.trace = Some(self.trace_plus(sid, &t, ai, id));
+                            r.trace = self.trace_plus(sid, &t, ai, id);
                             if in_model && unseen {
                                 r.queue = r.queue.saturating_sub(1);
                             }
@@ -1481,7 +1570,7 @@ impl<'a> Checker<'a> {
             self.note_outdegree(fresh);
             if succ_act.is_empty() && self.opts.check_deadlock {
                 let mut r = self.result("deadlock");
-                r.trace = Some(self.trace_to(sid));
+                r.trace = self.trace_to(sid);
                 return r;
             }
             if sid & 1023 == 0 {
