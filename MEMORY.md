@@ -60,48 +60,68 @@ bytes.
   `-dump`, a specification that is order-dependent from ASSUME or its initial states on, see below,
   and the WebAssembly build, which keeps every state as 0.4.1 did) or met the violation before it
   dropped any. Otherwise (a state on the behaviour was dropped, or workers took part in the search)
-  the report is printed by a new run of the same binary (`cli::exact_run`, the hidden flag
-  `-exact-report`): one worker, every state held as a value from the start, no spill
+  the report is printed by a new run of the same binary (`cli::exact_run`): the first run execs
+  this program with the hidden flag `-exact-report FILE`, a process that holds only what FILE holds
+  (the first run's report without the behaviour, its exit status and what it found) and runs the new
+  search as its child (`-exact-child`), with one worker, every state held as a value from the start, no spill
   (`checker::KEEP_ALL`, an unlimited budget), which is how 0.4.1 holds them. Its caches (the
   definitions, the function memos, the step cache, the elements of lazy sets) start empty and fill
   as the search's own did, so what it prints is what 0.4.1 prints with one worker, by construction.
   Evaluation is not a pure function of the state, and no rebuild inside the search's process could
   give those caches the history they had: four reviews each found another cache that a replay of
   the steps or an in-process rerun saw filled otherwise. The new run reads the same specification
-  (it checks a hash of the configuration and the module sources, else stops), prints nothing until
+  (it checks a hash of the configuration and the module sources, else gives up), prints nothing until
   its report, and its report (verdict, behaviour, counts, exit status; "Finished in" counts from the
   first run's start) is printed after the first run's own output (header, what the search printed,
-  progress). The first run frees its states before it starts the new one.
-- **When there is no new run.** If the search ran a command, wrote or appended to a file or read
-  the clock (`intern::unrepeatable`), a new run would do it again or see another time; if the new
-  run passes its memory cap (nine tenths of the memory available when it starts, or
-  EVERYSTATE_TRACE_MB) or its time limit (60 s plus three times the first run's time times its
-  workers, or EVERYSTATE_TRACE_TIMEOUT), or the specification changed meanwhile: the verdict and
-  counts are printed without the behaviour (or, when every state was held, with the behaviour the
-  workers found) and a line on standard error says why. Never a behaviour that is not the search's
-  own or the new run's. The new run stops if the first one is gone (nobody would read its report).
+  progress), only if it found what the first run found: the same kind of verdict, property, message
+  and counts, reached at the same point of the first run's output (the initial states printed, the
+  temporal checking started). The child's output is held until it ends, and printed only if its last
+  line says it printed a report; anything else (a setup error once the specification was edited, a
+  panic, a signal, its memory or time limit, another result) prints the first run's report with a
+  line on standard error and the first run's exit status. The exec frees the first run's states.
+- **When there is no new run.** If the specification ran a command, wrote or appended to a file
+  anywhere (its constants, the actions it is split into, its symmetry set, an ASSUME, a step, a
+  temporal property; every evaluator's host is `host::Watched` from `model::build_model` on) or read
+  the clock (`intern::unrepeatable`, which nothing clears), a new run would do it again or see
+  another time; if the new run passes its memory cap (nine tenths of the memory available when it
+  starts, or EVERYSTATE_TRACE_MB) or its time limit (60 s plus three times the first run's time times
+  its workers, or EVERYSTATE_TRACE_TIMEOUT), both enforced by the process that waits for it, fails, or
+  finds another result: the verdict and counts are printed without the behaviour and a line on
+  standard error says why. That report is built from the result with no behaviour, so it evaluates
+  nothing of the specification (an ALIAS was evaluated there once, and printed or ran its commands
+  twice). With workers and every state held, a search that ran a command prints the behaviour the
+  workers found, from the states it holds. Never a behaviour that is not the search's own or the new
+  run's, and never a verdict but the search's.
 - **Evaluation.** Every evaluation starts at call depth 0, and a failed one no longer leaves the
   depth raised (it did, so an evaluation after an invariant failed deep in a recursion hit the
   recursion limit). Whether a state is in the model (constraints at the successor's level, action
   constraints at the parent's) is one function for the search loop and the workers.
-- **Sets read back from the queue** have lost what their elements' caches held. Only membership
-  answers differently with them and without, and only in whether a type error is reported: a union,
-  intersection or UNION answers from its elements once they are computed, as TLC's do once converted
-  (a fingerprinted state's always are), so one is written to the queue only with its elements
-  computed (a state holding one that is not is held as a value) and the reader computes them again;
-  a difference tests both its sides, as TLC's does, whatever it holds (0.4.1 answered from its
-  elements, so `1 \in y` with `y = (SUBSET {0, 1}) \ (SUBSET {0, 1})` held in a state passed under
-  0.4.1 where TLC fails, and failed once spilled). Since a difference tests its sides, membership in
-  a set of tuples, records or sequences now fails on a value of another kind where TLC's does (a set,
-  a number or a record in `S \X T`, anything but a record, a model value or `<<>>` in `[f : S]`, a
-  set, a number or a record in `Seq(S)`), where 0.4.1 answered FALSE. Everything else a cache holds
-  changes only speed.
-- **With workers**, a violation is reported as one worker reports it, but what the search printed
-  on the way (PrintT, progress) is the parallel search's, and a search that finds no violation
-  reports what the workers found. Both can differ from one worker's in the way they do with 0.4.1's
-  workers: each thread has its own step cache, which finds an entry by the values a step reads, so
-  `z' = y` gives one thread `1..3` and another `{1, 2, 3}`, and a step that reads ToString(z) is taken
-  by one and not the other. With one worker the step cache is 0.4.1's, and so is what it decides.
+- **Sets read back from the queue** have lost what their elements' caches held, and membership no
+  longer depends on those caches but for a filter, so a set answers the same in memory and read back.
+  The rules are TLC 1.7.4's, read from its classes (Tool's \cap, \cup and \, SetEnumValue,
+  IntervalValue, SetCupValue, SetCapValue, SetDiffValue, UnionValue, SetOfTuplesValue,
+  SetOfRcdsValue, Sequences, ModelValue): `A \ B` with an explicit A (an enumeration or an interval),
+  `A \cap B` with an explicit side (the left one first) and `A \cup B` with two explicit sides are
+  reduced when built (`eval::set_cap`, `eval::set_union`); `A \cup B` with one explicit side is that
+  side if it is empty, else a union that asks it first; otherwise a difference, intersection, union or
+  UNION is kept, and a membership test asks its parts in order (left, then right; UNION's sets in
+  order) however often its elements were computed. A filter answers from its elements once they are
+  known, as TLC's once converted. In a set of tuples or sequences a string is the tuple of its
+  characters; a set of records, tuples or sequences fails on a value TLC converts to none of them (a
+  function whose domain holds only numbers is in no set of tuples); a typed model value fails in all
+  of them, in an interval and in Nat, Int and STRING, and an untyped one is in none. The queue writes
+  a union, intersection or UNION as it is and computes nothing on reading. Everything else a cache
+  holds changes only speed.
+- **With workers**, the verdict and counts are the search's, and what it printed up to the
+  violation (initial states, progress, the start of the temporal checking, PrintT) is its own; the
+  report of the violation is one worker's when the new run finds the same violation with the same
+  counts at the same point, and otherwise the search's own report without the behaviour, with a line
+  on standard error. A search that finds no violation reports what the workers found. Each can
+  differ from one worker's in the way 0.4.1's workers do: each thread has its own step cache, which
+  finds an entry by the values a step reads, so `z' = y` gives one thread `1..3` and another
+  `{1, 2, 3}`, and a step that reads ToString(z) is taken by one and not the other; and each thread
+  caches a definition when it first evaluates it, so a filter reading TLCGet("level") holds other
+  elements. With one worker both are 0.4.1's.
 - **Order-dependent specifications.** Once the search evaluates something whose result depends on
   the order of exploration or on the outside world (TLCSet, TLCGet of a register or statistic,
   RandomElement, JavaTime, a file read, written or tested for, a command run), every state from then
@@ -415,12 +435,13 @@ states with no new search.
 Set membership, the third finding, is not a trace bug: in memory 0.4.1 answered where TLC 1.7.4
 fails. TLC's verdicts, taken first (`P3a`: `(SUBSET {0, 1}) \cap {}` held in a state, `1 \in y`
 passes under TLC and 0.4.1; `P3d`: `(SUBSET {0, 1}) \ (SUBSET {0, 1})`, fails under TLC, passes
-under 0.4.1) and probes of every lazy kind, in a state and not, showed TLC testing both sides only
-for a difference; a union, an intersection, a UNION and a filter in a state answer from their
-elements once TLC has converted them, which fingerprinting a state does. So a difference now tests
-both sides whatever it holds, and a union, intersection or UNION is written to the queue only with
-its elements computed and read back with them computed again ("Sets read back from the queue"
-above). Testing a difference's sides then answered FALSE where TLC fails for a set, a number or a
+under 0.4.1) and probes of every lazy kind, in a state and not, were read as TLC testing both sides
+only for a difference and a union, an intersection, a UNION and a filter in a state answering from
+their elements once converted. That was wrong for all but the filter (review round 5): TLC's union,
+intersection and UNION always test their parts, and P3a passes because TLC reduces
+`(SUBSET {0, 1}) \cap {}` to `{}` when it builds it. So a difference tests both sides whatever it
+holds, and (round 4 only) a union, intersection or UNION was written to the queue with its elements
+computed and read back with them computed again, which answered FALSE where TLC fails. Testing a difference's sides then answered FALSE where TLC fails for a set, a number or a
 record in `S \X T`, anything but a record in `[f : S]` and a set, a number or a record in Seq(S),
 which everystate had always done; these now fail as TLC's do (probed against TLC; functions and
 strings there still answer FALSE, where TLC fails on some).
@@ -498,6 +519,91 @@ was the copies, not the build.
 WASM: the WebAssembly build cannot start a process, so it keeps every state (`KEEP_ALL`), as 0.4.1
 did, and prints every behaviour from them.
 
+## The seams of the new run (review round 5)
+
+A fifth review found five defects, each where the new run of round 4 meets the rest:
+
+- **A lost verdict.** If the specification, a module or the configuration was edited into a broken
+  file while it was checked, the new run's setup failed behind its closed output, printed nothing and
+  exited 150 or 151, and the saved report was gone. Now the process the first run execs holds that
+  report and runs the new search as its child; the child's output is held until it ends and printed
+  only if its last line, a word only that process knows, says it printed a report. Whatever else
+  stops the child (a setup error, a panic, a signal, its memory or time limit, which the waiting
+  process enforces, so the checker no longer polls them) prints the saved report with a line on
+  standard error and the first run's exit status. The failure printing nothing is gone by
+  construction, not by a check for each cause.
+- **An ALIAS evaluated twice.** Building the saved report under `-workers N` printed the behaviour
+  the workers found, so an ALIAS that printed or ran a command did it there and again in the new run.
+  The saved report now has no behaviour, so it evaluates nothing of the specification.
+- **Effects outside the search.** `Watched`, which notes a command run or a file written, covered
+  only `Checker::run`, so one in a constant (`CONSTANT C <- Op`), the set an action is split over, the
+  symmetry set or a temporal property (prepared before the search, checked after it) went unnoticed
+  and the new run did it again. Every evaluator's host is `Watched` from `model::build_model` on, and
+  nothing swaps it back or clears the mark; a worker's refused effect is not noted.
+- **Membership where TLC errors.** Round 4 read TLC's behaviour from probes, wrongly. Its classes say:
+  a union, intersection or UNION always tests its parts; `A \cap B` and `A \cup B` with an explicit
+  side are reduced when built (Tool's \cap and \cup, SetEnumValue.cap/cup, IntervalValue.cap/cup); a
+  string is a tuple of characters; a typed model value fails in sets of tuples, records, functions and
+  sequences, intervals, Nat, Int and STRING ("Sets read back from the queue" above). Round 4 computed
+  a union's elements again on reading a state and answered FALSE where TLC fails; it no longer does,
+  and computes nothing on reading (review follow-up 6).
+- **Stdout stitched across the exec.** With workers the first run printed its phase lines, and the new
+  run's report could contradict them: a second "Computing initial states...", other counts than the
+  progress line's, or a pass after the search had found a violation. The new run now prints its report
+  only for what the search found, the same kind of verdict, property, message and counts at the same
+  point of the output, and never a verdict but the search's ("With workers" above, the README and
+  `--help`).
+
+Lines of src/: 497 added, 245 removed (cli.rs: the supervisor and what the child must find; value.rs:
+TLC's membership; checker.rs: the limits polled in the search loop, gone).
+
+Tests. `test/replay.mjs` runs 13 more cases (70 in all), each of which fails on 95bf3d3: four
+specifications edited into broken files or deleted mid-run (`<Case>.mutate`), in text and JSON; two
+ALIASes that print and run a command; six commands or writes in a constant, an action split, a
+symmetry set and three temporal properties; and the level-reading definition of S9a. The harness
+compares a case with `<Case>.<mode>.out` in one mode, keeps side.csv, and takes flags per case.
+`test/membership.mjs` (in `npm test`) checks 2832 cells against TLC 1.7.4's verdicts in
+`test/membership.tsv`: 24 values, 44 sets, inline, held in a state and held in one of 1101 initial
+states, at one worker and with every state spilled; 95bf3d3 gives another verdict in 304, this branch
+in none but 10 (filters held in a state, where TLC searches the sorted elements and fails comparing a
+record with a tuple, or orders a typed model value before a set; 0.4.1 differs the same way). The
+grid's TLC verdicts were taken on an E2B copy, every held cell the same held in a state and in one
+of 1101 initial states.
+
+`test/replay-fuzz.mjs` has two more families. Effects: an ALIAS that prints and runs a command, and
+a command or a file write in a constant, an action split, a symmetry set, an ASSUME, a temporal
+property or its bound, or a step, with side.log and side.csv compared after every run. Workers that
+disagree: a level-reading filter definition the initial predicate uses, and z' = y across an interval
+and its elements under a temporal property. Standard error is kept after standard output, and every
+output must be coherent (`incoherent`: no initial states announced or finished twice, no initial state
+violated after they finished, no pass beside an error, the counts after the temporal checking those
+of the progress line before it). The workers categories follow the rule above. On 95bf3d3, 3,000
+specifications of seed 71 (E2B copy): 268 differences, each an ALIAS evaluated twice (104), an effect
+repeated (60) or an incoherent output (125: initial states announced twice 77, an initial state
+violated after they finished 77, counts after the temporal checking 48, the temporal checking never
+finished 30).
+
+The final build, seeds 72 and 73, 10,000 specifications each, on E2B copies: 0 differences in 20,000.
+Counted apart: 257 where a command ran and the behaviour is not printed (0.4.1's verdict, counts and
+files, each effect once); 503 passes with workers as 0.4.1 with 3 workers prints them; 181 violations
+with workers whose report is one worker's after the search's own lines; 1,257 with workers where one
+worker finds another result and the search's verdict is printed without the behaviour, as 0.4.1 with 3
+workers finds it; 35 level-reading definitions and 5 step-cache specifications with workers, printed by
+the rule; 866 with TLC's verdict and counts where 0.4.1 differs, 288 with an error where TLC fails at
+another step, 2 with an error where TLC fails comparing other values first; and 2 with 0.4.1's error
+at the same step but for the order of a union with one explicit side (a VIEW hides it from TLC's
+fingerprint, and everystate, as 0.4.1, sorts the union's elements and fails where TLC enumerates it).
+A first run of those seeds left 11 such differences uncounted, which gave the last three categories.
+
+The whole outputs, apart from times and progress lines, on E2B copies of the final build, against
+0.4.1 at one worker: the 134 violating Minds rows at one worker, `-frontier-mb 0`, `-workers 4` and
+`-workers 4 -frontier-mb 0`, 536 of 536; the 23 passing rows the same four ways (against 0.4.1 with 4
+workers in the worker modes), 92 of 92; TLC's test-model directory of the tlaplus checkout at hand (282
+specification and configuration pairs), 280 identical in each of the four ways, the other two timing
+out at 60 s on both sides. `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27,
+replay 70 of 70, membership 2832 of 2832. Nothing here touches the search loop but for the removal of
+the limits it polled, so the round-4 measurements stand.
+
 ## How to reproduce
 
 ```sh
@@ -510,6 +616,8 @@ node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected ou
 node test/replay.mjs --update --bin <0.4.1 binary> --case NewCase   # write one
 node test/replay-fuzz.mjs --base <0.4.1 binary> --bin target/release/everystate --n 12500 --seed 41 --jobs 8 --tlc <tlc>
 node test/replay-fuzz.mjs --base <0.4.1 binary> --seed 41 --from 6291 --n 1 --keep dir   # F41006414 again
+node test/replay.mjs --update --mode mb0 --ext dropped.out --bin <this build> --case NewCase   # one mode's output
+node test/membership.mjs --bin target/release/everystate   # membership against TLC's recorded verdicts
 EVERYSTATE_TRACE_TIMEOUT=0 everystate M.tla   # a violation of dropped states without its new search
 EVERYSTATE_TRACE_MB=1 everystate M.tla        # ... the new search out of memory
 ```
