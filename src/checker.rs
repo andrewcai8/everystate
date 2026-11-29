@@ -504,7 +504,7 @@ impl<'a> Checker<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         let n = self.count().max(1);
         let fps = self.fps.keys.capacity() * 8 + self.fps.ids.capacity() * 4;
-        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
+        let vecs = (self.states.capacity() + self.full.capacity()) * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
         #[cfg(not(target_arch = "wasm32"))]
         let store = self.queue.bytes();
