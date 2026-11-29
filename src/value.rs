@@ -336,14 +336,18 @@ impl SetV {
                 }
                 Ok(true)
             }
+            // TLC tests both sides of a difference even once it has its elements (SetDiffValue.member), so
+            // a type error there is reported whether or not anything enumerated the set
+            SetK::Diff(a, b) => Ok(a.contains(v)? && !b.contains(v)?),
             _ => {
+                // the others answer from their elements once these are known, as TLC's do once converted;
+                // a set read back from the queue has them again (see `par::De`)
                 if let Some(c) = self.cache.get() {
                     return Ok(bsearch(c, v)?.is_some());
                 }
                 match &self.k {
                     SetK::Cup(a, b) => Ok(a.contains(v)? || b.contains(v)?),
                     SetK::Cap(a, b) => Ok(a.contains(v)? && b.contains(v)?),
-                    SetK::Diff(a, b) => Ok(a.contains(v)? && !b.contains(v)?),
                     SetK::Union(ss) => {
                         for x in ss {
                             if x.contains(v)? {
@@ -370,6 +374,10 @@ impl SetV {
         let v = self.compute()?;
         let _ = self.cache.set(v);
         Ok(self.cache.get().unwrap())
+    }
+    /// Whether the elements are known without computing them.
+    pub fn elems_known(&self) -> bool {
+        matches!(self.k, SetK::Enum(_)) || self.cache.get().is_some()
     }
 
     fn compute(&self) -> R<Vec<Value>> {

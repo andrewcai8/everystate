@@ -219,6 +219,9 @@ fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
             put_i(out, *k);
             ser_set(b, out)
         }
+        // A union or intersection answers a membership test from its elements once they are known (see
+        // `SetV::contains`): one is sent only with them known, and the reader computes them again.
+        SetK::Cup(..) | SetK::Cap(..) | SetK::Union(_) if !s.elems_known() => false,
         SetK::Cup(a, b) => {
             out.push(T_CUP);
             ser_set(a, out) && ser_set(b, out)
@@ -479,7 +482,13 @@ impl De {
             }
             t => panic!("corrupt serialized state (tag {})", t),
         };
-        Rc::new(SetV::new(k))
+        let s = Rc::new(SetV::new(k));
+        if matches!(tag, T_CUP | T_CAP | T_UNION) {
+            // its elements were known when it was written (`ser_set`), and computing them again evaluates
+            // nothing (no set filter is written)
+            let _ = s.elems();
+        }
+        s
     }
     pub fn state(&mut self, b: &[u8], nvars: usize) -> StateRef {
         let mut pos = 0;
@@ -606,7 +615,7 @@ pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, 
 }
 
 const STACK: usize = 1 << 30;
-const UNSENDABLE: &str = "a state holds a value that cannot be passed between workers (a set defined by a predicate, or an operator)";
+const UNSENDABLE: &str = "a state holds a value that cannot be passed between workers (a set defined by a predicate, a union or intersection not yet enumerated, or an operator)";
 
 fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, rx: Receiver<ToWorker>, tx: Sender<FromWorker>) {
     set_stack_limit(STACK - (64 << 20));
