@@ -340,8 +340,7 @@ pub struct Checker<'a> {
     perm_memo: std::cell::RefCell<std::collections::HashMap<(u64, u32), (Value, Option<Value>)>>,
     pub(crate) outdeg: Vec<u32>,
     pub(crate) cur_level: u32,
-    /// Also the placeholder in `states` for a state that the parallel search holds in serialized form
-    /// only (see `state_at`).
+    /// Also the placeholder in `states` for a state held in serialized form only (see `state_at`).
     pub(crate) empty: StateRef,
     /// Index of the first state of the next level while the search may still go parallel; usize::MAX otherwise.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -351,6 +350,15 @@ pub struct Checker<'a> {
     pub(crate) t_start: f64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) par: Option<Box<crate::par::Par>>,
+    /// The held states that are kept in serialized form (`empty` in `states`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queue: crate::queue::Queue,
+    /// The sequential search holds the states it finds serialized, not as values (see `hold`).
+    #[cfg(not(target_arch = "wasm32"))]
+    serialize: bool,
+    /// about what a state held as a value costs, in bytes
+    #[cfg(not(target_arch = "wasm32"))]
+    value_bytes: usize,
     /// Successors are kept as rows of a reusable buffer and a state is allocated only when its fingerprint
     /// is new. Possible when nothing but the fingerprint set looks at a generated state: no CONSTRAINT,
     /// ACTION_CONSTRAINT, VIEW, SYMMETRY, action property or recorded graph. EVERYSTATE_ENGINE=classic
@@ -462,6 +470,12 @@ impl<'a> Checker<'a> {
             t_start: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             par: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            queue: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            serialize: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            value_bytes: 0,
             #[cfg(feature = "memstats")]
             mem_base: 0,
         }
@@ -481,7 +495,7 @@ impl<'a> Checker<'a> {
         let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.level.capacity() + self.act.capacity() + self.outdeg.capacity() + self.inits.capacity()) * 4;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
         #[cfg(not(target_arch = "wasm32"))]
-        let store = self.par.as_ref().map_or(0, |p| p.store_bytes());
+        let store = self.queue.bytes();
         #[cfg(target_arch = "wasm32")]
         let store = 0;
         let live = crate::memstats::live();
@@ -515,15 +529,12 @@ impl<'a> Checker<'a> {
         self.base + self.states.len()
     }
 
-    /// State `i`, which must be held (`i >= base`). The states found by the parallel search are kept
-    /// serialized and rebuilt on demand.
+    /// State `i`, which must be held (`i >= base`). A state held in serialized form (`queue`) is rebuilt.
     pub fn state_at(&self, i: usize) -> StateRef {
         let s = &self.states[i - self.base];
         #[cfg(not(target_arch = "wasm32"))]
         if Rc::ptr_eq(s, &self.empty) {
-            if let Some(p) = &self.par {
-                return p.load(i, self.nvars);
-            }
+            return self.queue.get(i, self.nvars);
         }
         s.clone()
     }
@@ -737,7 +748,7 @@ impl<'a> Checker<'a> {
             let state = if i >= self.base {
                 self.state_at(i)
             } else {
-                let prev = out.last().map(|t| (&t.state, self.level[out.last().unwrap().id as usize]));
+                let prev = out.last().map(|t| (&t.state, self.level[t.id as usize]));
                 self.rebuild(prev, i as u32).unwrap_or_else(|| panic!("internal error: state {} of a trace could not be rebuilt from its parent", i + 1))
             };
             out.push(TraceStep { state, action: if a >= 0 { Some(a as usize) } else { None }, id: i as i64 });
@@ -776,6 +787,30 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
+    /// would take more than the queue's memory budget as values. What a value costs is estimated from the
+    /// serialized size of one state in 1024.
+    fn hold(&mut self, t: &StateRef) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = self.count();
+            if self.serialize || id % 1024 == 0 {
+                let mut buf = vec![];
+                if crate::par::ser_state(t, self.nvars, &mut buf) {
+                    if self.serialize {
+                        self.queue.push(id, &buf);
+                        self.states.push_back(self.empty.clone());
+                        return;
+                    }
+                    let one = 48 + 16 * self.nvars + buf.len();
+                    self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
+                    self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
+                }
+            }
+        }
+        self.states.push_back(t.clone());
+    }
+
     /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
     /// search turns out to depend on the order of exploration, every state from here on is kept.
     pub(crate) fn release(&mut self) {
@@ -791,9 +826,7 @@ impl<'a> Checker<'a> {
             self.base += 1;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(p) = &mut self.par {
-            p.release(self.base);
-        }
+        self.queue.release(self.base);
     }
     fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Vec<TraceStep> {
         let mut tr = self.trace_to(sid);
@@ -1015,7 +1048,7 @@ impl<'a> Checker<'a> {
                     id = nid as i64;
                     unseen = self.fps.put(fp, nid as u32).is_none();
                     if unseen {
-                        self.states.push_back(s.clone());
+                        self.hold(&s);
                         self.parent.push(NO_PARENT);
                         self.level.push(1);
                         self.act.push(-1);
@@ -1327,7 +1360,7 @@ impl<'a> Checker<'a> {
                         match self.fps.put(fp, nid as u32) {
                             None => {
                                 id = nid as i64;
-                                self.states.push_back(t.clone());
+                                self.hold(&t);
                                 self.parent.push(sid as u32);
                                 self.level.push(lvl + 1);
                                 self.act.push(ai as i32);

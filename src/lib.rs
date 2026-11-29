@@ -22,6 +22,8 @@ pub mod par;
 pub mod parser;
 pub mod pcal;
 pub mod pprint;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod queue;
 pub mod simulate;
 pub mod stdlib;
 pub mod stepcache;
