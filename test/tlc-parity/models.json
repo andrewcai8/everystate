@@ -26,5 +26,29 @@
  "MixedEq": {
   "es": "error",
   "tlc": "ok 2"
+ },
+ "ExceptStrKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptRecKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptIntKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptMissing": {
+  "es": "tlc",
+  "tlc": "ok 4"
+ },
+ "ExceptOk": {
+  "es": "tlc",
+  "tlc": "ok 4"
+ },
+ "ExceptInv": {
+  "es": "tlc",
+  "tlc": "error"
  }
 }

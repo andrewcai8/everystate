@@ -2309,7 +2309,9 @@ impl Evaluator {
             Value::Tuple(mut t) => {
                 let k = match key {
                     Value::Int(k) if *k >= 1 && *k as usize <= t.len() => *k as usize - 1,
-                    _ => return Ok(Value::Tuple(t)),
+                    Value::Int(_) => return Ok(Value::Tuple(t)),
+                    // TLC compares the key with the domain 1..n and fails on a key of another kind
+                    _ => return self.fail(format!("Attempted to apply tuple\n{}\nto non-integer argument {}", fmt(&Value::Tuple(t)), fmt(key)), n),
                 };
                 let nv = upd(t[k].clone())?;
                 match Rc::get_mut(&mut t) {
@@ -2328,7 +2330,7 @@ impl Evaluator {
             Value::Record(mut r) => {
                 let k = match key {
                     Value::Str(s) => r.names.iter().position(|x| x == s),
-                    _ => None,
+                    _ => return self.fail(format!("Attempted to apply function:\n{}\nto argument {}, which is not a string", fmt(&Value::Record(r)), fmt(key)), n),
                 };
                 let k = match k {
                     Some(k) => k,
@@ -2351,6 +2353,12 @@ impl Evaluator {
             Value::Fcn(mut fc) => {
                 let k = match bsearch(&fc.dom, key)? {
                     Some(k) => k,
+                    // TLC compares a function used as a key with a domain of tuples, records or functions
+                    // by the elements of their domains, and fails where the kinds differ (for a domain built
+                    // by `\X`; everystate cannot tell it from a literal one, where TLC leaves f unchanged)
+                    None if matches!(key, Value::Fcn(_)) && matches!(fc.dom.first(), Some(Value::Tuple(_) | Value::Record(_) | Value::Fcn(_))) => {
+                        return self.fail(format!("Attempted to check equality of the function\n{}\nwith an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
                     None => return Ok(Value::Fcn(fc)),
                 };
                 let nv = upd(fc.vals[k].clone())?;

@@ -1,7 +1,7 @@
 // Records the verdicts of test/tlc-parity.test.ts from Java TLC, so the test needs no Java.
 //
 //   node scripts/tlc-parity.mjs --jar tla2tools.jar [--java java] [--only precedence|grouping|models|values]
-//        [--workers 4] [--limit N] [--all] [--rejects]
+//        [--workers 4] [--limit N] [--shard I/N] [--all] [--rejects]
 //
 // precedence.json maps an expression to what SANY does with `Test == <expression>`: "ok", or "conflict" when
 // it stops with "Precedence conflict between ops". grouping.json maps an expression SANY accepts to the value
@@ -13,11 +13,13 @@
 //
 // values.json holds the module the test runs (`spec`, whose EXPR is the expression, and `cfg`), the value kinds
 // (`values`), the expression shapes (`exprs`, A and B are the two operands; a shape in `setExprs` takes B only
-// from `sets`) and, for each `shape|A|B` of that grid, what TLC prints for `PrintT(<<"R", shape>>)` or "error"
+// from `sets`) and the shapes of `baseExprs` (EXCEPT, function application: A is a function or another value
+// out of `bases`, B ranges over every kind of `values` and of `baseValues`, kinds only these shapes use) and, for each `shape|A|B` of that grid, what TLC prints for `PrintT(<<"R", shape>>)` or "error"
 // (`tlc`). Only keys with no verdict yet are run unless --all is given. --rejects rewrites `esRejects`, the keys
 // where TLC answers and everystate ($EVERYSTATE_BIN, else target/release/everystate) fails.
 //
-// The files are rewritten in place; --limit runs only the first N.
+// The files are rewritten in place; --limit runs only the first N. --shard I/N (values only) runs the keys at
+// positions I, I+N, ... of those to record, so N machines can each record a part into their own copy of values.json.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -72,12 +74,15 @@ async function sany(expr, dir) {
 
 const expand = (fx, key) => {
   const [e, a, b] = key.split('|');
-  return fx.exprs[e].replace(/\b[AB]\b/g, (t) => `(${fx.values[t === 'A' ? a : b]})`);
+  const kinds = { ...fx.values, ...fx.baseValues };
+  return (fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[AB]\b/g, (t) => `(${kinds[t === 'A' ? a : b]})`);
 };
-const grid = (fx) =>
-  Object.keys(fx.exprs).flatMap((e) =>
+const grid = (fx) => [
+  ...Object.keys(fx.exprs).flatMap((e) =>
     Object.keys(fx.values).flatMap((a) => (fx.setExprs.includes(e) ? fx.sets : Object.keys(fx.values)).map((b) => `${e}|${a}|${b}`)),
-  );
+  ),
+  ...Object.keys(fx.baseExprs).flatMap((e) => fx.bases.flatMap((a) => [...Object.keys(fx.values), ...Object.keys(fx.baseValues)].map((b) => `${e}|${a}|${b}`))),
+];
 
 // What `PrintT` printed for the expression in values.json's module, or "error" when the assumption could not
 // be evaluated.
@@ -141,7 +146,8 @@ if (!only || only === 'values') {
   const all = grid(fx);
   const inGrid = new Set(all);
   for (const k of Object.keys(fx.tlc)) if (!inGrid.has(k)) delete fx.tlc[k];
-  const keys = take(args.includes('--all') ? all : all.filter((k) => !(k in fx.tlc)));
+  const [shard, shards] = opt('shard', '0/1').split('/').map(Number);
+  const keys = take((args.includes('--all') ? all : all.filter((k) => !(k in fx.tlc))).filter((_, i) => i % shards === shard));
   const got = await pool(keys, (k, dir) => verdict(java, [...jvm(dir), 'tlc2.TLC'], fx, expand(fx, k), dir));
   keys.forEach((k, i) => (fx.tlc[k] = got[i]));
   console.log(`values: ${keys.length} comparisons recorded`);
@@ -154,7 +160,7 @@ if (!only || only === 'values') {
     if (wrong.length) console.log(`everystate answers differently from TLC: ${wrong.join(' ')}`);
     console.log(`values: ${fx.esRejects.length} comparisons TLC answers and everystate fails`);
   }
-  const head = ['spec', 'cfg', 'values', 'exprs', 'sets', 'setExprs'].map((k) => `${JSON.stringify(k)}: ${JSON.stringify(fx[k])}`);
+  const head = ['spec', 'cfg', 'values', 'exprs', 'sets', 'setExprs', 'baseValues', 'baseExprs', 'bases'].map((k) => `${JSON.stringify(k)}: ${JSON.stringify(fx[k])}`);
   const tlc = Object.keys(fx.tlc).sort().map((k) => JSON.stringify(k) + ': ' + JSON.stringify(fx.tlc[k]));
   fs.writeFileSync(valuesFile, `{\n${head.join(',\n')},\n"tlc": {\n${tlc.join(',\n')}\n},\n"esRejects": [\n${fx.esRejects.map((k) => JSON.stringify(k)).join(',\n')}\n]\n}\n`);
 }

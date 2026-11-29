@@ -46,6 +46,9 @@ interface ValueFixture {
   cfg: string;
   values: Record<string, string>;
   exprs: Record<string, string>; // A and B are the operands
+  baseValues: Record<string, string>; // kinds only baseExprs use
+  baseExprs: Record<string, string>; // A out of `bases`, B out of every kind
+  bases: string[];
   tlc: Record<string, string>; // "expr|A|B" -> printed result, or "error"
   esRejects: string[]; // where TLC answers and everystate fails
 }
@@ -107,7 +110,8 @@ test('values: no comparison TLC rejects gets an answer, and one TLC evaluates ge
   const keys = Object.keys(fx.tlc);
   const got = await pool(keys, 8, (key, dir) => {
     const [e, a, b] = key.split('|');
-    return printed(fx.exprs[e].replace(/\b[AB]\b/g, (t) => `(${fx.values[t === 'A' ? a : b]})`), dir);
+    const kinds = { ...fx.values, ...fx.baseValues };
+    return printed((fx.exprs[e] ?? fx.baseExprs[e]).replace(/\b[AB]\b/g, (t) => `(${kinds[t === 'A' ? a : b]})`), dir);
   });
   const rejects = new Set(fx.esRejects);
   const accepted: string[] = [];
