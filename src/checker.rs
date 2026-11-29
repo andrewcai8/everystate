@@ -307,6 +307,27 @@ pub fn permute(v: &Value, m: &[u32]) -> R<Option<Value>> {
     })
 }
 
+/// What an evaluation changes in the evaluator besides the states: TLCSet's registers (and
+/// TLCSet("exit", TRUE), which stops the search), TLCCache's values and the random generator.
+#[derive(Clone)]
+struct EvContext {
+    registers: std::collections::HashMap<RegKey, Value>,
+    tlc_cache: std::collections::HashMap<(usize, String), Value>,
+    rng: u64,
+    stop_requested: bool,
+}
+impl EvContext {
+    fn save(ev: &Evaluator) -> EvContext {
+        EvContext { registers: ev.registers.borrow().clone(), tlc_cache: ev.tlc_cache.borrow().clone(), rng: ev.rng.get(), stop_requested: ev.stats.stop_requested.get() }
+    }
+    fn restore(self, ev: &Evaluator) {
+        *ev.registers.borrow_mut() = self.registers;
+        *ev.tlc_cache.borrow_mut() = self.tlc_cache;
+        ev.rng.set(self.rng);
+        ev.stats.stop_requested.set(self.stop_requested);
+    }
+}
+
 pub struct Checker<'a> {
     pub model: &'a Model,
     pub ev: &'static Evaluator,
@@ -326,6 +347,9 @@ pub struct Checker<'a> {
     pub(crate) full: Vec<u64>,
     /// The search stops once it has found this many states (see `rerun`).
     stop_at: usize,
+    /// The evaluator's context when the search started, after ASSUME: a rebuild takes the search's steps
+    /// again in it (see `trace_to`).
+    start: Option<EvContext>,
     pub parent: Vec<u32>,
     /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
     pub level_start: Vec<usize>,
@@ -439,6 +463,7 @@ impl<'a> Checker<'a> {
             keep: opts_record,
             full: vec![],
             stop_at: usize::MAX,
+            start: None,
             parent: vec![],
             level_start: vec![],
             act: vec![],
@@ -811,7 +836,9 @@ impl<'a> Checker<'a> {
     /// The shortest behaviour to state `id`: the states along its parent links. A state that is no longer
     /// held is found again as TLC does, by taking the search's steps again from the initial state
     /// (`replay`), or else by searching again (`rerun`). Both take each step in the context the search took
-    /// it in, check that each state is the one the search found (`is_state`), and print or write nothing.
+    /// it in (the level, and the registers, TLCCache values, random generator and stop request as they
+    /// were when the search started, after ASSUME), check that each state is the one the search found
+    /// (`is_state`), and print, write or run nothing. Everything they change is put back.
     /// None only when neither gives the states back, which no known specification does: the verdict then
     /// stands without its behaviour.
     pub fn trace_to(&self, id: usize) -> Option<Vec<TraceStep>> {
@@ -829,11 +856,16 @@ impl<'a> Checker<'a> {
             let st = &ev.stats;
             let host = ev.host.borrow().clone();
             let saved = (st.level.get(), st.distinct.get(), st.generated.get(), st.queue.get(), st.diameter.get(), ev.extra_generated.get(), crate::intern::order_dependent());
+            let now = EvContext::save(ev);
+            if let Some(start) = &self.start {
+                start.clone().restore(ev);
+            }
             *ev.host.borrow_mut() = Rc::new(crate::host::Muted(host.clone()));
             // EVERYSTATE_REBUILD=rerun: no replay (differential testing of the two ways)
             let replayed = if std::env::var_os("EVERYSTATE_REBUILD").is_some_and(|v| v == "rerun") { None } else { self.replay(&ids) };
             let states = replayed.or_else(|| self.rerun(&ids));
             *ev.host.borrow_mut() = host;
+            now.restore(ev);
             st.level.set(saved.0);
             st.distinct.set(saved.1);
             st.generated.set(saved.2);
@@ -881,14 +913,18 @@ impl<'a> Checker<'a> {
     }
     /// The states `ids` from a new search that keeps every state and stops once it has found the last of
     /// them that is not held. A state is dropped only once it has been expanded and the search has not yet
-    /// evaluated anything whose result depends on the order of exploration (see `release`), so up to there
-    /// this search takes the same steps and gives the same ids. None when it does not give them back.
+    /// evaluated anything whose result depends on the order of exploration (see `release`), ASSUME
+    /// included, so up to there this search takes the same steps and gives the same ids. It starts after
+    /// ASSUME, which the search evaluated once already, in the context the search started in (`trace_to`
+    /// set it). None when it does not give them back.
     fn rerun(&self, ids: &[usize]) -> Option<Vec<StateRef>> {
         let last = ids.iter().copied().filter(|&i| i < self.base).max()?;
         let mut ck = Checker::new(self.model, CheckOptions { check_deadlock: self.opts.check_deadlock, record_graph: false, par: None });
         ck.keep = true;
         ck.stop_at = last + 1;
-        ck.search(&mut NoEvents);
+        ck.start = self.start.clone();
+        ck.t_start = self.ev.host.borrow().now_ms();
+        ck.explore(&mut NoEvents);
         ids.iter()
             .map(|&i| {
                 if i >= self.base {
@@ -1386,16 +1422,25 @@ impl<'a> Checker<'a> {
     }
 
     fn search(&mut self, events: &mut dyn Events) -> CheckResult {
-        let m = self.model;
         self.t_start = self.ev.host.borrow().now_ms();
         #[cfg(feature = "memstats")]
         {
             self.mem_base = crate::memstats::live();
         }
+        // From here on, evaluating anything whose result depends on the order of exploration or on the
+        // outside world keeps every state (see `release`). ASSUME too: a register it sets, a file it writes
+        // or a command it runs is part of what the steps after it see.
+        crate::intern::clear_order_dependent();
         if let Some(r) = self.check_assumptions() {
             return r;
         }
-        crate::intern::clear_order_dependent();
+        self.start = Some(EvContext::save(self.ev));
+        self.explore(events)
+    }
+
+    /// The search after ASSUME; also the new search of `rerun`, which does not evaluate ASSUME again.
+    fn explore(&mut self, events: &mut dyn Events) -> CheckResult {
+        let m = self.model;
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::prepare(self);
         if let Some(r) = self.compute_init(events) {

@@ -89,7 +89,8 @@ impl Host for Watched {
 }
 
 /// The host while a trace is rebuilt: the steps were taken once, so what they print or write is not
-/// printed or written again.
+/// printed or written again, and a command they run is not run again (a step that runs one is never
+/// taken again: running it made the search keep every state from there on).
 pub struct Muted(pub HostRef);
 impl Host for Muted {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
@@ -107,8 +108,8 @@ impl Host for Muted {
     fn env(&self) -> Vec<(String, String)> {
         self.0.env()
     }
-    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
-        self.0.exec(command, env)
+    fn exec(&self, _: &[String], _: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        Err("a command is not run again while a behavior is rebuilt".into())
     }
     fn print(&self, _: &str) {}
     fn now_ms(&self) -> f64 {
