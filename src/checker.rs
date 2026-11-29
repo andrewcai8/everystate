@@ -324,6 +324,8 @@ pub struct Checker<'a> {
     pub(crate) keep: bool,
     /// A behaviour was asked for (`trace_to`) and one of its states was no longer held.
     pub(crate) trace_lost: std::cell::Cell<bool>,
+    /// The states found so far take little memory, and are all kept (see `release`).
+    cheap: bool,
     pub parent: Vec<u32>,
     /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
     pub level_start: Vec<usize>,
@@ -384,13 +386,10 @@ pub const NO_PARENT: u32 = u32::MAX;
 /// The resident memory at which the process stops (`cli::exact_run`), in bytes; 0 = none.
 #[cfg(not(target_arch = "wasm32"))]
 pub static MEMORY_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// The process that started this one, which waits for its report (`cli::exact_run`); 0 = none.
+/// Gives up the new search (`cli::exact_give_up`) once its resident memory passes `MEMORY_CAP`, or once
+/// it has run for its time limit.
 #[cfg(not(target_arch = "wasm32"))]
-pub static PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Ends the process once its resident memory passes `MEMORY_CAP` (`EXIT_NO_MEMORY`), or once `PARENT`
-/// is gone: nobody would read the report.
-#[cfg(not(target_arch = "wasm32"))]
-fn over_limits() {
+fn over_limits(now: f64) {
     let cap = MEMORY_CAP.load(std::sync::atomic::Ordering::Relaxed);
     if cap == 0 {
         return;
@@ -398,14 +397,13 @@ fn over_limits() {
     // the second field of statm: resident pages
     let pages = std::fs::read_to_string("/proc/self/statm").ok().and_then(|t| t.split_whitespace().nth(1).and_then(|x| x.parse::<usize>().ok()));
     if pages.is_some_and(|p| p.saturating_mul(4096) > cap) {
-        std::process::exit(EXIT_NO_MEMORY);
+        crate::cli::exact_give_up("a new search to print it needs more memory than is available");
     }
-    #[cfg(unix)]
-    if std::os::unix::process::parent_id() != PARENT.load(std::sync::atomic::Ordering::Relaxed) {
-        std::process::exit(EXIT_NO_MEMORY);
+    if crate::cli::exact_deadline().is_some_and(|d| now > d) {
+        crate::cli::exact_give_up("a new search to print it took too long");
     }
 }
-/// The exit status of a process stopped by `over_limits`.
+/// The exit status of a new search that gives up with nothing to print instead.
 pub const EXIT_NO_MEMORY: i32 = 249;
 
 /// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
@@ -467,6 +465,7 @@ impl<'a> Checker<'a> {
             base: 0,
             keep: opts_record || KEEP_ALL.load(std::sync::atomic::Ordering::Relaxed),
             trace_lost: Default::default(),
+            cheap: true,
             parent: vec![],
             level_start: vec![],
             act: vec![],
@@ -886,7 +885,9 @@ impl<'a> Checker<'a> {
     }
 
     /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
-    /// search turns out to depend on the order of exploration, every state from here on is kept.
+    /// search turns out to depend on the order of exploration, every state from here on is kept. Until the
+    /// states found take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too:
+    /// a violation among them is printed from them, with no new search (`cli::exact_run`).
     pub(crate) fn release(&mut self) {
         if self.keep {
             return;
@@ -894,6 +895,14 @@ impl<'a> Checker<'a> {
         if crate::intern::order_dependent() {
             self.keep = true;
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.cheap {
+            let held = self.states.len().saturating_mul(self.value_bytes).saturating_add(self.queue.bytes());
+            if held < (self.queue.budget() / 16).min(256 << 20) {
+                return;
+            }
+            self.cheap = false;
         }
         while self.base < self.head {
             self.states.pop_front();
@@ -1506,9 +1515,9 @@ impl<'a> Checker<'a> {
                 return r;
             }
             if sid & 1023 == 0 {
-                #[cfg(not(target_arch = "wasm32"))]
-                over_limits();
                 let now = ev.host.borrow().now_ms();
+                #[cfg(not(target_arch = "wasm32"))]
+                over_limits(now);
                 if now - self.last_progress > 60000.0 {
                     self.last_progress = now;
                     events.progress(self.depth, self.generated, self.count() as u64, (self.count() - self.head) as u64);

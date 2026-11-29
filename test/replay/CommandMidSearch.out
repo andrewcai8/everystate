@@ -15,31 +15,31 @@ Error: The behavior up to this point is:
 State 1: <Initial predicate>
 x = 1
 
-State 2: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 2: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 5
 
-State 3: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 3: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 9
 
-State 4: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 4: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 13
 
-State 5: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 5: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 17
 
-State 6: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 6: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 21
 
-State 7: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 7: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 25
 
-State 8: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 8: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 29
 
-State 9: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 9: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 33
 
-State 10: <Next line 8, col 9 to line 10, col 83 of module CommandMidSearch>
+State 10: <Next line 9, col 9 to line 11, col 83 of module CommandMidSearch>
 x = 37
 
 38 states generated, 38 distinct states found, 3 states left on queue.

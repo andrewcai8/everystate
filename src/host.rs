@@ -130,6 +130,41 @@ impl Host for Gate {
     }
 }
 
+/// A host that keeps what is printed instead of printing it.
+pub struct Capture {
+    pub inner: HostRef,
+    pub text: std::cell::RefCell<String>,
+}
+impl Host for Capture {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.inner.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        self.inner.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.text.borrow_mut().push_str(s)
+    }
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.inner.cwd()
+    }
+}
+
 /// "yyyy-MM-dd HH:mm:ss" (UTC) for a time in milliseconds since the epoch.
 pub fn timestamp(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;

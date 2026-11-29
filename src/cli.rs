@@ -364,14 +364,10 @@ fn par_config(_: usize, _: &str, _: String, _: Vec<(String, String)>) -> Option<
     None
 }
 
-/// The hidden flag of the new search that prints the report of a violation (`exact_run`), with the
-/// first search's `source_hash` and start time: `-exact-report HASH,T0`.
+/// The hidden flag of the new search that prints the report of a violation (`exact_run`):
+/// `-exact-report HASH,T0,SECONDS,FILE`, the first search's `source_hash`, start time, the new search's
+/// time limit, and the file that holds what to print if the new search cannot take place.
 const EXACT_FLAG: &str = "-exact-report";
-/// The last line on standard error of a new search that printed its report.
-const EXACT_DONE: &str = "everystate: exact report done";
-/// The exit status of a new search that could not take place: the specification read differs, or the
-/// flag is malformed.
-const EXIT_NO_EXACT: i32 = 248;
 
 /// A hash of the configuration and the module sources read.
 fn source_hash(cfg: &str, sources: &[(String, String)]) -> u64 {
@@ -382,16 +378,54 @@ fn source_hash(cfg: &str, sources: &[(String, String)]) -> u64 {
     h.finish()
 }
 
-/// The report of the search a violation came from, printed by a new run of this program on the same
-/// specification with one worker that keeps every state as a value, from the start, as everystate 0.4.1
-/// did: its caches start empty and fill as the search's did, so what it prints is what one worker prints
-/// (the first search may have dropped states on the way to the violation, or found it with workers). The
-/// new run prints nothing until its report; that output and its exit status, or why there is none: it
-/// ran out of memory or time, or could not read the same specification.
+/// What the new search prints if it cannot take place (`exact_give_up`): the first search's report
+/// without the behaviour (or with the behaviour the workers found, if it was held), its exit status, and
+/// whether the behaviour is in it.
 #[cfg(not(target_arch = "wasm32"))]
-fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, elapsed_ms: f64, workers: usize) -> Result<(String, i32), String> {
-    use std::io::{Read, Write};
-    let _ = std::io::stdout().flush();
+struct Fallback {
+    code: i32,
+    held: bool,
+    text: String,
+    /// when the new search gives up, in milliseconds since the epoch
+    deadline: f64,
+}
+#[cfg(not(target_arch = "wasm32"))]
+static FALLBACK: std::sync::Mutex<Option<Fallback>> = std::sync::Mutex::new(None);
+
+/// Ends the new search: it cannot print the behaviour, so it prints the first search's report instead.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn exact_give_up(why: &str) -> ! {
+    use std::io::Write;
+    let fb = FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match fb {
+        Some(fb) => {
+            if !fb.held {
+                eprintln!("everystate: the behavior is not printed: {}.", why);
+            }
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(fb.text.as_bytes());
+            let _ = out.flush();
+            std::process::exit(fb.code)
+        }
+        None => std::process::exit(EXIT_NO_MEMORY),
+    }
+}
+/// The new search's time limit (`exact_give_up`), if this is one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn exact_deadline() -> Option<f64> {
+    FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.deadline)
+}
+
+/// Prints the report of the search a violation came from by a new run of this program in this
+/// process (exec): the same specification with one worker that keeps every state as a value, from the
+/// start, as everystate 0.4.1 did. Its caches start empty and fill as the search's did, so what it prints
+/// is what one worker prints (the first search may have dropped states on the way to the violation, or
+/// found it with workers). It prints nothing until its report, and if it cannot finish (out of memory or
+/// time, or the specification changed) it prints `fallback` instead, the first search's own report and
+/// exit status. Returns only if the new run could not be started, and why.
+#[cfg(not(target_arch = "wasm32"))]
+fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, limit_s: f64, fallback: (i32, bool, String)) -> String {
+    use std::io::Write;
     let mut args: Vec<String> = vec![];
     let mut i = 0;
     while i < argv.len() {
@@ -407,69 +441,42 @@ fn exact_run(argv: &[String], library_paths: &[String], read: u64, t0: f64, elap
         }
         i += 1;
     }
+    let file = std::env::temp_dir().join(format!("everystate-report-{}-{}", std::process::id(), (t0 as u64)));
+    if let Err(e) = std::fs::write(&file, format!("{} {}\n{}", fallback.0, fallback.1 as u8, fallback.2)) {
+        return format!("a new search could not be started ({})", e);
+    }
     if crate::eval::CDOT.load(std::sync::atomic::Ordering::Relaxed) {
         args.insert(0, "-cdot".into());
     }
-    args.insert(0, format!("{},{}", read, t0));
+    args.insert(0, format!("{},{},{},{}", read, t0, limit_s, file.display()));
     args.insert(0, EXACT_FLAG.into());
     if !library_paths.is_empty() {
         let mut shim = vec!["java".to_string(), format!("-DTLA-Library={}", library_paths.join(if cfg!(windows) { ";" } else { ":" })), "tlc2.TLC".into()];
         shim.append(&mut args);
         args = shim;
     }
-    let exe = if std::path::Path::new("/proc/self/exe").exists() { std::path::PathBuf::from("/proc/self/exe") } else { std::env::current_exe().map_err(|e| e.to_string())? };
-    let mut child = std::process::Command::new(exe)
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("a new search could not be started ({})", e))?;
-    let reader = |mut r: Box<dyn Read + Send>| {
-        std::thread::spawn(move || {
-            let mut b = vec![];
-            let _ = r.read_to_end(&mut b);
-            b
-        })
-    };
-    let out = reader(Box::new(child.stdout.take().unwrap()));
-    let err = reader(Box::new(child.stderr.take().unwrap()));
-    // EVERYSTATE_TRACE_TIMEOUT (seconds), else a generous bound on a search like the first one
-    let limit = std::env::var("EVERYSTATE_TRACE_TIMEOUT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0 + 3.0 * elapsed_ms / 1000.0 * workers.max(1) as f64);
-    let start = std::time::Instant::now();
-    // looked at often at first: most new searches take milliseconds
-    let mut nap = std::time::Duration::from_micros(100);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if start.elapsed().as_secs_f64() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => {
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(std::time::Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("the new search could not be waited for ({})", e)),
+    let exe = if std::path::Path::new("/proc/self/exe").exists() { Ok(std::path::PathBuf::from("/proc/self/exe")) } else { std::env::current_exe() };
+    let _ = std::io::stdout().flush();
+    let why = match exe {
+        Err(e) => e.to_string(),
+        #[cfg(unix)]
+        Ok(exe) => {
+            // the new run takes this process over: nothing of the first search's memory stays
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new(exe).args(&args).exec().to_string()
         }
+        #[cfg(not(unix))]
+        Ok(exe) => match std::process::Command::new(exe).args(&args).status() {
+            Ok(st) => std::process::exit(st.code().unwrap_or(1)),
+            Err(e) => e.to_string(),
+        },
     };
-    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-    let status = status.ok_or_else(|| format!("a new search to print it took more than {:.0} s", limit))?;
-    if status.code() == Some(EXIT_NO_MEMORY) {
-        return Err("a new search to print it needs more memory than is available".into());
-    }
-    if status.code() == Some(EXIT_NO_EXACT) {
-        return Err("the specification changed while it was checked".into());
-    }
-    match status.code() {
-        Some(code) if String::from_utf8_lossy(&err).trim_end().ends_with(EXACT_DONE) => Ok((String::from_utf8_lossy(&out).into_owned(), code)),
-        _ => Err(format!("a new search to print it stopped ({})", status)),
-    }
+    let _ = std::fs::remove_file(&file);
+    format!("a new search could not be started ({})", why)
 }
 #[cfg(target_arch = "wasm32")]
-fn exact_run(_: &[String], _: &[String], _: u64, _: f64, _: f64, _: usize) -> Result<(String, i32), String> {
-    Err("this build cannot start a new search".into())
+fn exact_run(_: &[String], _: &[String], _: u64, _: f64, _: f64, _: (i32, bool, String)) -> String {
+    "this build cannot start a new search".into()
 }
 
 struct Dump {
@@ -511,15 +518,32 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     let mut sim = crate::simulate::SimArgs::default();
     // the new search of `exact_run`: the first search's sources and start time
     let mut exact: Option<(u64, f64)> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut fallback: Option<Fallback> = None;
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].as_str();
         match a {
+            #[cfg(not(target_arch = "wasm32"))]
             EXACT_FLAG => {
                 i += 1;
-                exact = argv.get(i).and_then(|v| v.split_once(',')).and_then(|(h, t)| Some((h.parse().ok()?, t.parse().ok()?)));
-                if exact.is_none() {
-                    return EXIT_NO_EXACT;
+                let parts: Vec<&str> = argv.get(i).map_or(vec![], |v| v.splitn(4, ',').collect());
+                let read = |f: &str| -> Option<(i32, bool, String)> {
+                    let text = std::fs::read_to_string(f).ok()?;
+                    let _ = std::fs::remove_file(f);
+                    let (head, rest) = text.split_once('\n')?;
+                    let (code, held) = head.split_once(' ')?;
+                    Some((code.parse().ok()?, held == "1", rest.to_string()))
+                };
+                match (parts.len() == 4).then(|| (parts[0].parse::<u64>(), parts[1].parse::<f64>(), parts[2].parse::<f64>(), read(parts[3]))) {
+                    Some((Ok(h), Ok(t0), Ok(limit), Some((code, held, text)))) => {
+                        exact = Some((h, t0));
+                        fallback = Some(Fallback { code, held, text, deadline: host.now_ms() + limit * 1000.0 });
+                    }
+                    _ => {
+                        host.print("Error: everystate: a malformed -exact-report.\n");
+                        return 1;
+                    }
                 }
             }
             "-workers" => {
@@ -630,8 +654,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         // stop short of what the machine has, rather than be killed for it (EVERYSTATE_TRACE_MB: at that)
         let cap = std::env::var("EVERYSTATE_TRACE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20).or_else(|| crate::queue::available().map(|free| free / 10 * 9));
         MEMORY_CAP.store(cap.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
-        #[cfg(unix)]
-        PARENT.store(std::os::unix::process::parent_id(), std::sync::atomic::Ordering::Relaxed);
+        *FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = fallback.take();
     }
     // the new search prints only its report: the first search printed the rest
     let gate = exact.map(|_| Rc::new(crate::host::Gate { inner: host.clone(), open: std::cell::Cell::new(false) }));
@@ -663,24 +686,6 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             }
             text
         })
-    };
-    let pad = |n: i64| format!("{:02}", n);
-    let finish = |code: i32| -> i32 {
-        let ms = (host.now_ms() - t0).max(0.0) as i64;
-        let s = ms / 1000;
-        let dur = if tool {
-            format!("{}ms", ms)
-        } else if s < 60 {
-            format!("{}s", pad(s))
-        } else if s < 3600 {
-            format!("{}min {}s", pad(s / 60), pad(s % 60))
-        } else {
-            format!("{}h {}min", pad(s / 3600), pad((s % 3600) / 60))
-        };
-        if !json {
-            rep.msg(2186, 0, &format!("Finished in {} at ({})", dur, rep.now()));
-        }
-        code
     };
     if !json {
         rep.msg(2262, 0, &format!("TLC2 Version 2.19 of 08 August 2024 (everystate {})", VERSION));
@@ -742,16 +747,16 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
             return match &*e {
                 Fail::Tla(t) if t.kind == "config" => {
                     rep.msg(1000, 1, &t.msg);
-                    finish(151)
+                    finish(&rep, t0, json, 151)
                 }
                 Fail::Tla(t) => {
                     rep.plain(&t.msg);
                     rep.msg(3002, 1, "Parsing or semantic analysis failed.");
-                    finish(150)
+                    finish(&rep, t0, json, 150)
                 }
                 _ => {
                     rep.msg(1000, 1, "internal error during setup");
-                    finish(255)
+                    finish(&rep, t0, json, 255)
                 }
             };
         }
@@ -761,11 +766,12 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
     if let Some(o) = &sim {
         let code = crate::simulate::run_cli(&rep, &model, o, deadlock, json, t0);
-        return if json { code } else { finish(code) };
+        return if json { code } else { finish(&rep, t0, json, code) };
     }
     let read = source_hash(&cfg_text.borrow(), &sources.borrow());
+    #[cfg(not(target_arch = "wasm32"))]
     if exact.is_some_and(|e| e.0 != read) {
-        return EXIT_NO_EXACT; // the specification changed since the first search read it
+        exact_give_up("the specification changed while it was checked");
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
     let par = par_config(workers, &root_name, cfg_text.take(), sources.take());
@@ -783,31 +789,47 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // which prints what one worker prints.
     if exact.is_none() && (res.trace_dropped || (res.trace.is_some() && checker.searched_in_parallel())) {
         let held = res.trace.is_some();
-        let elapsed = host.now_ms() - t0;
-        drop(checker);
-        let done = if crate::intern::unrepeatable() {
-            Err("the search ran a command, wrote a file or read the clock, which a second search would do again".to_string())
+        let why = if crate::intern::unrepeatable() {
+            "the search ran a command, wrote a file or read the clock, which a second search would do again".to_string()
         } else {
-            exact_run(argv, library_paths, read, t0, elapsed, workers)
+            // what the new search prints if it cannot finish: this report
+            let kept = Rc::new(crate::host::Capture { inner: host.clone(), text: RefCell::new(String::new()) });
+            let krep = Reporter { tool, host: kept.clone(), init_label: RefCell::new(rep.init_label.borrow().clone()) };
+            let code = report_result(&krep, &model, &res, t0, json, first);
+            // EVERYSTATE_TRACE_TIMEOUT (seconds), else a generous bound on a search like the first one
+            let limit = std::env::var("EVERYSTATE_TRACE_TIMEOUT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(60.0 + 3.0 * (host.now_ms() - t0) / 1000.0 * workers as f64);
+            drop(checker);
+            exact_run(argv, library_paths, read, t0, limit, (code, held, kept.text.take()))
         };
-        match done {
-            Ok((out, code)) => {
-                host.print(&out);
-                return code;
-            }
-            Err(why) if !held => eprintln!("everystate: the behavior is not printed: {}.", why),
-            Err(_) => {}
+        if !held {
+            eprintln!("everystate: the behavior is not printed: {}.", why);
         }
     }
-    let code = report_result(&rep, &model, &res, t0, json, first, &finish);
-    if exact.is_some() {
-        eprintln!("{}", EXACT_DONE);
+    report_result(&rep, &model, &res, t0, json, first)
+}
+
+/// Prints TLC's last line, with the time since `t0`; the exit status.
+fn finish(rep: &Reporter, t0: f64, json: bool, code: i32) -> i32 {
+    let pad = |n: i64| format!("{:02}", n);
+    let ms = (rep.host.now_ms() - t0).max(0.0) as i64;
+    let s = ms / 1000;
+    let dur = if rep.tool {
+        format!("{}ms", ms)
+    } else if s < 60 {
+        format!("{}s", pad(s))
+    } else if s < 3600 {
+        format!("{}min {}s", pad(s / 60), pad(s % 60))
+    } else {
+        format!("{}h {}min", pad(s / 3600), pad((s % 3600) / 60))
+    };
+    if !json {
+        rep.msg(2186, 0, &format!("Finished in {} at ({})", dur, rep.now()));
     }
     code
 }
 
 /// Prints the result of a search, from the line after the search's own output; the exit status.
-fn report_result(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64, json: bool, first: bool, finish: &dyn Fn(i32) -> i32) -> i32 {
+fn report_result(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64, json: bool, first: bool) -> i32 {
     let host = &rep.host;
     if json {
         host.print(&format!("{}\n", result_json(model, res, false)));
@@ -817,13 +839,18 @@ fn report_result(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64, json
         rep.msg(2189, 0, "Computing initial states...");
     }
     report(rep, model, res, t0);
-    finish(if res.call_stack.is_some() {
-        75
-    } else if res.code == Some(2111) {
-        76
-    } else {
-        exit_code(res.status)
-    })
+    finish(
+        rep,
+        t0,
+        json,
+        if res.call_stack.is_some() {
+            75
+        } else if res.code == Some(2111) {
+            76
+        } else {
+            exit_code(res.status)
+        },
+    )
 }
 
 /// ALIAS: the text TLC prints for a trace state when the configuration names an alias
