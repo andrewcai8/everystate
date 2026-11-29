@@ -325,6 +325,7 @@ pub struct Checker<'a> {
     /// A behaviour was asked for (`trace_to`) and one of its states was no longer held.
     pub(crate) trace_lost: std::cell::Cell<bool>,
     /// The states found so far take little memory, and are all kept (see `release`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     cheap: bool,
     pub parent: Vec<u32>,
     /// The first id of each level: ids grow with the level in a breadth-first search (see `level_of`).
