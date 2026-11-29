@@ -56,12 +56,33 @@ bytes.
   memory.
 - **Traces.** As TLC does, from the parent links. A state that is no longer held is rebuilt from
   its parent: the parent's successors in search order, the first one that is in the model and
-  whose fingerprint maps to the state's id. That is the state the search found, so the trace is the
-  same shortest one with the same states and actions. A rebuild prints and writes nothing.
+  matches the state's fingerprints (below). That is the state the search found, so the trace is
+  the same shortest one with the same states and actions. A rebuild prints and writes nothing.
+- **The same context.** A step taken again must be taken as the search took it. Init is
+  enumerated by one function for the search and the rebuild (`search_init`, at level 0, which
+  TLCGet("level") reads), and whether a state is in the model (constraints at the successor's
+  level, action constraints at the parent's) is one function for the search loop, the workers and
+  the rebuild. Every evaluation starts at call depth 0, and a failed one no longer leaves the depth
+  raised (it did, so a trace rebuilt after an invariant failed deep in a recursion hit the
+  recursion limit).
+- **The same state.** A rebuilt state must have the id in the fingerprint set. Under a VIEW or
+  SYMMETRY that tells states apart by their view or orbit only, so each state also keeps the
+  fingerprint of all its variables (8 bytes, in `Checker::full`, only for such models and only
+  when states may be dropped), and a rebuilt state must match it too. Without one the fingerprint
+  already covers every variable.
+- **If a rebuild fails anyway**, the trace comes from a new search that keeps every state and stops
+  once it has found the last one needed (`rerun`): a state is dropped only once it has been
+  expanded before anything order-dependent was evaluated, so up to there that search takes the same
+  steps. Its states are checked the same way. If that fails too (no known specification does), the
+  verdict is reported without its trace and a line on standard error says why; never a wrong trace
+  and never a panic. `EVERYSTATE_REBUILD=rerun` skips the rebuild, for testing the fallback.
 - **Order-dependent specifications.** A rebuild must see what the search saw. Once the search
-  evaluates something whose result depends on the order of exploration (TLCSet, TLCGet of a
-  register or statistic, RandomElement, a file written, a command run), every state from then on is
-  kept, and only states expanded before that are ever rebuilt.
+  evaluates something whose result depends on the order of exploration or on the outside world
+  (TLCSet, TLCGet of a register or statistic, RandomElement, JavaTime, a file read, written or
+  tested for, a command run), every state from then on is kept, and only states expanded before
+  that are ever rebuilt. A file read counts because a later write, by the specification or anyone
+  else, would change what a rebuild reads; a specification that reads a file in Init therefore
+  keeps every state, as 0.4.1 did.
 - **Liveness and `-dump`** need the whole graph, so they keep every state, serialized and spilled
   past the budget. They no longer rebuild every state as a value at the end of the search. Liveness
   decodes states through a table sized by the budget. When all decoded states fit, each is decoded
@@ -133,6 +154,57 @@ from times, is byte-identical between the base and this branch:
   rows), in the same configurations.
 - `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27.
 
+## Exact traces (review round 1)
+
+A review found traces that the rebuild got wrong or could not take: under a VIEW, Init reading
+TLCGet("level") printed states no behaviour has (the rebuild ran Init at level 1, the search at
+0), and without a VIEW the same mismatch panicked; a file read before the specification wrote
+it, and JavaTime in Init, did the same; a failed recursion left the call depth raised, so the
+rebuild of a recursive Init hit the recursion limit; a liveness search with no state panicked.
+The design changes are in "The same context", "The same state" and "If a rebuild fails anyway"
+above. `test/replay.mjs` (in `npm test`) runs those cases and the review's suite with one worker,
+`-frontier-mb 0`, 4 workers and the rerun, against what 0.4.1 printed; its eight repros fail on
+c667a51 and pass now.
+
+Measured again after the fix (Modal xlarge copy, `-workers 8`, `-frontier-mb 2048`, two runs
+each, alternating; c667a51 is the branch before the fix):
+
+| row | states | c667a51 RSS MiB, s | now RSS MiB, s | bytes/state now |
+|---|---:|---:|---:|---:|
+| extsync-v4 `held` (liveness) | 4,368,726 | 4,163 / 4,188, 101 / 78 | 4,165 / 4,168, 82 / 82 | 1,000 |
+| cross-owner `owner_sends` | 27,293,164 | 3,567 / 3,561, 275 / 279 | 3,547 / 3,566, 269 / 267 | 136 |
+| send-once `person_gmail` (VIEW) | 1,502,697 | 349 / 353 | 349 / 352 | 244 |
+| send-once `gpt_mail_legacy` (VIEW) | 2,614,770 | 495 / 480 | 498 / 500 | 200 |
+
+The full fingerprints cost 8 bytes a state under a VIEW or SYMMETRY (up to twice that while
+their vector grows) and nothing otherwise. Benchmark models, one worker, median of 3, both orders,
+twice (Modal copy): every model within 1.5% of 0.4.1 and of c667a51; MCNanoMedium, the one with a
+VIEW, is 1.4% slower than c667a51 (hashing every new state's variables once more) and the same as
+0.4.1.
+
+Whole outputs again byte-identical to 0.4.1, apart from times:
+
+- tlaplus/Examples (149 models up to 30 s): 149 of 149 at one worker, at `-frontier-mb 0`, at
+  `-workers 4 -frontier-mb 0` with the parallel search forced on (against 0.4.1 at `-workers 4`),
+  and with `EVERYSTATE_REBUILD=rerun`.
+- TLC's test-model directory (423 configurations, 60 s): 418 or 419 identical per configuration;
+  the rest are a model 0.4.1 runs out of memory on that now runs to the time limit
+  (InfiniteStateSpace), a model both run out of memory on at different allocation sizes
+  (Github710b), three both time out on, and EWD840 at `-workers 4 -frontier-mb 0`, which takes
+  3 min 24 s here and on c667a51 (53 s at the default budget, 55 s at `-frontier-mb 16`).
+- 164 Minds formal rows (134 violating, two per promise, and 30 larger passing ones) at one
+  worker, `-frontier-mb 0`, `-workers 4 -frontier-mb 0` and (violating rows) the rerun: 626 of 626.
+  The four largest violating rows of send-once, the promise with a VIEW (1.3 to 3.2 million
+  states), at one worker, `-frontier-mb 0`, `-workers 4` and the rerun: 16 of 16, the two
+  largest compared without their once-a-minute progress lines.
+- `scripts/fuzz-specs.mjs`, 300 random specifications: 298 identical (2 time out on both) at one
+  worker, `-frontier-mb 0` and the rerun. The pstack statechart corpus: 33 of 33.
+- `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27, replay 17 of 17.
+
+A budget of a few megabytes makes small batches: `-frontier-mb 0` (every batch but the oldest
+spills, for testing) searches a parallel level 4 KB at a time. Spill files go to `TMPDIR`; on a
+tmpfs they take memory as well.
+
 ## How to reproduce
 
 ```sh
@@ -140,4 +212,6 @@ cargo build --profile profiling --features memstats --target-dir target-mem
 EVERYSTATE_MEM_STATS=1 target-mem/profiling/everystate -frontier-mb 2048 -workers 4 -config M.cfg M.tla
 EVERYSTATE_PAR_DEBUG=1 everystate -frontier-mb 0 -workers 4 ...   # the summary line counts spilled bytes
 RS=base/everystate RS2=new/everystate node scripts/bench.mjs --skip tlc,wasm,node,bun   # two builds, back to back
+node test/replay.mjs --bin target/release/everystate   # traces of dropped states against 0.4.1's
+node test/replay.mjs --update --bin <0.4.1 binary>     # rewrite the expected outputs
 ```

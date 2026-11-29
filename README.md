@@ -263,8 +263,9 @@ models, four-worker results, memory and the method are in [BENCHMARK.md](BENCHMA
 As TLC does, everystate keeps a fingerprint and a parent link for each state it has expanded, not
 the state, and rebuilds a counterexample by taking its steps again. The states still to be expanded
 are held within `-frontier-mb N` (by default a quarter of the available memory), and past it in
-temporary files. A model with 141 million states runs in 8 GB. Liveness checking and `-dump` keep
-every state, serialized and spilled past the budget. See [MEMORY.md](MEMORY.md).
+temporary files in `TMPDIR` (where that is a tmpfs, they take memory too). A model with 141 million
+states runs in 8 GB. Liveness checking and `-dump` keep every state, serialized and spilled past
+the budget. See [MEMORY.md](MEMORY.md).
 
 ## Not supported
 
