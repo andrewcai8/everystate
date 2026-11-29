@@ -359,6 +359,15 @@ impl SetV {
         }
     }
 
+    /// The elements, if they have been enumerated already (an explicit set, or a lazy one whose elements
+    /// were asked for): None for a lazy set that has not been enumerated, which this does not do.
+    pub fn known_elems(&self) -> Option<&[Value]> {
+        match &self.k {
+            SetK::Enum(e) => Some(e),
+            _ => self.cache.get().map(|c| &c[..]),
+        }
+    }
+
     /// Normalized (sorted, duplicate-free) elements; fails if the set is not enumerable.
     pub fn elems(&self) -> R<&[Value]> {
         if let SetK::Enum(e) = &self.k {
@@ -1142,6 +1151,85 @@ pub fn value_word(v: &Value) -> R<u64> {
         }
         _ => composite_word(v)?,
     })
+}
+/// `value_word` from what has been evaluated already, evaluating nothing: None when `v` holds a lazy set
+/// (an interval aside) whose elements have not been enumerated, or something that is not a value. A
+/// lazy set is enumerated when the specification needs its elements, in the context of that moment: a
+/// set filter's predicate reads the level and the registers and may print or set a register, and a big
+/// SUBSET or function set takes memory. So only the search may enumerate one, when it would anyway.
+/// Where it gives a word, it is the one `value_word` gives (and caches it the same way).
+pub fn known_word(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(v).ok(),
+        Value::Tuple(t) => {
+            let c = t.h.get();
+            if c != 0 {
+                return Some(c);
+            }
+            let mut h = Hasher::new();
+            h.add(5 ^ ((t.len() as u64) << 4));
+            for x in t.iter() {
+                h.add(known_word(x)?);
+            }
+            let c = h.finish();
+            t.h.set(c);
+            Some(c)
+        }
+        Value::Record(r) => {
+            let c = r.h.get();
+            if c != 0 {
+                return Some(c);
+            }
+            let mut h = Hasher::new();
+            h.add(6 ^ ((r.names.len() as u64) << 4));
+            for i in 0..r.names.len() {
+                h.add(str_hash(r.names[i]));
+                h.add(known_word(&r.vals[i])?);
+            }
+            let c = h.finish();
+            r.h.set(c);
+            Some(c)
+        }
+        Value::Fcn(f) => {
+            let c = f.h.get();
+            if c != 0 {
+                return Some(c);
+            }
+            let mut h = Hasher::new();
+            h.add(8 ^ ((f.dom.len() as u64) << 4));
+            for i in 0..f.dom.len() {
+                h.add(known_word(&f.dom[i])?);
+                h.add(known_word(&f.vals[i])?);
+            }
+            let c = h.finish();
+            f.h.set(c);
+            Some(c)
+        }
+        Value::Set(s) => {
+            let c = s.h.get();
+            if c != 0 {
+                return Some(c);
+            }
+            let mut h = Hasher::new();
+            if let SetK::Interval(lo, hi) = &s.k {
+                let n = (hi - lo + 1).max(0);
+                h.add(7 ^ ((n as u64) << 4));
+                for i in *lo..=*hi {
+                    h.add(1 ^ ((i as u64) << 4));
+                }
+            } else {
+                let e = s.known_elems()?;
+                h.add(7 ^ ((e.len() as u64) << 4));
+                for x in e {
+                    h.add(known_word(x)?);
+                }
+            }
+            let c = h.finish();
+            s.h.set(c);
+            Some(c)
+        }
+        _ => None,
+    }
 }
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {

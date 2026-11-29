@@ -668,19 +668,36 @@ impl<'a> Checker<'a> {
     pub(crate) fn full_fingerprint(&self, s: &StateRef) -> R<u64> {
         Ok(fp_finish(s.with(|vals| fp_sum(&vals[..self.nvars]))?))
     }
+    /// `full_fingerprint` from what has been evaluated already (`known_word`), or None. Under a VIEW or
+    /// SYMMETRY the search does not look at every variable, so this evaluates nothing: enumerating a lazy
+    /// set here would run its filter in another context than the search's own enumeration of it, if it
+    /// ever comes, or build a set the search never needs.
+    pub(crate) fn known_full_fingerprint(&self, s: &StateRef) -> Option<u64> {
+        s.with(|vals| {
+            let mut sum = 0u64;
+            for (i, v) in vals[..self.nvars].iter().enumerate() {
+                sum = sum.wrapping_add(var_term(i, known_word(v)?));
+            }
+            Some(fp_finish(sum))
+        })
+    }
     /// Whether each state keeps its full fingerprint (`full`).
     pub(crate) fn tracks_full(&self) -> bool {
         !self.opts.record_graph && (self.model.view.is_some() || self.model.symmetry.is_some())
     }
-    /// Records the full fingerprint of the state just given the next id (0 when it has none, and then it
-    /// and every later state are kept).
+    /// Records the full fingerprint of the state just given the next id. 0 when it has none (it holds a
+    /// lazy set not enumerated yet, or something that is not a value): then it and every later state are
+    /// kept, as they are once anything sets `keep`, and no later state needs one.
     pub(crate) fn note_full(&mut self, full: u64) {
-        self.keep |= full == 0;
+        if self.keep {
+            return;
+        }
+        self.keep = full == 0;
         self.full.push(full);
     }
     fn note_full_of(&mut self, s: &StateRef) {
-        if self.tracks_full() {
-            let full = self.full_fingerprint(s).unwrap_or(0);
+        if self.tracks_full() && !self.keep {
+            let full = self.known_full_fingerprint(s).unwrap_or(0);
             self.note_full(full);
         }
     }
@@ -888,7 +905,7 @@ impl<'a> Checker<'a> {
     fn is_state(&self, id: usize, t: &StateRef) -> bool {
         self.ev.stats.level.set(self.level_of(id) as i64);
         matches!(self.fingerprint(t), Ok(fp) if self.fps.get(fp) == Some(id as u32))
-            && (!self.tracks_full() || self.full.get(id).is_some_and(|&f| matches!(self.full_fingerprint(t), Ok(g) if g == f)))
+            && (!self.tracks_full() || self.full.get(id).is_some_and(|&f| f != 0 && self.known_full_fingerprint(t) == Some(f)))
     }
 
     /// Whether initial state `s` is in the model: the constraints, at level 1. The level stays 1, at which

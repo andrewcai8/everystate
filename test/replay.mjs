@@ -1,8 +1,12 @@
 // Traces of states that are no longer held, against everystate 0.4.1, which held every state: for each
 // case in test/replay/ the whole output (verdict, counts, every trace state and action, exit status) must
 // be the one 0.4.1 printed, in <Case>.out, apart from times, the worker count and the clock. Each case runs
-// with one worker, with every state serialized and spilled (-frontier-mb 0), with 4 workers on every level,
+// with one worker, with every state serialized and spilled (-frontier-mb 0), with 3 workers on every level,
 // and with the trace taken from a new search instead of the replay (EVERYSTATE_REBUILD=rerun).
+//
+// What a case leaves in side.log (a command it ran, say) is part of its output. A case with a
+// <Case>.limit file runs, on Linux, with that many KB of address space: what 0.4.1 never builds must not
+// be built.
 //
 // usage: node test/replay.mjs [--bin path/to/everystate] [--update]
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
@@ -19,7 +23,7 @@ const cases = path.join(here, 'replay');
 const runs = [
   ['1 worker', [], {}],
   ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
-  ['4 workers', ['-workers', '4'], { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' }],
+  ['3 workers', ['-workers', '3'], { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' }],
   ['rerun', [], { EVERYSTATE_REBUILD: 'rerun' }],
 ];
 // the case's own directory, so that a module it instantiates and the file it reads are found
@@ -30,8 +34,16 @@ const norm = s => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d
   .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
 function run(name, flags, env) {
   fs.writeFileSync(path.join(dir, 'data.json'), '[1]');
-  const r = spawnSync(bin, [...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 120000, maxBuffer: 1 << 28 });
-  return norm((r.stdout ?? '') + (r.stderr ?? '')) + `exit ${r.status ?? r.signal}\n`;
+  for (const f of ['side.log', 'rw.json']) fs.rmSync(path.join(dir, f), { force: true });
+  const limit = path.join(cases, `${name}.limit`);
+  const argv = [...flags, '-config', `${name}.cfg`, `${name}.tla`];
+  const [cmd, cmdArgs] = fs.existsSync(limit) && process.platform === 'linux'
+    ? ['sh', ['-c', `ulimit -v ${Number(fs.readFileSync(limit, 'utf8'))} && exec "$0" "$@"`, bin, ...argv]]
+    : [bin, argv];
+  const r = spawnSync(cmd, cmdArgs, { cwd: dir, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 120000, maxBuffer: 1 << 28 });
+  const side = path.join(dir, 'side.log');
+  const effects = fs.existsSync(side) ? `side.log:\n${fs.readFileSync(side, 'utf8')}` : '';
+  return norm((r.stdout ?? '') + (r.stderr ?? '')) + `exit ${r.status ?? r.signal}\n` + effects;
 }
 let failed = 0;
 for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f => f.slice(0, -4)).sort()) {
