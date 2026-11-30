@@ -108,6 +108,8 @@ thread_local! {
     /// Set on the threads of parallel workers (see `worker_impure`).
     static WORKER: Cell<bool> = const { Cell::new(false) };
     static IMPURE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// Set on the main thread by every `worker_impure` (see `order_dependent`).
+    static ORDER_DEPENDENT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Marks the current thread as a parallel worker.
@@ -121,10 +123,12 @@ pub fn is_worker() -> bool {
 /// Called where evaluation has an effect, or reads something, that depends on the order in which the
 /// states are explored (printing, TLCSet / TLCGet registers, random choices, I/O, a new string). On a
 /// worker thread it records the reason and returns true: the caller must not perform the effect, and the
-/// state being expanded is handed back to the sequential search. Always false on the main thread.
+/// state being expanded is handed back to the sequential search. Always false on the main thread, where
+/// it notes that the evaluation depends on the order of exploration (`order_dependent`).
 #[inline]
 pub fn worker_impure(what: &'static str) -> bool {
     if !is_worker() {
+        ORDER_DEPENDENT.with(|c| c.set(true));
         return false;
     }
     IMPURE.with(|c| {
@@ -133,6 +137,27 @@ pub fn worker_impure(what: &'static str) -> bool {
         }
     });
     true
+}
+/// Whether the main thread evaluated something whose result depends on the order of exploration since
+/// `clear_order_dependent`: evaluating the same expression in the same state again may then give another
+/// result, so a search that drops states must keep the ones it would otherwise rebuild.
+pub fn order_dependent() -> bool {
+    ORDER_DEPENDENT.with(|c| c.get())
+}
+pub fn note_order_dependent() {
+    ORDER_DEPENDENT.with(|c| c.set(true));
+}
+pub fn clear_order_dependent() {
+    ORDER_DEPENDENT.with(|c| c.set(false));
+}
+/// Set once the run has done something that a second run of the specification would do again or could
+/// not do the same way: run a command, write a file, read the clock (see `host::Watched`).
+static UNREPEATABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn note_unrepeatable() {
+    UNREPEATABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn unrepeatable() -> bool {
+    UNREPEATABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// The first reason recorded by `worker_impure` on this thread since the last call.
 pub fn take_impure() -> Option<&'static str> {
