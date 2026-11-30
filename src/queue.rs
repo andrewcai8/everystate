@@ -102,6 +102,11 @@ pub struct Queue {
     chunk: usize,
     segs: Vec<Option<Segment>>,
     de: RefCell<De>,
+    /// the last spilled batch read back whole (its first id and bytes), when states are read in order (as
+    /// the search reads them, one read for a batch) rather than here and there (as liveness reads them)
+    read_back: RefCell<Option<(usize, Vec<u8>)>>,
+    /// the last state read with `get`
+    last: std::cell::Cell<usize>,
     /// bytes written to disk so far
     pub spilled: u64,
 }
@@ -115,7 +120,7 @@ impl Default for Queue {
 impl Queue {
     pub fn new() -> Queue {
         let budget = budget();
-        Queue { batches: VecDeque::new(), open: Batch::new(0), mem: 0, budget, chunk: (budget / 16).clamp(4 << 10, 16 << 20), segs: vec![], de: RefCell::default(), spilled: 0 }
+        Queue { batches: VecDeque::new(), open: Batch::new(0), mem: 0, budget, chunk: (budget / 16).clamp(4 << 10, 16 << 20), segs: vec![], de: RefCell::default(), read_back: RefCell::default(), last: std::cell::Cell::new(usize::MAX), spilled: 0 }
     }
 
     /// A state from its serialized form.
@@ -220,6 +225,7 @@ impl Queue {
 
     /// State `i`, which must be held.
     pub fn get(&self, i: usize, nvars: usize) -> StateRef {
+        let in_order = self.last.replace(i).wrapping_add(1) == i;
         if self.open.len() > 0 && i >= self.open.base {
             return self.de.borrow_mut().state(self.open.get(i - self.open.base), nvars);
         }
@@ -227,7 +233,17 @@ impl Queue {
         let j = i - b.base;
         match b.disk {
             None => self.de.borrow_mut().state(b.get(j), nvars),
-            Some(at) => self.de.borrow_mut().state(&self.read(at, b.offs[j], b.offs[j + 1]), nvars),
+            Some(at) => {
+                let mut rb = self.read_back.borrow_mut();
+                if rb.as_ref().is_none_or(|(base, _)| *base != b.base) {
+                    if !in_order {
+                        return self.de.borrow_mut().state(&self.read(at, b.offs[j], b.offs[j + 1]), nvars);
+                    }
+                    *rb = Some((b.base, self.read(at, 0, b.size())));
+                }
+                let bytes = &rb.as_ref().unwrap().1;
+                self.de.borrow_mut().state(&bytes[b.offs[j]..b.offs[j + 1]], nvars)
+            }
         }
     }
 
@@ -262,6 +278,9 @@ impl Queue {
     pub fn release(&mut self, base: usize) {
         while self.batches.front().is_some_and(|b| b.end() <= base) {
             let b = self.batches.pop_front().unwrap();
+            if self.read_back.get_mut().as_ref().is_some_and(|(rb, _)| *rb == b.base) {
+                *self.read_back.get_mut() = None;
+            }
             match b.disk {
                 None => self.mem -= b.size(),
                 Some((si, _)) => {
