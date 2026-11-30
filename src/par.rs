@@ -754,11 +754,13 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         if !acts.is_empty() && ck.parent_terms(s, &mut scratch.terms).is_err() {
             return Some(Event::Check);
         }
-        // every row's fingerprint first (hashing only), and its slot fetched, so that the lookups below
-        // overlap their misses
+        // As the sequential loop: the fingerprint of every row whose hashing evaluates nothing, and its
+        // slot fetched, so that the lookups below overlap their misses; any other row is fingerprinted in
+        // its turn. A successor is fingerprinted at its own level.
+        level.set(lvl as i64 + 1);
         scratch.fps.clear();
         for i in 0..acts.len() {
-            let fp = ck.row_fingerprint(s, &scratch.terms, &scratch.rows[i * nv..(i + 1) * nv]).ok();
+            let fp = ck.row_fingerprint_ahead(s, &scratch.terms, &scratch.rows[i * nv..(i + 1) * nv]);
             if let Some(fp) = fp {
                 fps.prefetch(fp);
             }
@@ -767,7 +769,13 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         for i in 0..acts.len() {
             let row = &scratch.rows[i * nv..(i + 1) * nv];
             level.set(lvl as i64 + 1);
-            let Some(fp) = scratch.fps[i] else { return Some(Event::Check) };
+            let fp = match scratch.fps[i] {
+                Some(fp) => fp,
+                None => match ck.row_fingerprint(s, &scratch.terms, row) {
+                    Ok(fp) => fp,
+                    Err(_) => return Some(Event::Check),
+                },
+            };
             let candidate = fps.get(fp).is_none() && local.put(fp, 0).is_none();
             if candidate {
                 let mark = out.bytes.len();
@@ -889,7 +897,7 @@ struct Scratch {
     /// flat mode: the variables of the successors of the state being expanded, and its fingerprint terms
     rows: Vec<Value>,
     terms: crate::checker::ParentTerms,
-    /// flat mode: the successors' fingerprints (None: it failed)
+    /// flat mode: the successors' fingerprints taken ahead of their turn (None: taken in its turn)
     fps: Vec<Option<u64>>,
 }
 

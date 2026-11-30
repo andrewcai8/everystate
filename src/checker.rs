@@ -771,6 +771,18 @@ impl<'a> Checker<'a> {
             Ok(fp_finish(sum))
         })
     }
+    /// `row_fingerprint` ahead of the row's turn, when computing it evaluates nothing (every changed
+    /// variable `hashes_ahead`); None otherwise, and the row is fingerprinted in its turn, after the rows
+    /// before it, as 0.4.1 fingerprints it.
+    #[inline]
+    pub(crate) fn row_fingerprint_ahead(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> Option<u64> {
+        if !s.with(|pv| (0..self.nvars).all(|k| same_value(&row[k], &pv[k]) || hashes_ahead(&row[k]))) {
+            return None;
+        }
+        let fp = self.row_fingerprint(s, pt, row);
+        debug_assert!(fp.is_ok(), "a row whose words hash ahead failed to hash");
+        fp.ok()
+    }
 
     pub fn result(&self, status: &'static str) -> CheckResult {
         CheckResult {
@@ -1436,7 +1448,7 @@ impl<'a> Checker<'a> {
         // flat mode: the variables of all successors of the current state, and the fingerprint terms of
         // the current state's variables
         let mut rows: Vec<Value> = vec![];
-        // the successor rows' fingerprints (None: it failed, and is reported where the row is taken)
+        // the successor rows' fingerprints taken ahead of their turn (None: taken in its turn)
         let mut row_fps: Vec<Option<u64>> = vec![];
         let mut pterms = ParentTerms::default();
         let record = self.opts.record_graph;
@@ -1497,11 +1509,13 @@ impl<'a> Checker<'a> {
                 if let Err(e) = self.parent_terms(&s, &mut pterms) {
                     return self.error(self.describe_err(&e, true), self.trace_to(sid));
                 }
-                // every row's fingerprint first (hashing only: nothing but the fingerprint set looks at
-                // a successor here), and its slots fetched, so that the lookups below overlap their misses
+                // the fingerprint of every row whose hashing evaluates nothing, and its slots fetched, so
+                // that the lookups below overlap their misses; any other row is fingerprinted in its turn
+                // (its hashing can run a filter's predicate, fail or enumerate a large set, which must
+                // follow the rows before it, their invariants and the counts)
                 row_fps.clear();
                 for i in 0..succ_act.len() {
-                    let fp = self.row_fingerprint(&s, &pterms, &rows[i * nv..(i + 1) * nv]).ok();
+                    let fp = self.row_fingerprint_ahead(&s, &pterms, &rows[i * nv..(i + 1) * nv]);
                     if let Some(fp) = fp {
                         self.fps.prefetch(fp);
                     }
@@ -1514,13 +1528,18 @@ impl<'a> Checker<'a> {
                 ev.stats.generated.set(self.generated as i64);
                 let mut known_fp: Option<u64> = None;
                 let t = if flat {
-                    match row_fps[i] {
+                    let row = &rows[i * nv..(i + 1) * nv];
+                    let fp = match row_fps[i] {
+                        Some(fp) => Ok(fp),
+                        None => self.row_fingerprint(&s, &pterms, row),
+                    };
+                    match fp {
                         // seen before: nothing else looks at this successor, so no state is built for it
-                        Some(fp) if self.fps.contains(fp) => continue,
-                        Some(fp) => known_fp = Some(fp),
-                        None => {} // reported below, as when every successor is a state
+                        Ok(fp) if self.fps.contains(fp) => continue,
+                        Ok(fp) => known_fp = Some(fp),
+                        Err(_) => {} // reported below, as when every successor is a state
                     }
-                    StateData::new(rows[i * nv..(i + 1) * nv].to_vec())
+                    StateData::new(row.to_vec())
                 } else {
                     succs[i].clone()
                 };

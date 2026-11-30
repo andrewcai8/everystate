@@ -379,6 +379,15 @@ impl SetV {
         }
     }
 
+    /// The elements `elems` returns without computing anything: those of an explicit set, or the ones
+    /// already computed.
+    pub fn known_elems(&self) -> Option<&[Value]> {
+        match &self.k {
+            SetK::Enum(e) => Some(e),
+            _ => self.cache.get().map(|c| c.as_slice()),
+        }
+    }
+
     /// Normalized (sorted, duplicate-free) elements; fails if the set is not enumerable.
     pub fn elems(&self) -> R<&[Value]> {
         if let SetK::Enum(e) = &self.k {
@@ -1236,6 +1245,33 @@ pub fn value_word(v: &Value) -> R<u64> {
         _ => composite_word(v)?,
     })
 }
+/// The longest interval whose word `hashes_ahead` lets be computed ahead of its turn. An interval's word
+/// streams its elements, so a longer one is hashed only when the search gets to it, as 0.4.1 hashes it.
+const AHEAD_INTERVAL: i64 = 1 << 16;
+
+/// Whether `value_word(v)` evaluates nothing: every set in `v` is explicit, an interval of at most
+/// `AHEAD_INTERVAL` elements, or holds its elements already, and no part of it is an operator or a lazy
+/// function. Its word can then be computed ahead of its turn: computing it runs no specification code (a
+/// filter's predicate, a TLCGet or TLCSet, a command), raises no error and enumerates nothing. The walk
+/// itself evaluates nothing either: it reads only the parts `value_word` would hash, and stops at a word
+/// already computed.
+pub fn hashes_ahead(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Tuple(t) => t.h.get() != 0 || t.iter().all(hashes_ahead),
+        Value::Record(r) => r.h.get() != 0 || r.vals.iter().all(hashes_ahead),
+        Value::Fcn(f) => f.h.get() != 0 || (f.dom.iter().all(hashes_ahead) && f.vals.iter().all(hashes_ahead)),
+        Value::Set(s) => {
+            s.h.get() != 0
+                || match &s.k {
+                    SetK::Interval(lo, hi) => hi.saturating_sub(*lo) < AHEAD_INTERVAL,
+                    _ => s.known_elems().is_some_and(|e| e.iter().all(hashes_ahead)),
+                }
+        }
+        Value::Undef | Value::Closure(_) | Value::DefRef(_) | Value::LazyFcn(_) | Value::Thunk(_) => false,
+    }
+}
+
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {
     let mut hh = Hasher::new();
