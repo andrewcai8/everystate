@@ -1,0 +1,41 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/SafetyShapedEffects.tla
+Semantic processing of module SafetyShapedEffects
+Starting... (T)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+<<"step", 0>>
+<<"q", 0>>
+<<"one", 0>>
+<<"step", 1>>
+<<"q", 1>>
+<<"one", 1>>
+<<"q", 1>>
+<<"step", 2>>
+<<"q", 2>>
+<<"one", 2>>
+<<"q", 2>>
+<<"step", 3>>
+<<"q", 3>>
+Error: Temporal properties were violated.
+
+Error: The following behavior constitutes a counter-example:
+
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Count line 10, col 10 to line 10, col 53 of module SafetyShapedEffects>
+x = 1
+
+State 3: <Count line 10, col 10 to line 10, col 53 of module SafetyShapedEffects>
+x = 2
+
+State 4: <Count line 10, col 10 to line 10, col 53 of module SafetyShapedEffects>
+x = 3
+
+5 states generated, 5 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in at (T)
+exit 12
