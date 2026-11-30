@@ -481,14 +481,22 @@ function specPrefetch(r, name) {
     '{x}', '{{}, {1}}', 'SUBSET {1}', '1..3',
   ]);
   const n = 1 + r.int(3);
+  // A successor whose set reads the level and is, at the successors' level, an initial state: a worker
+  // fingerprints it at that level, finds it seen and keeps the state (a successor holding a filter is
+  // otherwise new, and its state goes back to the sequential search, which cannot be sent to a worker);
+  // one worker fingerprints it at the parent's level, as 0.4.1's does, and finds a new state.
+  const dup = width && r.chance(0.4) ? 1 + r.int(n + 1) : 0;
+  const dupSet = `{e \\in SUBSET {1} : TLCGet("level") ${r.pick(['= 2', '# 2'])}}`;
+  const init = `x \\in {0}${width ? ` \\cup 100..${99 + width}` : ''} /\\ y = {}`;
   const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC, IOUtils', 'ASSUME TLCSet(1, 0)', 'VARIABLES x, y',
-    `Init == x \\in {0}${width ? ` \\cup 100..${99 + width}` : ''} /\\ y = {}`];
-  const steps = [`  \\/ x = 0 /\\ x' = 1 /\\ y' = ${first}`];
-  for (let k = 2; k <= n + 1; k++) steps.push(`  \\/ x = 0 /\\ x' = ${k} /\\ y' = ${later(k)}`);
+    dup ? `Init == \\/ (${init})\n        \\/ (x = ${dup} /\\ y = ${r.pick(['{{}, {1}}', '{}'])})` : `Init == ${init}`];
+  const steps = [`  \\/ x = 0 /\\ x' = 1 /\\ y' = ${dup === 1 ? dupSet : first}`];
+  for (let k = 2; k <= n + 1; k++) steps.push(`  \\/ x = 0 /\\ x' = ${k} /\\ y' = ${dup === k ? dupSet : later(k)}`);
   steps.push(`  \\/ x \\in 1..${n + 1} /\\ x' = x + 10 /\\ y' = ${r.pick(['y', '{}'])}`, '  \\/ x # 0 /\\ UNCHANGED <<x, y>>');
   L.push('Next ==', ...steps);
   const inv = [];
   if (ends === 'violate') inv.push('x # 1');
+  if (dup && r.chance(0.7)) inv.push(`x = ${dup} => y = ${r.pick(['{{}, {1}}', '{}'])}`);
   for (let k = 0, m = r.int(3); k < m; k++) {
     const at = 1 + r.int(n + 1);
     inv.push(r.pick([`x = ${at} => y ${r.pick(['=', '#'])} {}`, `x = ${at} => TLCGet(1) ${r.pick(['= 0', '= 7', '= 99'])}`, `x = ${at} => Cardinality(D) ${r.pick(['= 0', '= 2'])}`]));
@@ -497,7 +505,7 @@ function specPrefetch(r, name) {
   // a definition that reads the level, where one is used (its bound variable is not `e`: a worker-only
   // difference here is not the level-reading definitions' race, which 0.4.1's workers have too)
   if (L.some(l => l.includes('Cardinality(D)'))) L.splice(4, 0, 'D == {a \\in SUBSET {1} : TLCGet("level") = 2}');
-  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [] };
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], workersVerdict: !!dup };
 }
 
 function spec(r, name) {
@@ -595,8 +603,10 @@ async function one(i) {
   const v = verdict(want.out);
   outcomes[v] = (outcomes[v] ?? 0) + 1;
   let bad = [];
+  const outs = [];
   for (const [label, flags, env] of MODES) {
     const got = await run(BIN, dir, name, [...s.flags, ...flags], env);
+    outs.push([label, got.out]);
     if (got.out !== want.out) bad.push([label, got.out]);
   }
   const done = (what, line) => {
@@ -604,6 +614,24 @@ async function one(i) {
     console.log(`${line} ${dir}`);
     if (!keep) fs.rmSync(dir, { recursive: true, force: true });
   };
+  // 0.4.1's workers fingerprint a successor at its own level and its one worker at the parent's
+  // (`specPrefetch`'s successor that equals an initial state at one level only): where that gives its
+  // workers another verdict than its one worker, in two runs, a worker mode with one worker's verdict
+  // found what no worker finds, though its output is 0.4.1's at one worker
+  if (s.workersVerdict) {
+    const w3 = [];
+    for (let k = 0; k < 2; k++) w3.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+    const wrong = w3[0] === w3[1] && passes(w3[0]) !== passes(want.out) ? outs.filter(([label, out]) => label.startsWith('3 workers') && passes(out) === passes(want.out)) : [];
+    if (wrong.length) {
+      tally.diff++;
+      diffs.push(`DIFF ${dir} with ${wrong.map(w => w[0]).join(', ')}: one worker's verdict, where 0.4.1's workers find another`);
+      fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+      fs.writeFileSync(path.join(dir, 'base-3-workers.out'), w3[0]);
+      for (const [label, out] of wrong) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+      console.log(diffs.at(-1));
+      return;
+    }
+  }
   // an output a run cannot have is a difference whatever else holds
   const broken = bad.find(([, out]) => incoherent(out).length);
   if (broken) {
