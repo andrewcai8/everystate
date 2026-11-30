@@ -129,6 +129,11 @@ impl Queue {
     pub fn decode(&self, bytes: &[u8], nvars: usize) -> StateRef {
         self.de.borrow_mut().state(bytes, nvars)
     }
+    /// A state from its serialized form, sharing the variables encoded as in its parent's (`De::state_sharing`);
+    /// with the bytes of the values it decoded.
+    pub fn decode_sharing(&self, bytes: &[u8], parent_bytes: &[u8], parent: &StateRef, nvars: usize) -> (StateRef, usize) {
+        self.de.borrow_mut().state_sharing(bytes, parent_bytes, parent, nvars)
+    }
     /// A state from its encoding as a successor of `prev` (`Archive::push_shared`).
     pub fn decode_delta(&self, bytes: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
         self.de.borrow_mut().state_delta(bytes, prev, nvars)

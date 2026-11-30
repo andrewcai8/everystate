@@ -119,6 +119,8 @@ pub struct Liveness<'a, 'b> {
     edge_cache: HashMap<usize, Vec<u8>>,
     /// the states read, by id modulo its length (see `state`)
     states: Vec<Option<(usize, StateRef)>>,
+    /// every state, decoded once, when they fit (see `preload`)
+    all: Vec<StateRef>,
     groups: Option<Vec<Group>>,
     pub tautology: bool,
 }
@@ -139,6 +141,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
             state_cache: HashMap::new(),
             edge_cache: HashMap::new(),
             states: vec![],
+            all: vec![],
             groups: None,
             tautology: false,
         }
@@ -403,6 +406,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let s_count = c.count();
         self.s = s_count;
         self.states = vec![None; state_table_len(c)];
+        #[cfg(not(target_arch = "wasm32"))]
+        self.preload();
         let mut e_count = s_count;
         for i in 0..s_count {
             e_count += c.succ[i].len();
@@ -474,6 +479,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
     /// in a table with room for as many as the memory budget of the queue allows: when all of them fit,
     /// each is decoded once.
     fn state(&mut self, i: usize) -> StateRef {
+        if let Some(s) = self.all.get(i) {
+            return s.clone();
+        }
         let k = i & (self.states.len() - 1);
         match &self.states[k] {
             Some((j, s)) if *j == i => s.clone(),
@@ -483,6 +491,55 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 s
             }
         }
+    }
+
+    /// Decodes every state once, in id order, each sharing with its parent (decoded before it) the
+    /// variables encoded as the parent's: the variables a step left untouched, which the search's own
+    /// states share too. A state the search holds as a value is taken as it is. That takes about what the
+    /// states take as values with one worker, a fraction of what each takes decoded alone (the workers'
+    /// states are held serialized), and is given up past the queue's memory budget, as the table is
+    /// sized, which then decodes states as they are read. Decoding evaluates nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn preload(&mut self) {
+        let c = self.checker;
+        let n = c.count();
+        if n == 0 || c.base > 0 {
+            return;
+        }
+        let nvars = c.model.vars.len();
+        let budget = c.queue.budget();
+        let mut used = 0usize;
+        let mut all: Vec<StateRef> = Vec::with_capacity(n);
+        let mut parent_bytes: Option<(usize, Vec<u8>)> = None;
+        for i in 0..n {
+            let s = if !c.held_serialized(i) {
+                c.state_at(i)
+            } else {
+                let Some(b) = c.bytes_of_state(i) else { return };
+                let p = c.parent[i];
+                if p == NO_PARENT {
+                    let s = c.queue.decode(&b, nvars);
+                    used = used.saturating_add(s.with(|vals| vals.iter().map(crate::stepcache::vsize).sum::<usize>()));
+                    s
+                } else {
+                    let p = p as usize;
+                    if parent_bytes.as_ref().is_none_or(|(q, _)| *q != p) {
+                        let Some(pb) = c.bytes_of_state(p) else { return };
+                        parent_bytes = Some((p, pb));
+                    }
+                    let (s, decoded) = c.queue.decode_sharing(&b, &parent_bytes.as_ref().unwrap().1, &all[p], nvars);
+                    used = used.saturating_add(decoded);
+                    s
+                }
+            };
+            used = used.saturating_add(48 + 16 * nvars);
+            if used > budget {
+                return;
+            }
+            all.push(s);
+        }
+        self.all = all;
+        self.states = vec![];
     }
 
     // Evaluate a non-temporal live expression at a state (and, for action level, along edge `e`).

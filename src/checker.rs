@@ -595,6 +595,21 @@ impl<'a> Checker<'a> {
         self.base + self.states.len()
     }
 
+    /// The encoding of state `i`, which must be held: as the queue holds it, or serialized now.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bytes_of_state(&self, i: usize) -> Option<Vec<u8>> {
+        let s = &self.states[i - self.base];
+        if Rc::ptr_eq(s, &self.empty) {
+            return Some(self.queue.bytes_of(i));
+        }
+        let mut b = vec![];
+        crate::par::ser_state(s, self.nvars, &mut b).then_some(b)
+    }
+    /// Whether state `i`, which must be held, is held in serialized form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn held_serialized(&self, i: usize) -> bool {
+        Rc::ptr_eq(&self.states[i - self.base], &self.empty)
+    }
     /// State `i`, which must be held (`i >= base`). A state held in serialized form (`queue`) is rebuilt.
     pub fn state_at(&self, i: usize) -> StateRef {
         let s = &self.states[i - self.base];

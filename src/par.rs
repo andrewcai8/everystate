@@ -491,6 +491,36 @@ impl De {
         debug_assert_eq!(pos, b.len());
         StateData::new(vals)
     }
+    /// State `b` decoded as a successor of `prev`, whose encoding is `pb`: a variable encoded as `prev`'s is
+    /// `prev`'s value, shared as the search shares a variable a step leaves untouched (the workers copy such
+    /// a variable's encoding from the parent's, `ser_row`); the others are decoded. With the bytes of the
+    /// values decoded.
+    pub fn state_sharing(&mut self, b: &[u8], pb: &[u8], prev: &StateRef, nvars: usize) -> (StateRef, usize) {
+        let (mut pos, mut ppos) = (0, 0);
+        let mut vals = Vec::with_capacity(nvars);
+        let mut decoded = 0;
+        prev.with(|pv| {
+            for v in &pv[..nvars] {
+                let start = pos;
+                let len = get_u(b, &mut pos) as usize;
+                let end = pos + len;
+                let pstart = ppos;
+                let plen = get_u(pb, &mut ppos) as usize;
+                let pend = ppos + plen;
+                if b[start..end] == pb[pstart..pend] {
+                    vals.push(v.clone());
+                    pos = end;
+                } else {
+                    let x = self.value(b, &mut pos);
+                    decoded += crate::stepcache::vsize(&x);
+                    vals.push(x);
+                }
+                ppos = pend;
+            }
+        });
+        debug_assert_eq!(pos, b.len());
+        (StateData::new(vals), decoded)
+    }
     /// A state from its encoding as a successor of `prev` (`queue::Archive::push_shared`): a bitmap of the
     /// variables that are `prev`'s, which it shares, then the others in `state`'s encoding.
     pub fn state_delta(&mut self, b: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
