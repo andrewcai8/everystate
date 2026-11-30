@@ -32,7 +32,9 @@
 // the temporal checking those of the line before it.
 //
 // usage: node test/replay-fuzz.mjs --base <0.4.1 binary> [--bin <binary>] [--n 1000] [--seed 1]
-//          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print] [--tlc <command>]
+//          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print] [--tlc <command>] [--modes 1w,3w]
+//   --modes runs the modes named (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch); 1w,3w by default, the
+//   modes this build has. The version in the banner is not compared.
 //   specification I of seed S is F<S * 1000003 + I>; --from starts at I (to run one again: --n 1)
 //   --print writes the specification of seed --seed (an index of 0) and stops.
 //   --tlc runs TLC (a command that takes TLC's arguments) on a specification whose output is the same in
@@ -63,14 +65,16 @@ const N = Number(opt('--n', 1000)), SEED = Number(opt('--seed', 1)), FROM = Numb
 const TIMEOUT = Number(opt('--timeout', 20)) * 1000;
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
 const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
-const MODES = [
-  ['1 worker', [], {}],
-  ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
-  ['3 workers', ['-workers', '3'], par],
-  ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
-  ['-frontier-mb 0 with no archive', ['-frontier-mb', '0'], noArchive],
-  ['3 workers -frontier-mb 0 with no archive', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
-];
+const ALL_MODES = {
+  '1w': ['1 worker', [], {}],
+  'mb0': ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
+  '3w': ['3 workers', ['-workers', '3'], par],
+  '3w-mb0': ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
+  'mb0-noarch': ['-frontier-mb 0 with no archive', ['-frontier-mb', '0'], noArchive],
+  '3w-mb0-noarch': ['3 workers -frontier-mb 0 with no archive', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
+};
+// --modes: the modes this build has (1w,3w until -frontier-mb and the archive come back)
+const MODES = opt('--modes', '1w,3w').split(',').map(m => ALL_MODES[m] ?? (() => { throw new Error(`unknown mode ${m}`); })());
 const TLC = opt('--tlc', '');
 
 function rng(seed) { // mulberry32
@@ -516,7 +520,8 @@ function spec(r, name) {
 // ---- running ----
 const norm = (s, dir) => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T').replace(/with \d+ workers? on \d+ cores/, 'with W')
   .replace(/Finished in \d+\w*( \d+\w+)?/, 'Finished in').replace(/\(([\d,]+) s\/min\)|\(([\d,]+) ds\/min\)/g, '(R)')
-  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
+  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T')
+  .replace(/\(everystate \d+\.\d+\.\d+/g, '(everystate V'); // the version in the banner
 const SIDE = ['side.log', 'side.csv'];
 function run(bin, dir, name, flags, env) {
   for (const f of SIDE) fs.rmSync(path.join(dir, f), { force: true });

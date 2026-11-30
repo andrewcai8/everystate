@@ -68,8 +68,9 @@ async function worker() {
     const dir = path.dirname(c.spec), key = path.relative(root, c.cfg);
     let ref = cache[key];
     if (!ref) {
+      // its own java.io.tmpdir too: TLC unpacks the standard modules there, and parallel runs read each other's half-written files
       const meta = fs.mkdtempSync('/tmp/tlcmeta-');
-      const r = await run('java', ['-XX:+UseParallelGC', '-Xss16m', '-cp', jar, 'tlc2.TLC', '-workers', '1', '-lncheck', 'final', '-metadir', meta, '-config', path.basename(c.cfg), path.basename(c.spec)], dir);
+      const r = await run('java', ['-XX:+UseParallelGC', '-Xss16m', `-Djava.io.tmpdir=${meta}`, '-cp', jar, 'tlc2.TLC', '-workers', '1', '-lncheck', 'final', '-metadir', meta, '-config', path.basename(c.cfg), path.basename(c.spec)], dir);
       fs.rmSync(meta, { recursive: true, force: true });
       ref = summarise(r);
       if (ref.kind.startsWith('other') || ref.kind === 'error') ref.tail = r.o.split('\n').filter(l => /Error|error/.test(l)).slice(0, 2).join(' | ').slice(0, 200);

@@ -35,6 +35,7 @@
     "conformance:pcal": "node scripts/gates/pcal-corpus.mjs",
     "gates": "node scripts/gates.mjs",
     "bench": "node scripts/bench/bench.mjs",
+    "fuzz:replay": "node test/replay-fuzz.mjs",
     "changeset": "changeset",
     "version": "changeset version && node scripts/release/sync-version.mjs"
   },
