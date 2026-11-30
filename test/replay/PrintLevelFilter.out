@@ -1,0 +1,36 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrintLevelFilter.tla
+Semantic processing of module PrintLevelFilter
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+<<"step", 0, SUBSET {}>>
+<<"step", 1, SUBSET {1}>>
+<<"step", 2, SUBSET {1, 2}>>
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = {}
+/\ z = ""
+
+State 2: <Next line 8, col 9 to line 12, col 42 of module PrintLevelFilter>
+/\ x = 1
+/\ y = SUBSET {}
+/\ z = "SUBSET {}"
+
+State 3: <Next line 8, col 9 to line 12, col 42 of module PrintLevelFilter>
+/\ x = 2
+/\ y = SUBSET {1}
+/\ z = "SUBSET {1}"
+
+State 4: <Next line 8, col 9 to line 12, col 42 of module PrintLevelFilter>
+/\ x = 3
+/\ y = SUBSET {1, 2}
+/\ z = "SUBSET {1, 2}"
+
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in at (T)
+exit 12

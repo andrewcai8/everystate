@@ -1,0 +1,29 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrintHugeSet.tla
+Semantic processing of module PrintHugeSet
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+<<"y", <<SUBSET 1..24, [1..6 -> 1..30], [a: 1..3000], (1..100 \X 1..100), SUBSET 1..6>>>>
+"SUBSET 1..24"
+<<"y", <<SUBSET 1..24, [1..6 -> 1..30], [a: 1..3000], (1..100 \X 1..100), SUBSET 1..6>>>>
+"SUBSET 1..24"
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = <<SUBSET 1..24, [1..6 -> 1..30], [a: 1..3000], (1..100 \X 1..100), SUBSET 1..6>>
+
+State 2: <Next line 9, col 9 to line 13, col 33 of module PrintHugeSet>
+/\ x = 1
+/\ y = <<SUBSET 1..24, [1..6 -> 1..30], [a: 1..3000], (1..100 \X 1..100), SUBSET 1..6>>
+
+State 3: <Next line 9, col 9 to line 13, col 33 of module PrintHugeSet>
+/\ x = 2
+/\ y = <<SUBSET 1..24, [1..6 -> 1..30], [a: 1..3000], (1..100 \X 1..100), SUBSET 1..6>>
+
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in at (T)
+exit 12

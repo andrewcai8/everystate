@@ -1,0 +1,49 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrintLazy121003373.tla
+Semantic processing of module PrintLazy121003373
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 258 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ f = 0
+/\ x = 1
+/\ y = [a: {0, 1}]
+/\ z = 0
+
+State 2: <Next line 12, col 9 to line 12, col 53 of module PrintLazy121003373>
+/\ f = 1
+/\ x = 1
+/\ y = [a: {0, 1}]
+/\ z = {[a |-> 0], [a |-> 1]}
+
+State 3: <Next line 13, col 9 to line 13, col 108 of module PrintLazy121003373>
+/\ f = 1
+/\ x = 1000
+/\ y = {}
+/\ z = 0
+
+State 4: <Next line 14, col 9 to line 14, col 60 of module PrintLazy121003373>
+/\ f = 1
+/\ x = 1001
+/\ y = {}
+/\ z = 0
+
+State 5: <Next line 15, col 9 to line 15, col 62 of module PrintLazy121003373>
+/\ f = 1
+/\ x = 1002
+/\ y = {}
+/\ z = {9}
+
+State 6: <Next line 16, col 9 to line 16, col 60 of module PrintLazy121003373>
+/\ f = 1
+/\ x = 1003
+/\ y = {}
+/\ z = 0
+
+777 states generated, 520 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 6.
+Finished in at (T)
+exit 12

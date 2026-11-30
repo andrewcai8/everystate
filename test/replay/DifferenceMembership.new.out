@@ -12,7 +12,7 @@ The exception was a java.lang.RuntimeException
 : Attempted to check if the non-enumerable value
 1
 is element of
-SUBSET {0, 1}
+{{}, {0}, {1}, {0, 1}}
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
 /\ x = 1100
