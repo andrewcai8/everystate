@@ -761,27 +761,28 @@ impl<'a> Checker<'a> {
     /// state with these variables.
     #[inline]
     pub(crate) fn row_fingerprint(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> R<u64> {
+        self.row_sum(s, pt, row, value_word)
+    }
+    /// `row_fingerprint` ahead of the row's turn, when computing it evaluates nothing (every changed
+    /// variable has a `word_ahead`); None otherwise, and the row is fingerprinted in its turn, after the
+    /// rows before it, as 0.4.1 fingerprints it.
+    #[inline]
+    pub(crate) fn row_fingerprint_ahead(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> Option<u64> {
+        self.row_sum(s, pt, row, |v| word_ahead(v).ok_or(())).ok()
+    }
+    /// The fingerprint of `row`: the parent's terms, with those of the changed variables replaced by the
+    /// terms of the words `word` gives them.
+    #[inline(always)]
+    fn row_sum<E>(&self, s: &StateRef, pt: &ParentTerms, row: &[Value], word: impl Fn(&Value) -> Result<u64, E>) -> Result<u64, E> {
         s.with(|pv| {
             let mut sum = pt.sum;
             for k in 0..self.nvars {
                 if !same_value(&row[k], &pv[k]) {
-                    sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term(k, value_word(&row[k])?));
+                    sum = sum.wrapping_sub(pt.term[k]).wrapping_add(var_term(k, word(&row[k])?));
                 }
             }
             Ok(fp_finish(sum))
         })
-    }
-    /// `row_fingerprint` ahead of the row's turn, when computing it evaluates nothing (every changed
-    /// variable `hashes_ahead`); None otherwise, and the row is fingerprinted in its turn, after the rows
-    /// before it, as 0.4.1 fingerprints it.
-    #[inline]
-    pub(crate) fn row_fingerprint_ahead(&self, s: &StateRef, pt: &ParentTerms, row: &[Value]) -> Option<u64> {
-        if !s.with(|pv| (0..self.nvars).all(|k| same_value(&row[k], &pv[k]) || hashes_ahead(&row[k]))) {
-            return None;
-        }
-        let fp = self.row_fingerprint(s, pt, row);
-        debug_assert!(fp.is_ok(), "a row whose words hash ahead failed to hash");
-        fp.ok()
     }
 
     pub fn result(&self, status: &'static str) -> CheckResult {

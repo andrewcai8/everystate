@@ -1245,42 +1245,49 @@ pub fn value_word(v: &Value) -> R<u64> {
         _ => composite_word(v)?,
     })
 }
-/// The longest interval whose word `hashes_ahead` lets be computed ahead of its turn. An interval's word
-/// streams its elements, so a longer one is hashed only when the search gets to it, as 0.4.1 hashes it.
+/// The longest interval whose word `word_ahead` computes ahead of its turn. An interval's word streams
+/// its elements, so a longer one is hashed only when the search gets to it, as 0.4.1 hashes it.
 const AHEAD_INTERVAL: i64 = 1 << 16;
 
-/// Whether `value_word(v)` evaluates nothing: every set in `v` is explicit, an interval of at most
-/// `AHEAD_INTERVAL` elements, or holds its elements already, and no part of it is an operator or a lazy
-/// function. Its word can then be computed ahead of its turn: computing it runs no specification code (a
-/// filter's predicate, a TLCGet or TLCSet, a command), raises no error and enumerates nothing. The walk
-/// itself evaluates nothing either: it reads only the parts `value_word` would hash, and stops at a word
-/// already computed.
-pub fn hashes_ahead(v: &Value) -> bool {
+/// `value_word(v)` when computing it evaluates nothing, so that it can be computed ahead of its turn; None
+/// when it needs the elements of a lazy set not computed yet (enumerating them can run a filter's
+/// predicate, a TLCGet, a TLCSet or a command, fail, or take long), streams an interval of more than
+/// `AHEAD_INTERVAL` elements, or meets an operator or a lazy function (an error `value_word` reports in its
+/// turn). It caches the words it computes as `value_word` does.
+pub fn word_ahead(v: &Value) -> Option<u64> {
     match v {
-        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Tuple(t) => t.h.get() != 0 || t.iter().all(hashes_ahead),
-        Value::Record(r) => r.h.get() != 0 || r.vals.iter().all(hashes_ahead),
-        Value::Fcn(f) => f.h.get() != 0 || (f.dom.iter().all(hashes_ahead) && f.vals.iter().all(hashes_ahead)),
-        Value::Set(s) => {
-            s.h.get() != 0
-                || match &s.k {
-                    SetK::Interval(lo, hi) => hi.saturating_sub(*lo) < AHEAD_INTERVAL,
-                    _ => s.known_elems().is_some_and(|e| e.iter().all(hashes_ahead)),
-                }
+        Value::Tuple(_) | Value::Record(_) | Value::Fcn(_) | Value::Set(_) => {
+            let mut hh = Hasher::new();
+            matches!(hh.composite::<true>(v), Ok(true)).then_some(hh.h)
         }
-        Value::Undef | Value::Closure(_) | Value::DefRef(_) | Value::LazyFcn(_) | Value::Thunk(_) => false,
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(v).ok(),
+        Value::Undef | Value::Closure(_) | Value::DefRef(_) | Value::LazyFcn(_) | Value::Thunk(_) => None,
     }
 }
 
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {
     let mut hh = Hasher::new();
-    hh.composite(v)?;
+    hh.composite::<false>(v)?;
     Ok(hh.h)
 }
 impl Hasher {
+    /// Adds the word of a part of a composite value; with `AHEAD`, `word_ahead`'s (false when it has none).
+    #[inline]
+    fn part<const AHEAD: bool>(&mut self, v: &Value) -> R<bool> {
+        if AHEAD {
+            match word_ahead(v) {
+                Some(w) => self.add(w),
+                None => return Ok(false),
+            }
+        } else {
+            self.add(value_word(v)?);
+        }
+        Ok(true)
+    }
     /// Hashes a composite value once (the result is cached in the value) and leaves its word in `self.h`.
-    fn composite(&mut self, v: &Value) -> R<()> {
+    /// With `AHEAD`, false where `word_ahead` has no word, and then nothing is cached for this value.
+    fn composite<const AHEAD: bool>(&mut self, v: &Value) -> R<bool> {
         self.h = 0;
         match v {
             Value::Tuple(t) => {
@@ -1289,7 +1296,9 @@ impl Hasher {
                     let mut h = Hasher::new();
                     h.add(5 ^ ((t.len() as u64) << 4));
                     for x in t.iter() {
-                        h.value(x)?;
+                        if !h.part::<AHEAD>(x)? {
+                            return Ok(false);
+                        }
                     }
                     c = h.finish();
                     t.h.set(c);
@@ -1303,7 +1312,9 @@ impl Hasher {
                     h.add(6 ^ ((r.names.len() as u64) << 4));
                     for i in 0..r.names.len() {
                         h.add(str_hash(r.names[i]));
-                        h.value(&r.vals[i])?;
+                        if !h.part::<AHEAD>(&r.vals[i])? {
+                            return Ok(false);
+                        }
                     }
                     c = h.finish();
                     r.h.set(c);
@@ -1315,6 +1326,9 @@ impl Hasher {
                 if c == 0 {
                     let mut h = Hasher::new();
                     if let SetK::Interval(lo, hi) = &s.k {
+                        if AHEAD && hi.saturating_sub(*lo) >= AHEAD_INTERVAL {
+                            return Ok(false);
+                        }
                         // same stream as the enumerated set, without materializing it
                         let n = (hi - lo + 1).max(0);
                         h.add(7 ^ ((n as u64) << 4));
@@ -1322,10 +1336,19 @@ impl Hasher {
                             h.add(1 ^ ((i as u64) << 4));
                         }
                     } else {
-                        let e = s.elems()?;
+                        let e = if AHEAD {
+                            match s.known_elems() {
+                                Some(e) => e,
+                                None => return Ok(false),
+                            }
+                        } else {
+                            s.elems()?
+                        };
                         h.add(7 ^ ((e.len() as u64) << 4));
                         for x in e {
-                            h.value(x)?;
+                            if !h.part::<AHEAD>(x)? {
+                                return Ok(false);
+                            }
                         }
                     }
                     c = h.finish();
@@ -1339,17 +1362,19 @@ impl Hasher {
                     let mut h = Hasher::new();
                     h.add(8 ^ ((f.dom.len() as u64) << 4));
                     for i in 0..f.dom.len() {
-                        h.value(&f.dom[i])?;
-                        h.value(&f.vals[i])?;
+                        if !h.part::<AHEAD>(&f.dom[i])? || !h.part::<AHEAD>(&f.vals[i])? {
+                            return Ok(false);
+                        }
                     }
                     c = h.finish();
                     f.h.set(c);
                 }
                 self.h = c;
             }
+            _ if AHEAD => return Ok(false),
             _ => return eval_err("Attempted to fingerprint a non-value (operator or lazy function).".into()),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
