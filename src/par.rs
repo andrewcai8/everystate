@@ -146,15 +146,13 @@ fn ser_value(v: &Value, out: &mut Vec<u8>) -> bool {
             put_u(out, f.dom.len() as u64);
             // the domain is length-prefixed: the reader shares equal domains without decoding them again
             let mark = out.len();
+            out.push(0);
             for x in f.dom.iter() {
                 if !ser_value(x, out) {
                     return false;
                 }
             }
-            let len = out.len() - mark;
-            let mut tmp = Vec::with_capacity(5);
-            put_u(&mut tmp, len as u64);
-            out.splice(mark..mark, tmp);
+            fill_len(out, mark);
             for x in &f.vals {
                 if !ser_value(x, out) {
                     return false;
@@ -240,31 +238,32 @@ fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
     }
 }
 /// Appends one variable: the length of its encoding, then the encoding.
-pub(crate) fn ser_var(v: &Value, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
-    match v {
-        // scalars: one length byte, written in place
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
-            let mark = out.len();
-            out.push(0);
-            ser_value(v, out);
-            out[mark] = (out.len() - mark - 1) as u8;
-            true
-        }
-        _ => {
-            tmp.clear();
-            if !ser_value(v, tmp) {
-                return false;
-            }
-            put_u(out, tmp.len() as u64);
-            out.extend_from_slice(tmp);
-            true
-        }
+pub(crate) fn ser_var(v: &Value, out: &mut Vec<u8>) -> bool {
+    let mark = out.len();
+    out.push(0);
+    if !ser_value(v, out) {
+        return false;
+    }
+    fill_len(out, mark);
+    true
+}
+/// Puts the length of what follows the byte at `mark` there, as `put_u` writes it, inserting the further
+/// bytes a length of 128 or more takes (the encoding is the same as writing the length first).
+#[inline]
+fn fill_len(out: &mut Vec<u8>, mark: usize) {
+    let len = out.len() - mark - 1;
+    if len < 0x80 {
+        out[mark] = len as u8;
+    } else {
+        let mut head = Vec::with_capacity(10);
+        put_u(&mut head, len as u64);
+        out[mark] = head[0];
+        out.splice(mark + 1..mark + 1, head[1..].iter().copied());
     }
 }
 /// Appends the variables of a state; false when one of them cannot be serialized.
 pub(crate) fn ser_state(s: &StateRef, nvars: usize, out: &mut Vec<u8>) -> bool {
-    let mut tmp = Vec::new();
-    s.with(|vals| vals[..nvars].iter().all(|v| ser_var(v, out, &mut tmp)))
+    s.with(|vals| vals[..nvars].iter().all(|v| ser_var(v, out)))
 }
 /// The same value by identity: the variable was not touched between a state and its successor.
 #[inline]
@@ -279,17 +278,17 @@ pub(crate) fn same_rc(a: &Value, b: &Value) -> bool {
 }
 /// `ser_state` for a successor `t` of the state `s` whose encoding is `sb` (variable `i` at `spans[i]`):
 /// the variables that `t` shares with `s` are copied instead of encoded again.
-fn ser_successor(t: &StateRef, s: &StateRef, sb: &[u8], spans: &[(usize, usize)], out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
-    t.with(|tv| ser_row(tv, s, sb, spans, out, tmp))
+fn ser_successor(t: &StateRef, s: &StateRef, sb: &[u8], spans: &[(usize, usize)], out: &mut Vec<u8>) -> bool {
+    t.with(|tv| ser_row(tv, s, sb, spans, out))
 }
 /// `ser_successor` for a successor given as a row of variables.
-fn ser_row(tv: &[Value], s: &StateRef, sb: &[u8], spans: &[(usize, usize)], out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
+fn ser_row(tv: &[Value], s: &StateRef, sb: &[u8], spans: &[(usize, usize)], out: &mut Vec<u8>) -> bool {
     {
         s.with(|sv| {
             for i in 0..spans.len() {
                 if same_rc(&tv[i], &sv[i]) {
                     out.extend_from_slice(&sb[spans[i].0..spans[i].1]);
-                } else if !ser_var(&tv[i], out, tmp) {
+                } else if !ser_var(&tv[i], out) {
                     return false;
                 }
             }
@@ -742,7 +741,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
             let candidate = fps.get(fp).is_none() && local.put(fp, 0).is_none();
             if candidate {
                 let mark = out.bytes.len();
-                if !ser_row(row, s, sb, &scratch.spans, &mut out.bytes, &mut scratch.tmp) {
+                if !ser_row(row, s, sb, &scratch.spans, &mut out.bytes) {
                     return Some(Event::Fallback(UNSENDABLE.into()));
                 }
                 out.ent.push(Ent { fp, act: acts[i], kind: CAND, len: (out.bytes.len() - mark) as u32 });
@@ -794,7 +793,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
             unseen = kind == CAND;
             if kind == CAND || flags.record {
                 let mark = out.bytes.len();
-                if (kind == CAND || flags.keep_states) && !ser_successor(t, s, sb, &scratch.spans, &mut out.bytes, &mut scratch.tmp) {
+                if (kind == CAND || flags.keep_states) && !ser_successor(t, s, sb, &scratch.spans, &mut out.bytes) {
                     return Some(Event::Fallback(UNSENDABLE.into()));
                 }
                 out.ent.push(Ent { fp: word, act, kind, len: (out.bytes.len() - mark) as u32 });
@@ -857,7 +856,6 @@ fn expand_init(ck: &Checker, s: &StateRef, local: &mut FpSet, out: &mut ChunkOut
 #[derive(Default)]
 struct Scratch {
     spans: Vec<(usize, usize)>,
-    tmp: Vec<u8>,
     /// flat mode: the variables of the successors of the state being expanded, and its fingerprint terms
     rows: Vec<Value>,
     terms: crate::checker::ParentTerms,

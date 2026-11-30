@@ -352,8 +352,6 @@ pub struct Archive {
     off: bool,
     /// it takes no more states (every state from here on is kept), but holds those it took
     frozen: bool,
-    /// a buffer for serializing a variable
-    tmp: Vec<u8>,
 }
 
 impl Archive {
@@ -435,8 +433,7 @@ impl Archive {
         for byte in 0..nvars.div_ceil(8) {
             open.bytes.push((shared >> (8 * byte)) as u8);
         }
-        let tmp = &mut self.tmp;
-        let ok = t.with(|tv| (0..nvars).all(|k| shared >> k & 1 == 1 || crate::par::ser_var(&tv[k], &mut open.bytes, tmp)));
+        let ok = t.with(|tv| (0..nvars).all(|k| shared >> k & 1 == 1 || crate::par::ser_var(&tv[k], &mut open.bytes)));
         if !ok {
             return self.give_up();
         }
