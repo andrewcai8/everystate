@@ -1180,6 +1180,12 @@ impl Par {
                 ck.generated += generated;
                 let mut fresh = 0u32;
                 for _ in 0..entries {
+                    // the slot of an entry further on, fetched while this one is taken in (see FpSet::prefetch)
+                    if let Some(n) = c.ent.get(ei + 16) {
+                        if n.kind == CAND || n.kind == DUP {
+                            ck.fps.prefetch(n.fp);
+                        }
+                    }
                     let e = &c.ent[ei];
                     ei += 1;
                     let bytes = &c.bytes[boff..boff + e.len as usize];
