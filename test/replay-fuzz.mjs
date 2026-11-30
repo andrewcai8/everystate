@@ -506,8 +506,8 @@ function specPrefetch(r, name) {
     inv.push(r.pick([`x = ${at} => y ${r.pick(['=', '#'])} {}`, `x = ${at} => TLCGet(1) ${r.pick(['= 0', '= 7', '= 99'])}`, `x = ${at} => Cardinality(D) ${r.pick(['= 0', '= 2'])}`]));
   }
   L.push(`Inv == ${inv.length ? inv.map(i => `(${i})`).join(' /\\ ') : 'TRUE'}`, '====');
-  // a definition that reads the level, where one is used (its bound variable is not `e`: a worker-only
-  // difference here is not the level-reading definitions' race, which 0.4.1's workers have too)
+  // a definition that reads the level, where one is used: the workers check invariants themselves, so
+  // each caches it at the level where it first evaluates it (the level-reading definitions' race below)
   if (L.some(l => l.includes('Cardinality(D)'))) L.splice(4, 0, 'D == {a \\in SUBSET {1} : TLCGet("level") = 2}');
   return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], workersVerdict: !!dup };
 }
@@ -587,9 +587,13 @@ const reportAt = out => { const k = out.search(/^(Error: |Model checking complet
 const searchPart = out => out.slice(0, reportAt(out));
 const reportPart = out => out.slice(reportAt(out));
 // TLC's output on the specification in `dir` (see --tlc)
+// (TLC 1.7.4 has no ALIAS, whose key it reads as an invariant's name: it runs with a configuration without
+// one, which gives the same verdict and counts, as an alias changes only how a behaviour is printed)
 function tlc(dir, name, flags) {
+  const cfg = fs.readFileSync(path.join(dir, `${name}.cfg`), 'utf8');
+  fs.writeFileSync(path.join(dir, `${name}.tlc.cfg`), cfg.replace(/^ALIAS .*\n/m, ''));
   return new Promise(resolve => {
-    const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir });
+    const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.tlc.cfg`, `${name}.tla`], { cwd: dir });
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { out += d; });
@@ -619,20 +623,19 @@ async function one(i) {
     console.log(`${line} ${dir}`);
     if (!keep) fs.rmSync(dir, { recursive: true, force: true });
   };
-  // 0.4.1's workers fingerprint a successor at its own level and its one worker at the parent's
-  // (`specPrefetch`'s successor that equals an initial state at one level only): where that gives its
-  // workers another verdict than its one worker, in two runs, a worker mode with one worker's verdict
-  // found what no worker finds, though its output is 0.4.1's at one worker
-  if (s.workersVerdict) {
-    const w3 = [];
-    for (let k = 0; k < 2; k++) w3.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
-    const wrong = w3[0] === w3[1] && passes(w3[0]) !== passes(want.out) ? outs.filter(([label, out]) => label.startsWith('3 workers') && passes(out) === passes(want.out)) : [];
+  // One worker and TLC fingerprint a successor at the level of the state expanded, and so do this build's
+  // workers, where 0.4.1's took the successor's own level (`specPrefetch`'s successor that equals an
+  // initial state at one level only): a worker mode must find the verdict one worker finds (unless a
+  // definition reads the level, whose race is counted below)
+  const levelDefinition = /^\w+(\[[^\]]*\])? == .*\{\w+ \\in .*TLCGet\("level"\)/m.test(s.tla);
+  if (s.workersVerdict && !levelDefinition) {
+    const one = outs.find(([label]) => label === '1 worker')?.[1];
+    const wrong = one === undefined ? [] : outs.filter(([label, out]) => label.startsWith('3 workers') && passes(out) !== passes(one));
     if (wrong.length) {
       tally.diff++;
-      diffs.push(`DIFF ${dir} with ${wrong.map(w => w[0]).join(', ')}: one worker's verdict, where 0.4.1's workers find another`);
+      diffs.push(`DIFF ${dir} with ${wrong.map(w => w[0]).join(', ')}: another verdict than one worker`);
       fs.writeFileSync(path.join(dir, 'base.out'), want.out);
-      fs.writeFileSync(path.join(dir, 'base-3-workers.out'), w3[0]);
-      for (const [label, out] of wrong) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+      for (const [label, out] of outs) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
       console.log(diffs.at(-1));
       return;
     }
@@ -677,7 +680,7 @@ async function one(i) {
       }
       // a definition holding a set filter that reads the level: each thread caches it when it first
       // evaluates it and enumerates the filter at its own level, which 0.4.1's workers race on too
-      if (/^\w+(\[[^\]]*\])? == .*\{e \\in .*TLCGet\("level"\)/m.test(s.tla)) return done('workersLevel', 'WORKERS-LEVEL-DEFINITION');
+      if (levelDefinition) return done('workersLevel', 'WORKERS-LEVEL-DEFINITION');
       // z' = y across a lazy set and its elements (specStepCache's y): each thread's step cache decides how
       // z is written (which a trace, ToString or PrintT shows), and so which state a step reaches and the
       // verdict, and 0.4.1's workers race on it too, so which result a run gets is the race's. What is
