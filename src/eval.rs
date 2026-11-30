@@ -1251,17 +1251,18 @@ impl Evaluator {
             }
         };
         let cd = self.call_depth.get() + 1;
-        self.call_depth.set(cd);
         if cd > 6000 {
-            self.call_depth.set(0);
             return self.fail(format!("Evaluation of {} exceeded the maximum recursion depth; the definition is probably non-terminating.", def.name), n);
         }
         if cd & 63 == 0 {
             check_stack()?;
         }
-        let v = self.eval(body, &c)?;
-        self.call_depth.set(self.call_depth.get().wrapping_sub(1));
-        Ok(v)
+        // the depth goes back down on every way out, an error included: an evaluation that follows a
+        // failed one (a trace rebuilt after an invariant failed, say) starts from the same depth
+        self.call_depth.set(cd);
+        let v = self.eval(body, &c);
+        self.call_depth.set(cd - 1);
+        v
     }
 
     #[inline]
@@ -1926,19 +1927,7 @@ impl Evaluator {
                 Ok(Value::Bool(true))
             }
             K::Cup => self.set_union(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?),
-            K::Cap => {
-                let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
-                if x.reducible() && y.reducible() {
-                    let mut out = Vec::new();
-                    for e in x.elems()? {
-                        if y.contains(e)? {
-                            out.push(e.clone());
-                        }
-                    }
-                    return Ok(SetV::of(out));
-                }
-                Ok(Value::Set(Rc::new(SetV::new(SetK::Cap(x, y)))))
-            }
+            K::Cap => self.set_cap(self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?),
             K::Diff => {
                 let (x, y) = (self.eval_set(&a[0], ctx)?, self.eval_set(&a[1], ctx)?);
                 if x.reducible() {
@@ -2205,14 +2194,46 @@ impl Evaluator {
         self.primed_eq(e, ctx, &v0)
     }
 
+    /// `a \cap b` as TLC builds it (Tool's \cap, SetEnumValue.cap, IntervalValue.cap): an explicit side
+    /// (an enumeration or an interval), the left one first, is reduced at once, keeping each of its elements
+    /// that is in the other side; otherwise the intersection is kept as it is, and a membership test asks the
+    /// left side, then the right.
+    pub(crate) fn set_cap(&self, a: Rc<SetV>, b: Rc<SetV>) -> R<Value> {
+        let (x, y) = match (a.reducible(), b.reducible()) {
+            (true, _) => (a, b),
+            (false, true) => (b, a),
+            (false, false) => return Ok(Value::Set(Rc::new(SetV::new(SetK::Cap(a, b))))),
+        };
+        let mut out = Vec::new();
+        let mut keep = |e: Value| -> R<()> {
+            if y.contains(&e)? {
+                out.push(e);
+            }
+            Ok(())
+        };
+        match &x.k {
+            SetK::Interval(lo, hi) => (*lo..=*hi).try_for_each(|i| keep(Value::Int(i)))?,
+            _ => x.elems()?.iter().try_for_each(|e| keep(e.clone()))?,
+        }
+        Ok(SetV::of(out))
+    }
+
+    /// `a \cup b` as TLC builds it (Tool's \cup, SetEnumValue.cup, IntervalValue.cup): with an explicit
+    /// side, the left one first, an empty one gives the other side, two explicit sides are merged, and an
+    /// explicit side with another is kept as a union that a membership test asks the explicit side first.
     pub(crate) fn set_union(&self, a: Rc<SetV>, b: Rc<SetV>) -> R<Value> {
-        if !a.reducible() || !b.reducible() {
+        let (a, b) = match (a.reducible(), b.reducible()) {
+            (true, _) => (a, b),
+            (false, true) => (b, a),
+            (false, false) => return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b))))),
+        };
+        if a.size()? == 0 {
+            return Ok(Value::Set(b.clone()));
+        }
+        if !b.reducible() {
             return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b)))));
         }
         let (x, y) = (a.elems()?, b.elems()?);
-        if x.is_empty() {
-            return Ok(Value::Set(b.clone()));
-        }
         if y.is_empty() {
             return Ok(Value::Set(a.clone()));
         }
@@ -2400,7 +2421,9 @@ impl Evaluator {
             Value::Tuple(mut t) => {
                 let k = match key {
                     Value::Int(k) if *k >= 1 && *k as usize <= t.len() => *k as usize - 1,
-                    _ => return Ok(Value::Tuple(t)),
+                    Value::Int(_) => return Ok(Value::Tuple(t)),
+                    // TLC compares the key with the domain 1..n and fails on a key of another kind
+                    _ => return self.fail(format!("Attempted to apply tuple\n{}\nto non-integer argument {}", fmt(&Value::Tuple(t)), fmt(key)), n),
                 };
                 let nv = upd(t[k].clone())?;
                 match Rc::get_mut(&mut t) {
@@ -2420,7 +2443,7 @@ impl Evaluator {
             Value::Record(mut r) => {
                 let k = match key {
                     Value::Str(s) => r.names.iter().position(|x| x == s),
-                    _ => None,
+                    _ => return self.fail(format!("Attempted to apply function:\n{}\nto argument {}, which is not a string", fmt(&Value::Record(r)), fmt(key)), n),
                 };
                 let k = match k {
                     Some(k) => k,
@@ -2444,6 +2467,22 @@ impl Evaluator {
             Value::Fcn(mut fc) => {
                 let k = match bsearch(&fc.dom, key)? {
                     Some(k) => k,
+                    // TLC compares a function used as a key with a domain of tuples, records or functions
+                    // by the elements of their domains, and fails where the kinds differ (for a domain built
+                    // by `\X`; everystate cannot tell it from a literal one, where TLC leaves f unchanged)
+                    None if matches!(key, Value::Fcn(_)) && matches!(fc.dom.first(), Some(Value::Tuple(_) | Value::Record(_) | Value::Fcn(_))) => {
+                        return self.fail(format!("Attempted to check equality of the function\n{}\nwith an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
+                    // TLC keeps a function of several arguments, and one over a SUBSET, as a lazy value. It
+                    // compares a key outside the domain with the domain's tuples component by component, or
+                    // with its sets as a set it must enumerate, and fails on an untyped model value, a tuple
+                    // of another length or a set of sets, where a function over a literal set of the same
+                    // elements, or over `\X`, leaves f unchanged. everystate holds one value for all of them
+                    // and cannot tell them apart, so it fails on any key outside such a domain (ends of a
+                    // sorted domain are of one kind).
+                    None if [fc.dom.first(), fc.dom.last()].into_iter().flatten().any(|d| matches!(d, Value::Tuple(_) | Value::Set(_))) => {
+                        return self.fail(format!("Attempted to check equality of {} with an element of the domain of\n{}", fmt(key), fmt(&Value::Fcn(fc))), n);
+                    }
                     None => return Ok(Value::Fcn(fc)),
                 };
                 let nv = upd(fc.vals[k].clone())?;

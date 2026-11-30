@@ -140,9 +140,9 @@
   "distinct": 5
  },
  "port-precedence-conflict-prefix-infix": {
-  "exit": 150,
-  "generated": null,
-  "distinct": null
+  "exit": 0,
+  "generated": 6,
+  "distinct": 3
  },
  "port-precedence-conflict-infix-prefix": {
   "exit": 150,
