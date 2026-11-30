@@ -42,9 +42,13 @@ bytes.
 
 ## The design
 
-- **Fingerprint lookups (perf 1).** In flat mode the search takes every successor's fingerprint first,
-  prefetches its slots in the fingerprint set, then looks them up, so the lookups overlap their cache
-  (and TLB) misses; the workers do the same, and the merge prefetches the slot of the entry 16 ahead.
+- **Fingerprint lookups (perf 1).** In flat mode the search takes the fingerprint of every successor
+  whose hashing evaluates nothing first (`value::word_ahead`: it hashes the successor unless a set in it
+  is lazy and not yet enumerated, or an interval of more than 2^16 numbers), prefetches its slots in the
+  fingerprint set, then looks them up, so the lookups overlap their cache (and TLB) misses. Any other
+  successor is fingerprinted in its turn, as 0.4.1 does: hashing a lazy set enumerates it, which runs a
+  filter's predicate (speed 1, fix 1). The workers do the same at the successors' level, and the merge
+  prefetches the slot of the entry 16 ahead.
 - **Visited states.** Each state keeps a fingerprint-set slot (fingerprint and id, linear probing,
   at most three quarters full), its parent's id and the action that reached it. Its level comes
   from the first id of each level, since ids grow with the level in a breadth-first search.
@@ -769,8 +773,8 @@ one before it in the same copy:
 | be5652a | the archive: a behaviour is printed from the states the search found, read back from disk, never from a second search; with workers, the workers' behaviour, as 0.4.1 prints it with as many workers | Calculator 46.3 -> 26.6 s at one worker, 36.2 -> 15.0 s with 4, 57.6 -> 38.9 s at `-frontier-mb 0` |
 | 8e9ee61 | a spilled batch read back whole when read in order | Calculator at `-frontier-mb 0` 38.9 -> 27.4 s |
 | 7c97596 | the workers get at least 1 MB of a level at a time | MCNanoMedium at `-workers 4 -frontier-mb 0` 22.6 -> 6.4 s; Calculator 19.6 -> 16.0 s |
-| 7b95f6a | the fingerprint-set slots of a state's successors prefetched before the lookups | Calculator 26.3 -> 19.6 s at one worker, 28.8 -> 19.6 s at `-frontier-mb 0` |
-| 97a4be6 | the same in the workers | Calculator with 4 workers 15.2 -> 14.5 s |
+| 7b95f6a | the fingerprint-set slots of a state's successors prefetched before the lookups (it evaluated later successors' filters first: fixed in speed 1, fix 1) | Calculator 26.3 -> 19.6 s at one worker, 28.8 -> 19.6 s at `-frontier-mb 0` |
+| 97a4be6 | the same in the workers (and at the parent's level: fixed in speed 1, fix 1) | Calculator with 4 workers 15.2 -> 14.5 s |
 | 582810d | the merge prefetches the slot of the entry 16 ahead | Calculator with 4 workers 12.8 -> 10.7 s (7 runs) |
 | bbaf0c2 | the archive keeps a successor as the variables it does not share with its parent | connector-leader mutant_take_per_run 12.1 -> 11.2 s, invite-nudge late_retry_no_once 12.6 -> 12.1 s |
 | c519757 | a state archived when it is expanded, not when it is found | no measurable time; 24 to 43 % fewer states written on the large violating rows |
@@ -943,6 +947,152 @@ copies:
   no archive (the rerun), 804 of 804; send-once's four largest violating rows the same six ways, 24 of
   24; the 30 passing rows at one worker and `-frontier-mb 0` against 0.4.1 at one worker, 60 of 60,
   and at `-workers 4` and `-workers 4 -frontier-mb 0` against 0.4.1 with 4 workers, 60 of 60.
+
+## Speed 1, fix 1: the prefetch evaluated
+
+The review of 63db6db (Gemini, `VERIFY-speed-1-result.md`) found that 7b95f6a and 97a4be6 took every
+successor's fingerprint before the first was looked up, on the premise that a fingerprint is hashing
+only. It is not: hashing a lazy set enumerates it (`value_word` -> `composite_word` -> `SetV::elems`),
+which runs a filter's predicate. So a later successor's filter ran before an earlier successor's
+invariant, its `generated`/`distinct` counts or its error, and errors there were dropped (`.ok()`):
+
+- `TLCSet`/`TLCGet` in a later filter flipped verdicts both ways (a false pass TLC catches);
+- a zero-argument definition reading the level was cached at the parent's level;
+- `PrintT` and `IOExec` ran after the search had ended at a violation or an error, twice;
+- `SUBSET (1..25)` was enumerated where 0.4.1 stops at the violation before it (out of memory or
+  stopped, no verdict), and an interval of ten billion numbers was walked (14 s, 0.4.1: 10 ms);
+- the workers hashed at the parent's `TLCGet("level")`, before `level.set(lvl + 1)`.
+
+### The fix
+
+A successor is fingerprinted ahead of its turn only when that evaluates nothing (8783388, 66f08c4).
+`value::word_ahead` hashes a value as `value_word` does, through the same `Hasher::composite` with
+`AHEAD` set, and gives up (caching nothing for that value) where it would enumerate a lazy set whose
+elements are not computed yet, stream an interval of more than 2^16 numbers, or meet an operator or a
+lazy function. Any other successor is fingerprinted in its turn, where 0.4.1 does, after the
+successors before it, their invariants and counts. The workers set the level to the successors'
+before any of their fingerprints. The first version (8783388) walked a successor to decide, then hashed
+it, so a new composite value was traversed twice; on the violating Minds rows, where the prefetch saves
+nothing, that cost 2 to 8% (below), and 66f08c4 decides in the hashing itself.
+
+### Everything else this branch moved, batched or speculated
+
+Checked for a path to `elems()`, a filter, `TLCGet`, a host call or the counts:
+
+- 7b95f6a, the sequential prefetch, and 97a4be6, the workers': the bug, fixed.
+- 582810d, the merge's prefetch of the entry 16 ahead: reads fingerprints the workers computed (u64s).
+- 7c97596, a slice of at least 1 MB of a level for the workers: serializes states (`ser_state`, which
+  never enumerates: a filter has no serialized form and gives up) and reads spilled batches. It can hand
+  a level back to one worker earlier than before (`give_up(UNSENDABLE)` on a state it cannot
+  serialize), which evaluates nothing.
+- be5652a, bbaf0c2, c519757, the archive: serializes a state when it is released and decodes bytes on
+  readback; a behaviour printed from it evaluates its ALIAS as 0.4.1 does when it prints one.
+- 8e9ee61, a spilled batch read back once: bytes.
+- 487d7b2, serializing in place: bytes.
+- 078977a, the liveness preload: decodes states (no evaluation), sharing what a step left untouched as
+  the search shares it. Its vector was allocated before the budget check; dfec990 checks first (the
+  review's follow-up 2).
+- 0cd18f6, `-no-trace`: drops the behaviour, and with it the ALIAS 0.4.1 evaluates there (documented).
+- `hold`'s shared-variable mask: pointer comparisons.
+
+### Tests
+
+The review's repros are replay cases, in all ten modes: PrefetchWorkerLevel (P1), PrefetchTLCSetFalseFail
+(P2), PrefetchTLCSetFalsePass (P3), PrefetchDefinitionLevel (P4), PrefetchEffectsAfterViolation (P5),
+PrefetchPrintAfterViolation (P5b), PrefetchPrintAfterError (P6), PrefetchStatsCounts (P7),
+PrefetchHugeSubset (A8, 3 GB of address space, 20 s), PrefetchEffectsAfterError (L4), and
+PrefetchHugeInterval for the interval bound (5 s). All 11 fail on 63db6db and pass on the fix.
+PrefetchWorkerLevel is what 0.4.1 prints with as many workers: its one worker fingerprints at the
+parent's level and finds the violation, its workers do not (.3w.out, and .3w-mb0-noarch.out, the same).
+
+`test/replay-fuzz.mjs` has a family for it (`specPrefetch`, 1 spec in 8): a first successor that
+violates, fails, or reads a count, the level or a register, then successors whose filters print, run
+a command, set a register, read the level, a count or a level-reading definition, fail, or enumerate a
+large set (a print shows it), and sets that hash ahead. A successor holding a filter cannot be sent
+between threads, so its parent goes back to the sequential search: in 2 specs in 5 with workers, a
+level-reading successor equals an initial state at the successors' level only, so a worker finds it
+seen and keeps the state. Since the fuzzer compares every mode with 0.4.1 at one worker, a worker that
+hashes at the parent's level printed exactly that output and passed; where two runs of 0.4.1 with 3
+workers agree on another verdict than its one worker, a worker mode with one worker's verdict is now a
+difference.
+A seed now draws its family from 16 slots, not 14, so an F number from before 40dd639 (F41006414 under
+"How to reproduce", say) names another specification since.
+
+The fuzzer, `--base` 0.4.1, in E2B copies (six modes each; `--tlc` TLC 1.7.4):
+
+- red: on 63db6db, seed 201 (800 specifications) finds 15 differences, all in the new family, and the
+  11 specifications of seeds 211 and 212 where 0.4.1's workers find another result than its one worker
+  give 8 more, with workers only (the other 3 differ in counts or behaviour, not in verdict, which the
+  check leaves to the rules before it); the fix (66f08c4) finds none in either.
+- green: seeds 211 and 212, 10,000 specifications each, on 66f08c4: 0 different in 20,000; 15,444
+  identical in all six modes. The family's 2,549 specifications: 2,538 identical in all six modes, 11
+  as 0.4.1 prints them with 3 workers (all of the worker-level variant), none different.
+
+### What the safe prefetch keeps
+
+The same method as perf 1 (`harness/bench.ts`, one E2B copy per set, the builds in turn): 0.4.1
+(875466d), 63db6db (every successor ahead), the fix (66f08c4) and the fix with no successor ahead
+(66f08c4 with `row_fingerprint_ahead` answering None). Medians, seconds; the gain kept is (no prefetch
+- fix) / (no prefetch - 63db6db).
+
+Calculator, seven runs each (a noisy copy: 0.4.1 took 20.6 to 27.9 s at one worker):
+
+| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | gain kept |
+|---|---:|---:|---:|---:|---:|---:|
+| w1 | 24.0 | 20.5 | 21.6 | 27.3 | 0.90x | 84% |
+| w1f0 | (24.0, no -frontier-mb) | 23.4 | 22.8 | 31.5 | 0.95x | 107% |
+| w4 | 12.1 | 10.2 | 10.4 | 11.0 | 0.86x | 70% |
+| w4f0 | (12.1, no -frontier-mb) | 10.8 | 10.7 | 11.5 | 0.89x | 113% |
+
+In another copy, the first version (dfec990, five runs): 0.4.1 17.9 s, 63db6db 16.7 s, the fix 17.6 s,
+no prefetch 21.3 s at one worker (80%); 11.8, 10.4, 10.6 and 11.9 s with 4 workers (86%). At one worker
+the fix took about 1 s more than 63db6db in each of three copies (medians 17.6 against 16.7, 19.9
+against 18.0, 21.6 against 20.5 s), in the two copies of dfec990 in their fastest runs too (17.4 to 18.5
+s against 16.4 to 16.9 s); with 4 workers there is no gap. Not explained: on the profiling builds the
+two take the same time within the spread (18.4 to 20.2 s against 18.8 to 21.1 s, three runs each) and
+the same profile, `Checker::search` 35.4% against 35.2%, `row_fingerprint` 2.92% against
+`row_fingerprint_ahead` 2.85%, so the gate is not where it goes; E2B gives `perf stat` no hardware
+counters. Calculator has one integer variable: every successor is fingerprinted ahead with either build.
+
+The 134 violating Minds rows, the totals of each row's median of three runs:
+
+| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | rows over 1.2x 0.4.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| w1 | 93.4 | 95.1 | 94.5 | 95.6 | 1.01x | 0 |
+| w1f0 | (93.4) | 109.1 | 109.3 | 111.1 | 1.17x | 7 (63db6db: the same rows) |
+| w4 | 37.4 | 34.9 | 34.3 | 35.1 | 0.92x | 0 |
+| w4f0 | (37.4) | 40.5 | 40.0 | 41.7 | 1.07x | 1 |
+
+The 30 larger passing rows, the same way (three copies):
+
+| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | rows over 1.2x 0.4.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| w1 | 303.2 | 303.1 | 303.1 | 308.2 | 1.00x | 0 |
+| w1f0 | (303.2) | 368.4 | 368.2 | 367.5 | 1.21x | 12 (63db6db: the same rows) |
+| w4 | 147.4 | 139.9 | 141.9 | 143.0 | 0.96x | 0 |
+| w4f0 | (147.4) | 184.3 | 183.2 | 185.9 | 1.24x | 10 |
+
+On the Minds rows the prefetch saves nothing to speak of (63db6db, the fix and no prefetch within 2% of
+each other in every mode): their fingerprint sets stay in the caches, where Calculator's 768 MB table
+misses on almost every lookup. The first version (8783388, measured as dfec990), which walked a
+successor to decide and then hashed it, cost 2 to 8% on the larger violating rows (96.4 s against 98.7 s
+in total at one worker; connector-leader mutant_take_per_run 11.03 -> 11.70 s, invited-friend
+nudge_ask_window 2.04 -> 2.20 s, runs not overlapping); 66f08c4 takes 63db6db's time on them (10.85
+against 10.82 s, 2.03 against 2.08 s). Peak RSS: the same as 63db6db's within 1% in every mode. The rows
+over 1.2x of 0.4.1 at `-frontier-mb 0` are those of perf 1, over on 63db6db too.
+
+### Same results
+
+- `npm test` on 66f08c4: 47 of 47 node tests, community 21 of 21 (FiniteSetsExtTests blocked, as
+  listed), workers 27 of 27, replay 81 of 81 in each of its ten modes, membership 2832 of 2832.
+  dfec990 passed the same.
+- Minds rows against 0.4.1, whole outputs apart from times (`rows-diff.ts`), on dfec990: the 134
+  violating rows at one worker, `-frontier-mb 0`, `-workers 4`, `-workers 4 -frontier-mb 0` and the two
+  `-frontier-mb 0` modes with no archive, 804 of 804; the 30 passing rows at one worker and
+  `-frontier-mb 0` against 0.4.1 at one worker, 60 of 60, and with 4 workers against 0.4.1 with 4
+  workers, 60 of 60; send-once's four largest violating rows the same six ways, 24 of 24. 66f08c4 the
+  same: 804 of 804, 60 of 60, 60 of 60 and 24 of 24.
+- The fuzzer, above.
 
 ## How to reproduce
 
