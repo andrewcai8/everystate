@@ -1,0 +1,29 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/FilterDefinitionLevelLost.tla
+Semantic processing of module FilterDefinitionLevelLost
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = 0
+
+State 2: <Next line 10, col 9 to line 10, col 57 of module FilterDefinitionLevelLost>
+/\ x = 1
+/\ y = 0
+
+State 3: <Next line 11, col 9 to line 11, col 46 of module FilterDefinitionLevelLost>
+/\ x = 2
+/\ y = 4
+
+State 4: <Next line 12, col 9 to line 12, col 33 of module FilterDefinitionLevelLost>
+/\ x = 3
+/\ y = 0
+
+4 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 4.
+Finished in at (T)
+exit 12

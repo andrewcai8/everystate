@@ -1,0 +1,6 @@
+{
+ "after": "START",
+ "write": {
+  "ChangedJson.tla": "---- MODULE ChangedJson ----\nBROKEN SYNTAX ====\n"
+ }
+}

@@ -1,0 +1,28 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/Unserializable.tla
+Semantic processing of module Unserializable
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1500 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ s = {}
+/\ step = 0
+/\ x = 1200
+
+State 2: <Next line 7, col 9 to line 7, col 112 of module Unserializable>
+/\ s = {0}
+/\ step = 1
+/\ x = 1200
+
+State 3: <Next line 7, col 9 to line 7, col 112 of module Unserializable>
+/\ s = {0, 1}
+/\ step = 2
+/\ x = 1200
+
+4200 states generated, 4200 distinct states found, 1499 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in at (T)
+exit 12

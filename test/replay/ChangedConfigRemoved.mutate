@@ -1,0 +1,6 @@
+{
+ "after": "Finished computing initial states",
+ "remove": [
+  "ChangedConfigRemoved.cfg"
+ ]
+}

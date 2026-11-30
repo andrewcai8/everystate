@@ -1,6 +1,8 @@
 # Builds the native binaries and publishes the npm package.
 # It runs when package.json or this file changes on main, on a tag `vX.Y.Z`, or from the Actions tab,
 # and publishes only when the version in package.json is not on npm yet.
+# Every job runs only on mattzcarey/everystate: a fork publishes nothing to npm, crates.io or the tap
+# (andrewcai8/everystate ships binaries through release-minds.yml).
 # Publishing uses npm trusted publishing (OIDC): no token is stored. The package lists this repository
 # and the workflow file release.yml as its trusted publisher on npmjs.com.
 name: Release
@@ -16,6 +18,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: github.repository == 'mattzcarey/everystate'
     strategy:
       fail-fast: false
       matrix:
@@ -51,6 +54,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.repository == 'mattzcarey/everystate'
     needs: build
     permissions:
       contents: write
@@ -137,6 +141,7 @@ jobs:
 
   # crates.io trusted publishing: the crate lists this repository and release.yml as its trusted publisher.
   crate:
+    if: github.repository == 'mattzcarey/everystate'
     needs: publish
     permissions:
       contents: read

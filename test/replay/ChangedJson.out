@@ -1,0 +1,3 @@
+"START"
+{"status":"invariant","name":"Inv","generated":80004,"distinct":80004,"queue":20000,"depth":4,"trace":[{"action":null,"state":{"x":"20000","y":"0"}},{"action":"Next","state":{"x":"20000","y":"1"}},{"action":"Next","state":{"x":"20000","y":"2"}},{"action":"Next","state":{"x":"20000","y":"3"}}]}
+exit 12
