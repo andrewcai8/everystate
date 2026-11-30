@@ -1,0 +1,38 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/WorkersSubsetDefinition.tla
+Semantic processing of module WorkersSubsetDefinition
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 21 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 20
+/\ y = 0
+/\ z = 0
+
+State 2: <Next line 15, col 9 to line 15, col 46 of module WorkersSubsetDefinition>
+/\ x = 200
+/\ y = 0
+/\ z = 0
+
+State 3: <Next line 17, col 9 to line 17, col 47 of module WorkersSubsetDefinition>
+/\ x = 201
+/\ y = {{}, {1}, {2}, {1, 2}}
+/\ z = 0
+
+State 4: <Next line 18, col 9 to line 18, col 47 of module WorkersSubsetDefinition>
+/\ x = 202
+/\ y = 0
+/\ z = 0
+
+State 5: <Next line 19, col 9 to line 19, col 47 of module WorkersSubsetDefinition>
+/\ x = 203
+/\ y = 0
+/\ z = 0
+
+46 states generated, 26 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in at (T)
+exit 12

@@ -201,9 +201,6 @@ impl SetV {
             _ => self.elems()?.len() as i64,
         })
     }
-    fn is_derived(&self) -> bool {
-        matches!(self.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_))
-    }
     pub fn contains(&self, v: &Value) -> R<bool> {
         match &self.k {
             SetK::Enum(e) => Ok(bsearch(e, v)?.is_some()),
@@ -1485,6 +1482,70 @@ fn join(items: &[Value], sep: &str, o: &mut String) {
         fmt_into(x, o);
     }
 }
+/// Notes the first error a print meets: `fmt_checked` (ToString, Print, PrintT) fails with it, and a trace or a
+/// message prints the set as it is written, as TLC swallows it there.
+fn fmt_fail(e: Box<Fail>) {
+    FMT_ERR.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(e);
+        }
+    });
+}
+/// TLC prints SUBSET S as its elements when S has fewer than 7, and a set of functions, records or tuples of
+/// fewer than 2000 elements as its elements (SubsetValue, SetOfFcnsValue, SetOfRcdsValue and
+/// SetOfTuplesValue.toString); a larger one as it is written.
+const PRINT_SUBSET_BASE: i64 = 7;
+const PRINT_ENUM_BOUND: i64 = 2000;
+/// The count TLC compares with its bound before printing `s` (for SUBSET S, that of S). Each part is counted
+/// in the order it is written, which is the order 0.4.1 printed the parts in, so a set filter among them is
+/// evaluated where printing it always was; what TLC cannot count (a part that is not enumerable) fails, worded
+/// as TLC's.
+fn print_count(s: &SetV) -> R<i64> {
+    match &s.k {
+        SetK::Subset(b) => count(b),
+        _ => count(s),
+    }
+}
+fn count(s: &SetV) -> R<i64> {
+    match &s.k {
+        SetK::Subset(b) => Ok(match count(b)? {
+            n if n >= 62 => i64::MAX,
+            n => 1i64 << n,
+        }),
+        SetK::FcnSet(d, r) => {
+            let d = count(d)?;
+            let r = count(r)?;
+            Ok(r.checked_pow(d.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX))
+        }
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            let mut n: i64 = 1;
+            for x in ss {
+                n = n.saturating_mul(count(x)?);
+            }
+            Ok(n)
+        }
+        _ if s.enumerable() => s.size(),
+        _ => Err(not_enumerable(s)),
+    }
+}
+/// TLC's error where printing a set has to enumerate a part it cannot.
+fn not_enumerable(s: &SetV) -> Box<Fail> {
+    let msg = match &s.k {
+        SetK::Filter(f) => format!("Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable", fmt_set(&f.s)),
+        SetK::Cup(a, b) => format!("Attempted to enumerate S \\cup T when S:\n{}\nand T:\n{}", fmt_set(a), fmt_set(b)),
+        SetK::Cap(a, b) => format!("Attempted to enumerate S \\cap T when neither S:\n{}\nnor T:\n{}", fmt_set(a), fmt_set(b)),
+        SetK::Diff(a, _) => format!("Attempted to enumerate S \\ T when S:\n{}\nis not enumerable.", fmt_set(a)),
+        SetK::Union(ss) => match ss.iter().find(|x| !x.enumerable()) {
+            Some(x) => return not_enumerable(x),
+            None => format!("Attempted to enumerate {}", s.desc()),
+        },
+        SetK::KSubset(_, b) if b.enumerable() => "Attempted to construct a set with too many elements (>1000000).".to_string(),
+        SetK::KSubset(_, b) => return not_enumerable(b),
+        _ => format!("Attempted to compute the number of elements in the overridden value {}.", fmt_set(s)),
+    };
+    Box::new(Fail::Tla(TlaError { msg, loc: None, module: None, kind: "eval" }))
+}
 fn fmt_set_into(s: &SetV, o: &mut String) {
     match &s.k {
         SetK::Enum(e) => {
@@ -1492,9 +1553,41 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
             join(e, ", ", o);
             o.push('}');
         }
+        // (TLC prints an empty interval as the empty set)
+        SetK::Interval(lo, hi) if hi < lo => o.push_str("{}"),
         SetK::Interval(lo, hi) => {
             o.push_str(&format!("{}..{}", lo, hi));
         }
+        SetK::Subset(_) | SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) => {
+            let bound = if matches!(s.k, SetK::Subset(_)) { PRINT_SUBSET_BASE } else { PRINT_ENUM_BOUND };
+            match print_count(s) {
+                Ok(n) if n < bound => match s.elems() {
+                    Ok(e) => {
+                        o.push('{');
+                        join(e, ", ", o);
+                        o.push('}');
+                        return;
+                    }
+                    Err(e) => fmt_fail(e),
+                },
+                Ok(_) => {}
+                Err(e) => fmt_fail(e),
+            }
+            fmt_written(s, o);
+        }
+        SetK::KSubset(k, _) if *k != 0 => {
+            // kept lazy only where it cannot be enumerated (FiniteSetsExt's kSubset, as TLC 1.7.4 runs the
+            // module's definition, a filter of SUBSET S, which TLC cannot enumerate there either)
+            fmt_fail(not_enumerable(s));
+            fmt_written(s, o);
+        }
+        _ => fmt_written(s, o),
+    }
+}
+/// A set as it is written: what TLC prints for a lazy set it does not enumerate.
+fn fmt_written(s: &SetV, o: &mut String) {
+    match &s.k {
+        SetK::Enum(_) | SetK::Interval(..) => fmt_set_into(s, o),
         SetK::Subset(b) => {
             o.push_str("SUBSET ");
             fmt_set_into(b, o);
@@ -1547,7 +1640,9 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
             o.push(')');
         }
         _ => {
-            if s.is_derived() && s.enumerable() {
+            // a union, intersection, difference, UNION or filter: its elements, as TLC prints it, or where TLC
+            // cannot enumerate it, a failure
+            if s.enumerable() {
                 match s.elems() {
                     Ok(e) => {
                         o.push('{');
@@ -1555,13 +1650,10 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
                         o.push('}');
                         return;
                     }
-                    Err(e) => FMT_ERR.with(|c| {
-                        let mut c = c.borrow_mut();
-                        if c.is_none() {
-                            *c = Some(e);
-                        }
-                    }),
+                    Err(e) => fmt_fail(e),
                 }
+            } else {
+                fmt_fail(not_enumerable(s));
             }
             o.push_str(&s.desc());
         }

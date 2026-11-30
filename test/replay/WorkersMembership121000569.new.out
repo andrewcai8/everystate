@@ -1,0 +1,24 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/WorkersMembership121000569.tla
+Semantic processing of module WorkersMembership121000569
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1101 distinct states generated at T.
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: Attempted to check if non-tuple
+1
+is in the set of tuples:
+{<<1, 0>>, <<2, 0>>}
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 1100
+/\ y = {<<1, 0>>, <<2, 0>>}
+
+2201 states generated, 1101 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+Finished in at (T)
+exit 255

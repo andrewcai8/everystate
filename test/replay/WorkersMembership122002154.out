@@ -1,0 +1,25 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/WorkersMembership122002154.tla
+Semantic processing of module WorkersMembership122002154
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 4 distinct states generated at T.
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: Attempted to compare the tuple <<0, 0>> with the set {0}
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 3
+/\ y = {<<0, 0>>}
+
+State 2: <Next line 8, col 9 to line 8, col 43 of module WorkersMembership122002154>
+/\ x = 4
+/\ y = {<<0, 0>>}
+
+8 states generated, 5 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 2.
+Finished in at (T)
+exit 255

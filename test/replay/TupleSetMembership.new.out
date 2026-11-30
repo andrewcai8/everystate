@@ -12,7 +12,7 @@ The exception was a java.lang.RuntimeException
 : Attempted to check if non-tuple
 {}
 is in the set of tuples:
-({0} \X {0})
+{<<0, 0>>}
 Error: The behavior up to this point is:
 State 1: <Initial predicate>
 /\ x = 1100
