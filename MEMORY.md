@@ -4,9 +4,11 @@ everystate used to hold every state it found, in full, until the search ended: 4
 state on large models. A model with 141 million states took 57 GB, and models that TLC finishes in
 a 6 GB heap ran out of memory at 15.5 GB and at 62 GB. Now a state is held only until it has been
 expanded. The states still to be expanded are held within a memory budget and spill to disk past
-it, and a counterexample some of whose states were dropped is printed by a new search with one
-worker that keeps them all, as 0.4.1 did. Verdicts, state counts, depth and traces are unchanged.
-The sections on review rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
+it, and every state found is written, serialized, to an archive file on disk, from which a
+counterexample is printed (perf 1; before it, a counterexample some of whose states were dropped was
+printed by a new search with one worker that keeps them all, as 0.4.1 did, which doubled the time
+of a violating search). Verdicts, state counts, depth and traces are unchanged. The sections on review
+rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
 
 ## Where the bytes went
 
@@ -40,6 +42,9 @@ bytes.
 
 ## The design
 
+- **Fingerprint lookups (perf 1).** In flat mode the search takes every successor's fingerprint first,
+  prefetches its slots in the fingerprint set, then looks them up, so the lookups overlap their cache
+  (and TLB) misses; the workers do the same, and the merge prefetches the slot of the entry 16 ahead.
 - **Visited states.** Each state keeps a fingerprint-set slot (fingerprint and id, linear probing,
   at most three quarters full), its parent's id and the action that reached it. Its level comes
   from the first id of each level, since ids grow with the level in a breadth-first search.
@@ -53,23 +58,40 @@ bytes.
   batch is read back when the search reaches it, and a file is dropped once none of its batches is
   held, so the disk holds about what the frontier does. The budget is `-frontier-mb N`, by default
   a quarter of the memory available to the process (MemAvailable, capped by the cgroup limit). A
-  parallel level is searched one batch at a time, so only one batch of the frontier has to be in
-  memory.
-- **Traces.** A behaviour whose states are all still held is printed from them: they are the
-  states the search found. That is so when the search kept every state from the start (liveness,
-  `-dump`, a specification that is order-dependent from ASSUME or its initial states on, see below,
-  and the WebAssembly build, which keeps every state as 0.4.1 did) or met the violation before it
-  dropped any. Otherwise (a state on the behaviour was dropped, or workers took part in the search)
-  the report is printed by a new run of the same binary (`cli::exact_run`): the first run execs
+  parallel level is searched a slice at a time, at least 1 MB of consecutive states or one batch,
+  whichever is larger (perf 1; a slice was one batch, 4 KB with `-frontier-mb 0`, which gave each slice
+  to one worker), so only that much of the frontier has to be in memory.
+- **Archive (perf 1).** Once the states found pass the keep budget below, every state is also written,
+  serialized, to an unlinked temporary file (`queue::Archive`) when the search forgets it after
+  expanding it (`Checker::release`), in id order from 0: batches of about 1 MB of consecutive states,
+  each its count, the end of each state and their bytes, with 16 bytes of index in memory per batch.
+  A state the search found but never expanded is never archived, and none of a behaviour's states but
+  the last is one (a violation leaves 24 to 43 % of the states found unexpanded on the large violating
+  Minds rows). When a state is found, which variables it shares with its parent is noted beside it
+  (`Checker::shared`: by identity, as `par::ser_row` tells them, pointer compares only); when it is
+  archived, only the others are serialized, from the state itself (`Archive::push_shared`), and an
+  initial state, or one held serialized (by the workers, or by the queue past its budget), is archived
+  whole. A behaviour's archived states are read in order, each a successor of the one before, so a
+  shared variable is the very value read back for the parent. The archive is given up, and its file
+  deleted, past its budget (`EVERYSTATE_ARCHIVE_MB`, by default a quarter of the memory available,
+  since on a tmpfs the file is memory), when a state cannot be serialized (a set filter or a lazy
+  function in a variable), or when its file cannot be written. Once the search keeps every state
+  (order-dependence) it takes no more states and keeps those it has.
+- **Traces.** A behaviour is printed from the states the search found: those still held, as values
+  or in the queue, and the dropped ones read back from the archive. That is the liveness and `-dump`
+  precedent (they print from serialized states), and what 0.4.1 printed: with one worker the search
+  is 0.4.1's search, with its caches filled in the same order, and a serialized state is the same
+  value (a set filter, whose caches decide its elements, is never serialized). With workers it is
+  what 0.4.1 printed with as many workers. Only when a state of the behaviour was dropped and the
+  archive does not hold it (the archive was given up, or `EVERYSTATE_ARCHIVE_MB=0`) is the report
+  printed by a new run of the same binary (`cli::exact_run`): the first run execs
   this program with the hidden flag `-exact-report FILE`, a process that holds only what FILE holds
   (the first run's report without the behaviour, its exit status and what it found) and runs the new
   search as its child (`-exact-child`), with one worker, every state held as a value from the start, no spill
   (`checker::KEEP_ALL`, an unlimited budget), which is how 0.4.1 holds them. Its caches (the
   definitions, the function memos, the step cache, the elements of lazy sets) start empty and fill
   as the search's own did, so what it prints is what 0.4.1 prints with one worker, by construction.
-  Evaluation is not a pure function of the state, and no rebuild inside the search's process could
-  give those caches the history they had: four reviews each found another cache that a replay of
-  the steps or an in-process rerun saw filled otherwise. The new run reads the same specification
+  The new run reads the same specification
   (it checks a hash of the configuration and the module sources, else gives up), prints nothing until
   its report, and its report (verdict, behaviour, counts, exit status; "Finished in" counts from the
   first run's start) is printed after the first run's own output (header, what the search printed,
@@ -79,7 +101,8 @@ bytes.
   line says it printed a report; anything else (a setup error once the specification was edited, a
   panic, a signal, its memory or time limit, another result) prints the first run's report with a
   line on standard error and the first run's exit status. The exec frees the first run's states.
-- **When there is no new run.** If the specification ran a command, wrote or appended to a file
+- **When there is no new run.** Where a new run would be needed (a dropped state the archive does not
+  hold): if the specification ran a command, wrote or appended to a file
   anywhere (its constants, the actions it is split into, its symmetry set, an ASSUME, a step, a
   temporal property; every evaluator's host is `host::Watched` from `model::build_model` on) or read
   the clock (`intern::unrepeatable`, which nothing clears), a new run would do it again or see
@@ -89,9 +112,19 @@ bytes.
   finds another result: the verdict and counts are printed without the behaviour and a line on
   standard error says why. That report is built from the result with no behaviour, so it evaluates
   nothing of the specification (an ALIAS was evaluated there once, and printed or ran its commands
-  twice). With workers and every state held, a search that ran a command prints the behaviour the
-  workers found, from the states it holds. Never a behaviour that is not the search's own or the new
-  run's, and never a verdict but the search's.
+  twice). Never a behaviour that is not the search's own or the new run's, and never a verdict but
+  the search's.
+- **`-no-trace` (perf 1).** For a run that only needs the verdict, such as a mutant's: the report is
+  built from the result with no behaviour, as above, but with nothing on standard error, and no state
+  is archived (`queue::NO_TRACE`, which `archive_budget` reads as a budget of 0), so no new run is
+  ever needed. The output is the one without the flag less the behaviour's lines; a trace that is the
+  verdict's own subject (an initial state that violates an invariant or a property, or whose
+  evaluation failed: `cli::trace_is_subject`) is still printed within the verdict. Nothing evaluates
+  an ALIAS, so its commands do not run (AliasEffectsWorkers, LivenessAliasEffects:
+  `<Case>.notrace.out`). The search is the same search: the flag changes what is written, not what
+  is explored. The new search of `exact_run` already stops where the first one stopped, at the
+  violation, which is why it cost a whole first search; it now runs only when the archive is given
+  up, and never with `-no-trace`.
 - **Evaluation.** Every evaluation starts at call depth 0, and a failed one no longer leaves the
   depth raised (it did, so an evaluation after an invariant failed deep in a recursion hit the
   recursion limit). Whether a state is in the model (constraints at the successor's level, action
@@ -112,16 +145,18 @@ bytes.
   of them, in an interval and in Nat, Int and STRING, and an untyped one is in none. The queue writes
   a union, intersection or UNION as it is and computes nothing on reading. Everything else a cache
   holds changes only speed.
-- **With workers**, the verdict and counts are the search's, and what it printed up to the
-  violation (initial states, progress, the start of the temporal checking, PrintT) is its own; the
-  report of the violation is one worker's when the new run finds the same violation with the same
-  counts at the same point, and otherwise the search's own report without the behaviour, with a line
-  on standard error. A search that finds no violation reports what the workers found. Each can
-  differ from one worker's in the way 0.4.1's workers do: each thread has its own step cache, which
-  finds an entry by the values a step reads, so `z' = y` gives one thread `1..3` and another
-  `{1, 2, 3}`, and a step that reads ToString(z) is taken by one and not the other; and each thread
-  caches a definition when it first evaluates it, so a filter reading TLCGet("level") holds other
-  elements. With one worker both are 0.4.1's.
+- **With workers**, the verdict and counts are the search's, and the behaviour is the one the workers
+  found, printed from their states, as 0.4.1 prints it with as many workers (perf 1; rounds 4 and 5
+  printed one worker's report from a new search). It can differ from one worker's in the way 0.4.1's
+  workers do: each thread has its own step cache, which finds an entry by the values a step reads, so
+  `z' = y` gives one thread `1..3` and another `{1, 2, 3}`, and a step that reads ToString(z) is taken
+  by one and not the other; and each thread caches a definition when it first evaluates it, so a
+  filter reading TLCGet("level") holds other elements. Which worker gets there first decides, so such
+  a specification can print another behaviour from one run to the next, as with 0.4.1 and TLC. Where
+  the new run still prints a report (a dropped state the archive does not hold), the report of the
+  violation is one worker's when the new run finds the same violation with the same counts at the same
+  point, and otherwise the search's own report without the behaviour, with a line on standard error.
+  With one worker both are 0.4.1's.
 - **Order-dependent specifications.** Once the search evaluates something whose result depends on
   the order of exploration or on the outside world (TLCSet, TLCGet of a register or statistic,
   RandomElement, JavaTime, a file read, written or tested for, a command run), every state from then
@@ -130,9 +165,11 @@ bytes.
   without running anything again.
 - **Liveness and `-dump`** need the whole graph, so they keep every state, serialized and spilled
   past the budget. They no longer rebuild every state as a value at the end of the search. Liveness
-  decodes states through a table sized by the budget. When all decoded states fit, each is decoded
-  once, as before. When they do not, memory stays within the budget and some states are decoded
-  again.
+  decodes every state once, in id order, each sharing with its parent (decoded before it) every
+  variable encoded as the parent's, as the search's own states share the variables a step leaves
+  untouched (perf 1, `Liveness::preload`): about what the states take as values with one worker, where
+  each decoded alone took several times that. Past the queue's budget it gives that up and decodes
+  states through a table sized by the budget, some of them again.
 - **Simulation and `conform`** keep their own paths (a behaviour at a time).
 - `-workers N` gives the same ids, counts, traces and graph as one worker, as before.
 
@@ -603,6 +640,309 @@ specification and configuration pairs), 280 identical in each of the four ways, 
 out at 60 s on both sides. `npm test`: 42 of 42, community fixtures 21 of 21, workers 27 of 27,
 replay 70 of 70, membership 2832 of 2832. Nothing here touches the search loop but for the removal of
 the limits it polled, so the round-4 measurements stand.
+
+## Perf 1: the second search, and what else cost time
+
+Release 1 (minds-0.4.1.1) took 38 s on TLC's test model Calculator where 0.4.1 takes 18 s, and 1.65x
+0.4.1's time on the violating Minds rows at one worker (round 4's table). Calculator is not a passing
+model: x overflows TLC's 32-bit integers at depth 32, after 31,276,327 states, so it ends in an error
+with a 32-state behaviour most of whose states release 1 had dropped.
+
+### Where the time went
+
+Every commit built the same way (`cargo build --release`, Rust 1.100.1, glibc, mimalloc) and timed in
+one E2B copy per benchmark (8 vCPU, 15 GB), builds alternating, three runs each (`harness/bench.ts`:
+wall seconds, peak RSS from wait4 and the sampled process tree). The pinned 0.4.1 and release 1 musl
+binaries (v041-musl, rel1-musl) ran beside the local builds and match them. Medians of three runs in
+seconds, with the ratio to 875466d in the same mode; 082be6a, 0307572, bd3c069 and bc3b135, the
+frontier's own commits before dab87ae, were timed on Calculator and MCNanoMedium only:
+
+One worker:
+
+| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v041-musl | 23.0 (1.08x) | 16.9 (1.00x) | 59.1 (1.01x) | 55.2 (1.02x) |  |  |  |  | 121.2 (1.00x) |
+| 875466d | 21.3 (1.00x) | 16.9 (1.00x) | 58.6 (1.00x) | 54.1 (1.00x) | 115.5 (1.00x) | 130.8 (1.00x) | 178.9 (1.00x) | 10.8 (1.00x) | 120.8 (1.00x) |
+| dbc21e4 | 21.0 (0.99x) | 16.7 (0.99x) | 58.2 (0.99x) | 54.8 (1.01x) | 112.4 (0.97x) | 131.4 (1.00x) | 179.1 (1.00x) | 10.8 (1.00x) | 120.3 (1.00x) |
+| 5aff66f | 20.7 (0.97x) | 16.9 (1.00x) | 58.3 (0.99x) | 55.3 (1.02x) | 112.3 (0.97x) | 132.4 (1.01x) | 179.6 (1.00x) | 10.4 (0.96x) | 120.2 (1.00x) |
+| 082be6a | 21.2 (1.00x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
+| 0307572 | 22.4 (1.05x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
+| bd3c069 | 22.6 (1.06x) | 16.6 (0.99x) |  |  |  |  |  |  |  |
+| bc3b135 | 21.1 (0.99x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
+| dab87ae | 20.2 (0.95x) | 17.0 (1.01x) | 58.4 (1.00x) | 56.0 (1.04x) | 112.5 (0.97x) | 132.0 (1.01x) | 177.8 (0.99x) | 10.7 (0.99x) | 121.8 (1.01x) |
+| 0a94896 | 20.0 (0.94x) | 17.1 (1.01x) | 59.7 (1.02x) | 55.4 (1.02x) | 112.2 (0.97x) | 130.4 (1.00x) | 176.3 (0.99x) | 11.1 (1.02x) | 122.9 (1.02x) |
+| aca0f15 | 20.5 (0.96x) | 16.8 (0.99x) | 59.6 (1.02x) | 55.3 (1.02x) | 112.2 (0.97x) | 131.1 (1.00x) | 176.2 (0.98x) | 10.7 (0.99x) | 123.5 (1.02x) |
+| 95bf3d3 | 40.3 (1.90x) | 16.7 (0.99x) | 59.3 (1.01x) | 55.2 (1.02x) | 113.1 (0.98x) | 262.4 (2.01x) | 174.7 (0.98x) | 22.3 (2.06x) | 246.2 (2.04x) |
+| 9d3f6f8 | 38.8 (1.83x) | 16.5 (0.98x) | 59.9 (1.02x) | 55.8 (1.03x) | 112.1 (0.97x) | 262.6 (2.01x) | 178.5 (1.00x) | 21.7 (2.01x) | 244.1 (2.02x) |
+| 10b13d6 | 38.8 (1.83x) | 16.7 (0.99x) | 60.1 (1.03x) | 55.7 (1.03x) | 112.5 (0.97x) | 263.7 (2.02x) | 175.8 (0.98x) | 22.8 (2.11x) | 243.2 (2.01x) |
+| rel1-musl | 39.5 (1.86x) | 16.7 (0.99x) | 60.8 (1.04x) | 55.7 (1.03x) |  |  |  |  | 243.6 (2.02x) |
+
+With `-workers 4`:
+
+| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v041-musl | 14.0 (1.23x) | 5.0 (1.02x) | 36.5 (1.03x) | 35.7 (1.05x) |  |  |  |  | 44.7 (1.03x) |
+| 875466d | 11.4 (1.00x) | 4.9 (1.00x) | 35.5 (1.00x) | 34.2 (1.00x) | 41.8 (1.00x) | 34.6 (1.00x) | 50.4 (1.00x) | 5.1 (1.00x) | 43.4 (1.00x) |
+| dbc21e4 | 11.3 (0.99x) | 4.9 (1.00x) | 35.3 (1.00x) | 35.4 (1.04x) | 42.0 (1.01x) | 34.5 (1.00x) | 50.6 (1.01x) | 5.1 (1.01x) | 43.2 (1.00x) |
+| 5aff66f | 12.2 (1.07x) | 4.9 (1.00x) | 35.6 (1.00x) | 35.3 (1.03x) | 42.1 (1.01x) | 34.3 (0.99x) | 49.8 (0.99x) | 5.0 (0.99x) | 42.7 (0.98x) |
+| 082be6a | 11.1 (0.97x) | 4.9 (1.00x) |  |  |  |  |  |  |  |
+| 0307572 | 11.4 (1.00x) | 5.0 (1.01x) |  |  |  |  |  |  |  |
+| bd3c069 | 11.2 (0.98x) | 4.9 (1.00x) |  |  |  |  |  |  |  |
+| bc3b135 | 10.9 (0.96x) | 5.0 (1.02x) |  |  |  |  |  |  |  |
+| dab87ae | 11.1 (0.97x) | 5.0 (1.02x) | 37.7 (1.06x) | 43.1 (1.26x) | 43.2 (1.04x) | 33.5 (0.97x) | 46.7 (0.93x) | 4.1 (0.82x) | 36.9 (0.85x) |
+| 0a94896 | 11.3 (0.99x) | 4.9 (1.01x) | 38.3 (1.08x) | 43.3 (1.27x) | 43.0 (1.03x) | 33.5 (0.97x) | 46.8 (0.93x) | 4.0 (0.79x) | 37.9 (0.87x) |
+| aca0f15 | 11.6 (1.01x) | 5.0 (1.01x) | 37.9 (1.07x) | 43.0 (1.26x) | 43.2 (1.03x) | 33.4 (0.97x) | 47.3 (0.94x) | 4.1 (0.82x) | 38.2 (0.88x) |
+| 95bf3d3 | 31.0 (2.71x) | 4.8 (0.98x) | 38.3 (1.08x) | 43.2 (1.26x) | 43.6 (1.04x) | 164.2 (4.74x) | 221.3 (4.40x) | 15.2 (2.99x) | 160.3 (3.69x) |
+| 9d3f6f8 | 31.1 (2.72x) | 4.8 (0.98x) | 38.9 (1.10x) | 46.9 (1.37x) | 43.8 (1.05x) | 164.6 (4.75x) | 224.4 (4.46x) | 15.4 (3.03x) | 159.7 (3.68x) |
+| 10b13d6 | 31.6 (2.77x) | 4.9 (1.00x) | 38.8 (1.09x) | 42.9 (1.25x) | 43.8 (1.05x) | 164.2 (4.74x) | 223.8 (4.45x) | 14.9 (2.95x) | 158.8 (3.66x) |
+| rel1-musl | 34.3 (3.00x) | 5.0 (1.02x) | 39.8 (1.12x) | 43.6 (1.27x) |  |  |  |  | 161.1 (3.71x) |
+
+With `-frontier-mb 0`, which commits before 0307572 do not have (ratio to 875466d at one worker):
+
+| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0307572 | 35.7 (1.68x) | 19.7 (1.17x) |  |  |  |  |  |  |  |
+| bd3c069 | 37.2 (1.75x) | 19.6 (1.16x) |  |  |  |  |  |  |  |
+| bc3b135 | 35.2 (1.66x) | 19.9 (1.18x) |  |  |  |  |  |  |  |
+| dab87ae | 35.9 (1.69x) | 19.6 (1.16x) | 73.2 (1.25x) | 105.2 (1.95x) | 122.6 (1.06x) | 135.5 (1.04x) | 184.6 (1.03x) | 15.6 (1.45x) | 137.6 (1.14x) |
+| 0a94896 | 39.9 (1.88x) | 19.5 (1.16x) | 72.5 (1.24x) | 103.1 (1.91x) | 124.6 (1.08x) | 135.9 (1.04x) | 185.1 (1.03x) | 15.4 (1.42x) | 140.2 (1.16x) |
+| aca0f15 | 36.9 (1.74x) | 19.5 (1.16x) | 72.5 (1.24x) | 106.0 (1.96x) | 121.4 (1.05x) | 136.9 (1.05x) | 186.5 (1.04x) | 15.2 (1.41x) | 140.9 (1.17x) |
+| 95bf3d3 | 57.1 (2.68x) | 19.7 (1.17x) | 72.5 (1.24x) | 104.1 (1.92x) | 124.7 (1.08x) | 269.0 (2.06x) | 187.6 (1.05x) | 26.7 (2.47x) | 260.4 (2.16x) |
+| 9d3f6f8 | 57.1 (2.69x) | 19.5 (1.16x) | 72.8 (1.24x) | 105.1 (1.94x) | 124.1 (1.07x) | 265.3 (2.03x) | 187.9 (1.05x) | 27.5 (2.54x) | 262.8 (2.18x) |
+| 10b13d6 | 56.8 (2.67x) | 19.4 (1.15x) | 72.4 (1.23x) | 106.1 (1.96x) | 127.2 (1.10x) | 268.7 (2.05x) | 184.0 (1.03x) | 26.6 (2.46x) | 259.8 (2.15x) |
+| rel1-musl | 62.0 (2.92x) | 19.9 (1.18x) | 73.7 (1.26x) | 102.8 (1.90x) |  |  |  |  | 263.9 (2.19x) |
+
+With `-workers 4 -frontier-mb 0` (ratio to 875466d with 4 workers):
+
+| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0307572 | 12.7 (1.11x) | 21.0 (4.29x) |  |  |  |  |  |  |  |
+| bd3c069 | 13.0 (1.14x) | 21.0 (4.29x) |  |  |  |  |  |  |  |
+| bc3b135 | 14.9 (1.31x) | 21.2 (4.33x) |  |  |  |  |  |  |  |
+| dab87ae | 13.1 (1.15x) | 21.1 (4.32x) | 78.9 (2.22x) | 109.0 (3.19x) | 126.5 (3.03x) | 140.8 (4.06x) | 192.8 (3.83x) | 16.5 (3.24x) | 146.9 (3.39x) |
+| 0a94896 | 14.2 (1.24x) | 21.3 (4.34x) | 77.8 (2.19x) | 112.4 (3.29x) | 127.3 (3.05x) | 136.9 (3.95x) | 192.3 (3.82x) | 17.0 (3.35x) | 148.1 (3.41x) |
+| aca0f15 | 14.3 (1.25x) | 21.2 (4.33x) | 80.0 (2.25x) | 112.9 (3.30x) | 127.3 (3.05x) | 137.4 (3.97x) | 190.9 (3.79x) | 16.4 (3.23x) | 148.3 (3.42x) |
+| 95bf3d3 | 32.5 (2.84x) | 21.0 (4.28x) | 79.1 (2.23x) | 110.8 (3.24x) | 128.7 (3.08x) | 270.3 (7.80x) | 368.6 (7.32x) | 27.9 (5.50x) | 270.3 (6.23x) |
+| 9d3f6f8 | 32.7 (2.87x) | 21.1 (4.30x) | 79.8 (2.25x) | 109.5 (3.20x) | 126.6 (3.03x) | 267.4 (7.72x) | 372.7 (7.40x) | 27.8 (5.48x) | 272.4 (6.28x) |
+| 10b13d6 | 31.8 (2.79x) | 21.2 (4.33x) | 79.3 (2.23x) | 110.1 (3.22x) | 129.1 (3.09x) | 268.0 (7.74x) | 371.9 (7.39x) | 28.1 (5.55x) | 272.3 (6.28x) |
+| rel1-musl | 34.5 (3.02x) | 21.3 (4.34x) | 80.3 (2.26x) | 112.4 (3.29x) |  |  |  |  | 270.1 (6.22x) |
+
+Rounds 0 to 3 cost nothing at one worker. Round 4 (95bf3d3), the new search that prints a behaviour of
+dropped states (`cli::exact_run`), doubles every row whose behaviour needs a dropped state: it searches
+again, with one worker, up to the violation. With workers the total is 2.7x to 4.8x, since that new
+search has one worker; release 1 ran it after every violation the workers found. Calculator's first
+search alone (the new search switched off, `EVERYSTATE_TRACE_TIMEOUT=0`) takes what 0.4.1 takes, within
+the huge-page noise below: 18.2 against 18.0 s in one copy, 21.1 against 17.4 s in another (five and
+seven runs). Separately, round 1 (dab87ae) made keyless_ring_one, a passing row with a temporal
+property, 1.26x slower with workers: the parallel search itself takes the same 17.5 to 18.1 s on 0.4.1,
+release 1 and this branch (EVERYSTATE_PAR_DEBUG); the rest is liveness reading the workers' states
+(below).
+
+### Profiles
+
+`perf record -F 997` on the profiling builds, in E2B copies (perf from linux-tools-generic, libc6-dbg
+for libc's symbols, call graphs with `--call-graph dwarf`):
+
+- Calculator, release 1: the second search's work doubles every function of the search; nothing else
+  is new. With the archive (be5652a), 16 to 18 % of the time showed in `__memmove_evex_unaligned_erms`
+  under `Archive::push`; serializing in place moved the same samples to `row_fingerprint`. The time
+  followed transparent huge pages (madvise mode on the copies): the same build took 18 or 22 s as the
+  kernel did or did not back the 768 MB fingerprint table with huge pages (AnonHugePages read at 14 s:
+  700 to 790 MB fast, 550 to 600 MB slow). The limiter was memory latency on the fingerprint set's 92
+  million lookups, not the archive.
+- The Minds rows (owner-sync wide_frame_partial, roll_relink_catchup, send-once gpt_mail_legacy): the
+  same profile as 0.4.1 function for function, plus `ser_value` and `ser_var` (1 to 8 %) once the
+  archive serialized every state; with the archive off the large violating rows take 0.93x to 1.00x of
+  0.4.1's time.
+- keyless_ring_one with workers: liveness decoded each state many times. Decoded alone a state is
+  several times larger than the search held it (the variables a step leaves untouched are shared with
+  the parent in the search, copied in each decoded state), so the table sized by the budget held a third
+  of them.
+
+### Changes, each with its gain
+
+Medians of five runs (Calculator, MCNanoMedium) or three to five (Minds rows), the commit against the
+one before it in the same copy:
+
+| commit | change | gain |
+|---|---|---|
+| be5652a | the archive: a behaviour is printed from the states the search found, read back from disk, never from a second search; with workers, the workers' behaviour, as 0.4.1 prints it with as many workers | Calculator 46.3 -> 26.6 s at one worker, 36.2 -> 15.0 s with 4, 57.6 -> 38.9 s at `-frontier-mb 0` |
+| 8e9ee61 | a spilled batch read back whole when read in order | Calculator at `-frontier-mb 0` 38.9 -> 27.4 s |
+| 7c97596 | the workers get at least 1 MB of a level at a time | MCNanoMedium at `-workers 4 -frontier-mb 0` 22.6 -> 6.4 s; Calculator 19.6 -> 16.0 s |
+| 7b95f6a | the fingerprint-set slots of a state's successors prefetched before the lookups | Calculator 26.3 -> 19.6 s at one worker, 28.8 -> 19.6 s at `-frontier-mb 0` |
+| 97a4be6 | the same in the workers | Calculator with 4 workers 15.2 -> 14.5 s |
+| 582810d | the merge prefetches the slot of the entry 16 ahead | Calculator with 4 workers 12.8 -> 10.7 s (7 runs) |
+| bbaf0c2 | the archive keeps a successor as the variables it does not share with its parent | connector-leader mutant_take_per_run 12.1 -> 11.2 s, invite-nudge late_retry_no_once 12.6 -> 12.1 s |
+| c519757 | a state archived when it is expanded, not when it is found | no measurable time; 24 to 43 % fewer states written on the large violating rows |
+| 487d7b2 | a variable and a function's domain serialized in place (the same bytes) | no measurable time at one worker; connector-leader with 4 workers 4.5 -> 4.3 s |
+| 078977a | liveness decodes every state once, sharing what a step left untouched with the parent | keyless_ring_one with 4 workers 46.4 -> 30.6 s (0.4.1: 34.9 s); extsync-v4 first_upload_link_unordered 38.5 -> 34.0 s (0.4.1: 34.8 s) |
+| 0cd18f6 | `-no-trace`: the verdict and counts without the behaviour, so no state is archived and no new search runs | the 134 violating rows 96.1 -> 93.9 s at one worker (0.4.1: 94.0 s), 35.5 -> 34.2 s with 4 (0.4.1: 38.2 s); wide_frame_partial 215.4 -> 205.5 s at one worker (0.4.1: 205.5 s) |
+
+Tried and dropped, no measurable gain: reusing the archive's batch buffers, and serializing a state into
+the archive's batch directly instead of through a buffer (both kept the 16 % of memmove samples, which
+moved elsewhere); the time was the fingerprint set's memory stalls, which the prefetch addressed.
+
+### Results
+
+The final build (078977a; 0cd18f6 adds only `-no-trace`) against 0.4.1 (875466d) and release 1
+(10b13d6): one E2B copy (8 vCPU, 15 GB) per two benchmarks, the builds in turn, five runs each
+(three for snapchat_no_stranded_pass and wide_frame_partial, whose five-run copy ran out of time),
+medians of the wall time and of the peak RSS. The Minds rows are the five slowest passing and the
+five slowest violating rows. 0.4.1 has no `-frontier-mb`: in the `-frontier-mb 0` modes its column
+is its time without the flag, holding every state in memory.
+
+| bench | mode | 0.4.1 | release 1 | fix | fix / 0.4.1 | fix / release 1 |
+|---|---|---:|---:|---:|---:|---:|
+| Calculator | w1 | 17.8 s, 3,476 MB | 40.9 s, 3,187 MB | 18.9 s, 2,216 MB | 1.07x | 0.46x |
+| Calculator | w1f0 | (17.8 s, no -frontier-mb) | 61.9 s, 3,187 MB | 22.1 s, 1,701 MB | 1.24x | 0.36x |
+| Calculator | w4 | 11.6 s, 2,848 MB | 29.8 s, 3,187 MB | 10.7 s, 2,478 MB | 0.92x | 0.36x |
+| Calculator | w4f0 | (11.6 s, no -frontier-mb) | 37.3 s, 3,187 MB | 10.8 s, 1,757 MB | 0.93x | 0.29x |
+| MCNanoMedium | w1 | 16.8 s, 616 MB | 16.7 s, 557 MB | 16.8 s, 565 MB | 1.00x | 1.00x |
+| MCNanoMedium | w1f0 | (16.8 s, no -frontier-mb) | 19.8 s, 47 MB | 20.0 s, 47 MB | 1.19x | 1.01x |
+| MCNanoMedium | w4 | 5.0 s, 410 MB | 4.8 s, 294 MB | 5.1 s, 321 MB | 1.01x | 1.04x |
+| MCNanoMedium | w4f0 | (5.0 s, no -frontier-mb) | 21.5 s, 56 MB | 6.0 s, 65 MB | 1.20x | 0.28x |
+| gpt_mail_legacy | w1 | 180.7 s, 2,101 MB | 181.9 s, 464 MB | 186.9 s, 467 MB | 1.03x | 1.03x |
+| gpt_mail_legacy | w1f0 | (180.7 s, no -frontier-mb) | 204.2 s, 120 MB | 204.9 s, 123 MB | 1.13x | 1.00x |
+| gpt_mail_legacy | w4 | 55.2 s, 1,624 MB | 54.1 s, 408 MB | 57.6 s, 426 MB | 1.04x | 1.06x |
+| gpt_mail_legacy | w4f0 | (55.2 s, no -frontier-mb) | 223.1 s, 151 MB | 73.2 s, 166 MB | 1.33x | 0.33x |
+| roll_relink_catchup | w1 | 123.7 s, 953 MB | 125.7 s, 951 MB | 124.0 s, 947 MB | 1.00x | 0.99x |
+| roll_relink_catchup | w1f0 | (123.7 s, no -frontier-mb) | 134.3 s, 219 MB | 133.2 s, 223 MB | 1.08x | 0.99x |
+| roll_relink_catchup | w4 | 45.6 s, 2,649 MB | 46.9 s, 2,755 MB | 44.9 s, 1,295 MB | 0.98x | 0.96x |
+| roll_relink_catchup | w4f0 | (45.6 s, no -frontier-mb) | 136.6 s, 250 MB | 60.9 s, 253 MB | 1.34x | 0.45x |
+| first_upload_link_unordered | w1 | 58.4 s, 1,642 MB | 59.4 s, 1,608 MB | 58.4 s, 1,625 MB | 1.00x | 0.98x |
+| first_upload_link_unordered | w1f0 | (58.4 s, no -frontier-mb) | 73.1 s, 519 MB | 71.8 s, 530 MB | 1.23x | 0.98x |
+| first_upload_link_unordered | w4 | 35.0 s, 3,404 MB | 38.2 s, 2,158 MB | 33.1 s, 2,133 MB | 0.95x | 0.87x |
+| first_upload_link_unordered | w4f0 | (35.0 s, no -frontier-mb) | 75.6 s, 544 MB | 39.8 s, 574 MB | 1.14x | 0.53x |
+| keyless_ring_one | w1 | 54.0 s, 807 MB | 55.0 s, 806 MB | 54.5 s, 809 MB | 1.01x | 0.99x |
+| keyless_ring_one | w1f0 | (54.0 s, no -frontier-mb) | 103.4 s, 437 MB | 104.6 s, 443 MB | 1.94x | 1.01x |
+| keyless_ring_one | w4 | 35.3 s, 7,394 MB | 45.2 s, 5,062 MB | 29.7 s, 2,385 MB | 0.84x | 0.66x |
+| keyless_ring_one | w4f0 | (35.3 s, no -frontier-mb) | 111.9 s, 469 MB | 73.2 s, 470 MB | 2.07x | 0.65x |
+| roll_relink_stamped | w1 | 113.2 s, 857 MB | 115.4 s, 859 MB | 113.3 s, 859 MB | 1.00x | 0.98x |
+| roll_relink_stamped | w1f0 | (113.2 s, no -frontier-mb) | 125.0 s, 185 MB | 125.3 s, 187 MB | 1.11x | 1.00x |
+| roll_relink_stamped | w4 | 42.2 s, 2,440 MB | 43.7 s, 2,530 MB | 40.9 s, 1,184 MB | 0.97x | 0.94x |
+| roll_relink_stamped | w4f0 | (42.2 s, no -frontier-mb) | 129.3 s, 218 MB | 56.5 s, 219 MB | 1.34x | 0.44x |
+| owner_day | w1 | 132.1 s, 1,401 MB | 265.5 s, 1,359 MB | 133.7 s, 433 MB | 1.01x | 0.50x |
+| owner_day | w1f0 | (132.1 s, no -frontier-mb) | 271.5 s, 1,359 MB | 136.9 s, 68 MB | 1.04x | 0.50x |
+| owner_day | w4 | 34.5 s, 756 MB | 166.3 s, 1,359 MB | 34.2 s, 325 MB | 0.99x | 0.21x |
+| owner_day | w4f0 | (34.5 s, no -frontier-mb) | 269.8 s, 1,359 MB | 36.6 s, 120 MB | 1.06x | 0.14x |
+| mutant_fact_without_stamp | w1 | 180.9 s, 1,001 MB | 181.3 s, 988 MB | 181.5 s, 990 MB | 1.00x | 1.00x |
+| mutant_fact_without_stamp | w1f0 | (180.9 s, no -frontier-mb) | 184.0 s, 250 MB | 183.1 s, 256 MB | 1.01x | 1.00x |
+| mutant_fact_without_stamp | w4 | 51.0 s, 6,181 MB | 222.6 s, 1,000 MB | 47.6 s, 1,472 MB | 0.93x | 0.21x |
+| mutant_fact_without_stamp | w4f0 | (51.0 s, no -frontier-mb) | 369.9 s, 1,001 MB | 57.6 s, 304 MB | 1.13x | 0.16x |
+| mutant_take_per_run | w1 | 10.6 s, 901 MB | 21.6 s, 866 MB | 10.9 s, 471 MB | 1.03x | 0.51x |
+| mutant_take_per_run | w1f0 | (10.6 s, no -frontier-mb) | 26.3 s, 865 MB | 14.7 s, 76 MB | 1.38x | 0.56x |
+| mutant_take_per_run | w4 | 5.0 s, 1,565 MB | 15.0 s, 866 MB | 4.4 s, 444 MB | 0.87x | 0.29x |
+| mutant_take_per_run | w4f0 | (5.0 s, no -frontier-mb) | 27.6 s, 866 MB | 5.5 s, 109 MB | 1.09x | 0.20x |
+| mutant_person_snapchat_no_stranded_pass | w1 | 121.7 s, 2,577 MB | 246.9 s, 2,549 MB | 127.1 s, 1,891 MB | 1.04x | 0.51x |
+| mutant_person_snapchat_no_stranded_pass | w1f0 | (121.7 s, no -frontier-mb) | 269.2 s, 2,549 MB | 139.8 s, 269 MB | 1.15x | 0.52x |
+| mutant_person_snapchat_no_stranded_pass | w4 | 43.6 s, 8,988 MB | 160.8 s, 2,549 MB | 38.1 s, 1,288 MB | 0.87x | 0.24x |
+| mutant_person_snapchat_no_stranded_pass | w4f0 | (43.6 s, no -frontier-mb) | 273.2 s, 2,549 MB | 48.8 s, 310 MB | 1.12x | 0.18x |
+| wide_frame_partial | w1 | 205.5 s, 2,700 MB | 412.9 s, 2,691 MB | 215.4 s, 984 MB | 1.05x | 0.52x |
+| wide_frame_partial | w1f0 | (205.5 s, no -frontier-mb) | 427.8 s, 2,691 MB | 222.0 s, 75 MB | 1.08x | 0.52x |
+| wide_frame_partial | w4 | 58.3 s, 3,352 MB | 261.6 s, 2,691 MB | 58.0 s, 458 MB | 1.00x | 0.22x |
+| wide_frame_partial | w4f0 | (58.3 s, no -frontier-mb) | 435.6 s, 2,691 MB | 84.4 s, 121 MB | 1.45x | 0.19x |
+
+`-no-trace` on the large violating rows, in the same copies (three runs):
+
+| bench | mode | 0.4.1 | release 1 | fix | fix -no-trace | fix / 0.4.1 | -no-trace / 0.4.1 | fix / release 1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| owner_day | w1 | 132.0 s, 1,401 MB | 267.4 s, 1,359 MB | 133.9 s, 433 MB | 131.8 s, 431 MB | 1.01x | 1.00x | 0.50x |
+| owner_day | w4 | 34.5 s, 756 MB | 167.1 s, 1,359 MB | 34.4 s, 321 MB | 34.0 s, 324 MB | 1.00x | 0.98x | 0.21x |
+| mutant_take_per_run | w1 | 10.5 s, 901 MB | 21.5 s, 866 MB | 10.8 s, 471 MB | 10.4 s, 469 MB | 1.02x | 0.99x | 0.50x |
+| mutant_take_per_run | w4 | 5.0 s, 1,566 MB | 15.4 s, 859 MB | 4.2 s, 455 MB | 3.9 s, 439 MB | 0.83x | 0.77x | 0.27x |
+| mutant_person_snapchat_no_stranded_pass | w1 | 121.7 s, 2,577 MB | 246.9 s, 2,549 MB | 127.1 s, 1,891 MB | 128.2 s, 1,887 MB | 1.04x | 1.05x | 0.51x |
+| mutant_person_snapchat_no_stranded_pass | w4 | 43.6 s, 8,988 MB | 160.8 s, 2,549 MB | 38.1 s, 1,288 MB | 37.3 s, 1,293 MB | 0.87x | 0.85x | 0.24x |
+| mutant_fact_without_stamp | w1 | 186.6 s, 1,001 MB | 184.3 s, 988 MB | 180.1 s, 989 MB | 181.9 s, 990 MB | 0.97x | 0.98x | 0.98x |
+| mutant_fact_without_stamp | w4 | 52.9 s, 6,181 MB | 232.9 s, 1,001 MB | 49.2 s, 1,472 MB | 51.2 s, 1,475 MB | 0.93x | 0.97x | 0.21x |
+| wide_frame_partial | w1 | 205.5 s, 2,700 MB | 412.9 s, 2,691 MB | 215.4 s, 984 MB | 205.5 s, 979 MB | 1.05x | 1.00x | 0.52x |
+| wide_frame_partial | w4 | 58.3 s, 3,352 MB | 261.6 s, 2,691 MB | 58.0 s, 458 MB | 55.7 s, 456 MB | 1.00x | 0.96x | 0.22x |
+
+cross-owner owner_sends (passing, 27,293,164 states; Modal xlarge, runs as stated):
+
+| mode | 0.4.1 | release 1 | fix |
+|---|---:|---:|---:|
+| `-workers 4` (two runs) | 708.1 s, 36,939 MB | 694.0 s, 4,729 MB | 685.3 s, 4,248 MB (0.97x) |
+| one worker (one run) | 2,081 s, 30,679 MB | | 2,175 s, 7,782 MB (1.05x) |
+| `-workers 4 -frontier-mb 0` (one run) | | 2,912 s, 1,604 MB | 979 s, 1,678 MB |
+
+The Minds rows in all, the totals of each row's median of three runs (the 134 violating rows with
+and without `-no-trace` in one copy, the 30 larger passing rows in three):
+
+| rows | mode | 0.4.1 s | release 1 s | fix s | fix / 0.4.1 | fix / release 1 | rows over 1.2x | fix RSS / release 1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| violating (134) | w1 | 94.0 | 157.2 | 96.1 | 1.02x | 0.61x | 0 | 0.82 |
+| violating (134) | w1f0 | 94.0 | 193.8 | 109.5 | 1.17x | 0.57x | 5 | 0.70 |
+| violating (134) | w4 | 38.2 | 127.9 | 35.5 | 0.93x | 0.28x | 0 | 0.76 |
+| violating (134) | w4f0 | 38.2 | 216.5 | 41.0 | 1.07x | 0.19x | 3 | 0.68 |
+| violating, -no-trace (134) | w1 | 94.0 | 157.2 | 93.9 | 1.00x | 0.60x | 0 | 0.82 |
+| violating, -no-trace (134) | w1f0 | 94.0 | 193.8 | 107.2 | 1.14x | 0.55x | 5 | 0.70 |
+| violating, -no-trace (134) | w4 | 38.2 | 127.9 | 34.2 | 0.90x | 0.27x | 0 | 0.76 |
+| violating, -no-trace (134) | w4f0 | 38.2 | 216.5 | 39.3 | 1.03x | 0.18x | 1 | 0.68 |
+| passing (30) | w1 | 302.9 | 309.3 | 304.4 | 1.00x | 0.98x | 0 | 1.00 |
+| passing (30) | w1f0 | 302.9 | 386.7 | 369.7 | 1.22x | 0.96x | 9 | 1.01 |
+| passing (30) | w4 | 148.3 | 147.9 | 141.3 | 0.95x | 0.96x | 0 | 0.59 |
+| passing (30) | w4f0 | 148.3 | 402.5 | 191.0 | 1.29x | 0.47x | 13 | 1.03 |
+
+In the modes 0.4.1 has, the fix is within 3% of 0.4.1's time in total at one worker (the 30 passing rows
+1.005x, the five slowest 1.013x, the 134 violating rows 1.02x, the five slowest 1.03x) and under it with
+4 workers (0.93x to 0.97x), with no row over 1.2x; with `-no-trace` the violating rows take 0.4.1's time
+(1.00x at one worker) or less (0.90x and 0.94x with 4). What is left is the archive's writes, on a row
+whose states pass the keep budget: wide_frame_partial takes 215.4 s with the archive and 205.5 s with
+`-no-trace` (0.4.1: 205.5 s), gpt_mail_legacy 185.8 s with it and 179.9 s without it
+(`EVERYSTATE_ARCHIVE_MB=0`; 0.4.1: 178.9 s, four runs), invite-nudge late_retry_no_once 1.12x.
+snapchat_no_stranded_pass is 1.04x at one worker with and without `-no-trace`, within the runs' spread
+and not explained. owner_sends takes 1.05x at one worker (one run) with a quarter of 0.4.1's memory.
+
+At `-frontier-mb 0`, every state is written to disk and read back, which 0.4.1 never does: the fix
+takes release 1's time or less on every row there, but some rows take over 1.2x of 0.4.1's time in
+memory. The largest are passing rows with a temporal property (owner-effects store_edit_replica,
+mind-mail asks_nothing_read: 2.5x to 3.1x), where liveness decodes states from disk again and
+again: the preload is bounded by the frontier budget, 0 here, so liveness falls back to release 1's
+table of 4,096 decoded states. The rest spend their time writing every state to disk and reading it
+back.
+
+Peak RSS: the totals are under release 1's or within 3% of them in every mode (passing 0.59 to 1.03 of
+release 1's, violating 0.68 to 0.82), and far under 0.4.1's with workers. Three passing rows peak higher
+than release 1 with workers, all under 0.4.1 (`-workers 4`, per commit in one copy): image-retention
+rolled_keeps_running_image_with_breaker 181 to 317 MB from 078977a (the liveness preload; 0.4.1: 497
+MB), mind-mail-held as_built 253 to 313 MB and inventory-reuse solo_no_share 235 to 257 MB from 7c97596
+(a worker's slice of at least 1 MB; 0.4.1: 406 and 269 MB).
+
+### Same results
+
+The final build (078977a; f821530 changes only the fuzzer, 0cd18f6 adds only `-no-trace`), on E2B
+copies:
+
+- `npm test` on 0cd18f6: 47 of 47 node tests (the tlc-parity grid with except-key-type's EXCEPT
+  cells among them), community fixtures 21 of 21 (FiniteSetsExtTests blocked, as listed), workers 27
+  of 27, replay 70 of 70 in each of its ten modes (the no-archive and `-no-trace` modes included),
+  membership 2832 of 2832; 078977a passed the same, replay in its six modes then.
+- `-no-trace` on the Minds rows, against 0.4.1's output less the behaviour: the 134 violating rows
+  at one worker, `-frontier-mb 0`, `-workers 4` and `-workers 4 -frontier-mb 0`, 536 of 536;
+  send-once's four largest violating rows the same four ways, 16 of 16.
+- `test/replay-fuzz.mjs`, seeds 101 and 102, 10,000 specifications each, six modes against 0.4.1:
+  0 different in 20,000; 14,832 identical in all six modes. Counted apart by the rules above: 265
+  where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states
+  is not printed (0.4.1's verdict, counts and files, each effect once); with workers, 530 passing and
+  1,088 violating as 0.4.1 with 3 workers, 118 as 0.4.1 with 3 workers before one worker's report,
+  595 where one worker finds another result, 126 level-reading definitions and 5 step-cache races;
+  2,132 with TLC's verdict and counts where 0.4.1 differs, 308 with an error where TLC fails at
+  another step or comparing other values first, and 1 with 0.4.1's error but for the order of a
+  union. The first run on 078977a counted two differences, F101004647 and F102006752: step-cache
+  races over a function set (`[{0} -> {1, 2}]` against its elements) that the family rule knew only
+  for intervals. f821530 widens the rule, and the rerun has none.
+- tlaplus/Examples (149 models up to 30 s): 149 of 149 at one worker, at `-frontier-mb 0` and at
+  `-workers 4 -frontier-mb 0` against 0.4.1 at one worker, and at `-workers 4 -frontier-mb 0` against
+  0.4.1 with 4 workers.
+- TLC's test-model directory (423 configurations, 60 s): 417 identical in each of the four ways. The
+  rest are those of earlier rounds: Github710b, an unbounded model that 0.4.1 ends in a failed 2 GB
+  allocation and this build runs to the time limit; EmptySetEqAssume, where everystate fails as TLC
+  1.7.4 does and 0.4.1 answered FALSE; and four or five that both time out on.
+- Minds rows against 0.4.1, whole outputs apart from times: the 134 violating rows at one worker,
+  `-frontier-mb 0`, `-workers 4`, `-workers 4 -frontier-mb 0` and the two `-frontier-mb 0` modes with
+  no archive (the rerun), 804 of 804; send-once's four largest violating rows the same six ways, 24 of
+  24; the 30 passing rows at one worker and `-frontier-mb 0` against 0.4.1 at one worker, 60 of 60,
+  and at `-workers 4` and `-workers 4 -frontier-mb 0` against 0.4.1 with 4 workers, 60 of 60.
 
 ## How to reproduce
 
