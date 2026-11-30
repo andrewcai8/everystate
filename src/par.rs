@@ -641,11 +641,14 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         }
         for i in 0..acts.len() {
             let row = &scratch.rows[i * nv..(i + 1) * nv];
-            level.set(lvl as i64 + 1);
+            // fingerprinted at the level of the state expanded, as the sequential search fingerprints a
+            // row (a set filter reading the level gives the successor one worker and TLC find), and
+            // checked at its own
             let fp = match ck.row_fingerprint(s, &scratch.terms, row) {
                 Ok(fp) => fp,
                 Err(_) => return Some(Event::Check),
             };
+            level.set(lvl as i64 + 1);
             let candidate = fps.get(fp).is_none() && local.put(fp, 0).is_none();
             if candidate {
                 let mark = out.bytes.len();
