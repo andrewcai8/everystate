@@ -623,3 +623,29 @@ EVERYSTATE_TRACE_MB=1 everystate M.tla        # ... the new search out of memory
 ```
 
 `<tlc>` is a command that takes TLC's arguments, such as `java -cp tla2tools.jar tlc2.TLC -workers 1`.
+
+## Release minds-0.4.1.1
+
+`release/minds-1` merges `fix/except-key-type` (which holds `fix/tlc-parity`) and then this branch
+onto 875466d. The one conflict in code was membership in `src/value.rs` (sets of records, tuples and
+sequences, and intervals). It keeps this branch's reading of a string as the tuple of its characters
+and except-key-type's rule that a value TLC converts to no record or tuple fails. That rule also
+covers a function over Nat, Int or STRING, where this branch had answered FALSE; TLC 1.7.4 fails on
+all six such cells. Test data moved with it: four parity cells left `esRejects` (a string in
+`{1} \X {2}` or Seq({1}) now answers as TLC does). A record in a filter held in a state now fails as
+TLC's does, from except-key-type's record comparison; `("a" :> 1)` there fails where TLC answers
+FALSE, because everystate holds it as that record. That is a refusal, listed in membership.tsv.
+
+The merge's checks, on E2B copies against 0.4.1 at one worker:
+
+- `npm test`: 47 of 47 (with the parity grid's 35,346 cells), community 21 of 21, workers 27 of 27,
+  replay 70 of 70, membership 2832 of 2832.
+- `test/replay-fuzz.mjs`, seeds 81 and 82, 6,000 specifications each: 0 different.
+- Minds rows in the four ways: 134 violating rows 536 of 536, 30 passing rows 120 of 120,
+  send-once's four largest violating rows 16 of 16.
+- tlaplus/Examples (149 models up to 30 s): 149 of 149 in each of the four ways.
+- TLC's test-model directory (423 configurations, 60 s): 416 or 417 identical. The rest are timeouts
+  (Github710b, and Calculator at `-frontier-mb 0`, 55 to 58 s on this branch alone too) and
+  EmptySetEqAssume, a model for TLC 1.8 (it imports TLCExt). There, everystate now fails on
+  `{<<>>} = [{} -> Nat]` as TLC 1.7.4 does, where 0.4.1 answered FALSE; except-key-type alone does
+  the same.
