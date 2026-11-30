@@ -49,6 +49,57 @@ impl Host for NullHost {
 
 pub type HostRef = Rc<dyn Host>;
 
+/// The host of every evaluator (`model::build_model`), from the specification's constants to the last
+/// state printed: what the specification reads from files may change while the search runs (by its own
+/// writes or anyone else's), and a file written or a command run is an effect, so each makes what it
+/// evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
+/// happen again in a second run (`intern::unrepeatable`, which nothing clears). A worker thread's host
+/// refuses every effect, and the sequential search then has it (see `par`), so only effects on the main
+/// thread are noted.
+pub struct Watched(pub HostRef);
+fn note(effect: bool) {
+    if !crate::intern::is_worker() {
+        crate::intern::note_order_dependent();
+        if effect {
+            crate::intern::note_unrepeatable();
+        }
+    }
+}
+impl Host for Watched {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, String> {
+        note(false);
+        self.0.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        note(true);
+        self.0.write_file(path, data)
+    }
+    fn append_file(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        note(true);
+        self.0.append_file(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        note(false);
+        self.0.exists(path)
+    }
+    fn env(&self) -> Vec<(String, String)> {
+        self.0.env()
+    }
+    fn exec(&self, command: &[String], env: Option<&[(String, String)]>) -> Result<(i32, String, String), String> {
+        note(true);
+        self.0.exec(command, env)
+    }
+    fn print(&self, s: &str) {
+        self.0.print(s)
+    }
+    fn now_ms(&self) -> f64 {
+        self.0.now_ms()
+    }
+    fn cwd(&self) -> String {
+        self.0.cwd()
+    }
+}
+
 /// "yyyy-MM-dd HH:mm:ss" (UTC) for a time in milliseconds since the epoch.
 pub fn timestamp(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;
@@ -125,5 +176,29 @@ impl Host for NativeHost {
     }
     fn now_ms(&self) -> f64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // (one test: `intern::unrepeatable` is one flag for the whole process)
+    #[test]
+    fn an_effect_on_the_main_thread_makes_the_run_unrepeatable_and_a_workers_does_not() {
+        let w = Watched(Rc::new(NullHost));
+        std::thread::spawn(move || {
+            crate::intern::set_worker(true);
+            let w = Watched(Rc::new(NullHost));
+            let _ = w.exec(&["true".to_string()], None);
+            let _ = w.write_file("f", b"x");
+        })
+        .join()
+        .unwrap();
+        assert!(!crate::intern::unrepeatable(), "a worker's effect is the sequential search's to note");
+        let _ = w.read_file("f");
+        assert!(!crate::intern::unrepeatable(), "reading a file can be done again");
+        assert!(crate::intern::order_dependent(), "what was read may change while the search runs");
+        let _ = w.exec(&["true".to_string()], None);
+        assert!(crate::intern::unrepeatable(), "a second run would run the command again");
     }
 }
