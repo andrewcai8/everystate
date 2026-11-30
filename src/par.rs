@@ -240,7 +240,7 @@ fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
     }
 }
 /// Appends one variable: the length of its encoding, then the encoding.
-fn ser_var(v: &Value, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
+pub(crate) fn ser_var(v: &Value, out: &mut Vec<u8>, tmp: &mut Vec<u8>) -> bool {
     match v {
         // scalars: one length byte, written in place
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
@@ -268,7 +268,7 @@ pub(crate) fn ser_state(s: &StateRef, nvars: usize, out: &mut Vec<u8>) -> bool {
 }
 /// The same value by identity: the variable was not touched between a state and its successor.
 #[inline]
-fn same_rc(a: &Value, b: &Value) -> bool {
+pub(crate) fn same_rc(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Tuple(x), Value::Tuple(y)) => Rc::ptr_eq(x, y),
         (Value::Record(x), Value::Record(y)) => Rc::ptr_eq(x, y),
@@ -489,6 +489,24 @@ impl De {
             let _len = get_u(b, &mut pos);
             vals.push(self.value(b, &mut pos));
         }
+        debug_assert_eq!(pos, b.len());
+        StateData::new(vals)
+    }
+    /// A state from its encoding as a successor of `prev` (`queue::Archive::push_delta`): a bitmap of the
+    /// variables that are `prev`'s, which it shares, then the others in `state`'s encoding.
+    pub fn state_delta(&mut self, b: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
+        let mut pos = nvars.div_ceil(8);
+        let mut vals = Vec::with_capacity(nvars);
+        prev.with(|pv| {
+            for (k, v) in pv[..nvars].iter().enumerate() {
+                if b[k / 8] >> (k % 8) & 1 == 1 {
+                    vals.push(v.clone());
+                } else {
+                    let _len = get_u(b, &mut pos);
+                    vals.push(self.value(b, &mut pos));
+                }
+            }
+        });
         debug_assert_eq!(pos, b.len());
         StateData::new(vals)
     }

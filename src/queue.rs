@@ -127,6 +127,10 @@ impl Queue {
     pub fn decode(&self, bytes: &[u8], nvars: usize) -> StateRef {
         self.de.borrow_mut().state(bytes, nvars)
     }
+    /// A state from its encoding as a successor of `prev` (`Archive::push_delta`).
+    pub fn decode_delta(&self, bytes: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
+        self.de.borrow_mut().state_delta(bytes, prev, nvars)
+    }
     /// Bytes of serialized states it may hold in memory.
     pub fn budget(&self) -> usize {
         self.budget
@@ -311,6 +315,10 @@ fn archive_budget() -> u64 {
 
 /// An archive batch is written once it holds this many bytes.
 const ARCHIVE_CHUNK: usize = 1 << 20;
+/// The first byte of an archived state: its whole encoding follows (`par::ser_state`) ...
+pub const FULL: u8 = 0;
+/// ... or only the variables it does not share with its parent (`Archive::push_delta`).
+pub const DELTA: u8 = 1;
 
 /// Every state found from id 0 on, serialized, in a temporary file, so that a behaviour to a state the
 /// search no longer holds is printed from the state the search found (`Checker::trace_to`) rather than
@@ -333,6 +341,8 @@ pub struct Archive {
     off: bool,
     /// it takes no more states (every state from here on is kept), but holds those it took
     frozen: bool,
+    /// a buffer for serializing a variable
+    tmp: Vec<u8>,
 }
 
 impl Archive {
@@ -379,6 +389,7 @@ impl Archive {
         }
         let Some(open) = &mut self.open else { return };
         debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        open.bytes.push(FULL);
         open.push(bytes);
         if open.bytes.len() >= ARCHIVE_CHUNK {
             self.flush();
@@ -391,7 +402,40 @@ impl Archive {
         }
         let Some(open) = &mut self.open else { return };
         debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        open.bytes.push(FULL);
         if !crate::par::ser_state(s, nvars, &mut open.bytes) {
+            return self.give_up();
+        }
+        open.offs.push(open.bytes.len());
+        if open.bytes.len() >= ARCHIVE_CHUNK {
+            self.flush();
+        }
+    }
+    /// Adds state `id`, the next one, a successor of `parent`: only the variables it does not share with
+    /// `parent` (by identity, as the search left them untouched) are serialized; gives up if one cannot be.
+    pub fn push_delta(&mut self, id: usize, t: &StateRef, parent: &StateRef, nvars: usize) {
+        if self.frozen {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        open.bytes.push(DELTA);
+        let at = open.bytes.len();
+        open.bytes.resize(at + nvars.div_ceil(8), 0);
+        let tmp = &mut self.tmp;
+        let ok = t.with(|tv| {
+            parent.with(|pv| {
+                for k in 0..nvars {
+                    if crate::par::same_rc(&tv[k], &pv[k]) {
+                        open.bytes[at + k / 8] |= 1 << (k % 8);
+                    } else if !crate::par::ser_var(&tv[k], &mut open.bytes, tmp) {
+                        return false;
+                    }
+                }
+                true
+            })
+        });
+        if !ok {
             return self.give_up();
         }
         open.offs.push(open.bytes.len());

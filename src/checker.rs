@@ -830,12 +830,12 @@ impl<'a> Checker<'a> {
             i = self.parent[i as usize];
         }
         ids.reverse();
-        let mut steps = Vec::with_capacity(ids.len());
+        let mut steps: Vec<TraceStep> = Vec::with_capacity(ids.len());
         for i in ids {
             let state = if i >= self.base {
                 self.state_at(i)
             } else {
-                match self.archived(i) {
+                match self.archived(i, steps.last().map(|t| &t.state)) {
                     Some(s) => s,
                     None => {
                         self.trace_lost.set(true);
@@ -847,13 +847,18 @@ impl<'a> Checker<'a> {
         }
         Some(steps)
     }
-    /// State `i`, no longer held, read back from the archive.
-    fn archived(&self, i: usize) -> Option<StateRef> {
+    /// State `i`, no longer held, read back from the archive; `parent` is its parent, read back before it.
+    fn archived(&self, i: usize, parent: Option<&StateRef>) -> Option<StateRef> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.archive.holds(i) {
-            return self.archive.get(i).map(|b| self.queue.decode(&b, self.nvars));
+            let b = self.archive.get(i)?;
+            return match (b.first(), parent) {
+                (Some(&crate::queue::FULL), _) => Some(self.queue.decode(&b[1..], self.nvars)),
+                (Some(&crate::queue::DELTA), Some(p)) => Some(self.queue.decode_delta(&b[1..], p, self.nvars)),
+                _ => None,
+            };
         }
-        let _ = i;
+        let _ = (i, parent);
         None
     }
 
@@ -892,37 +897,38 @@ impl<'a> Checker<'a> {
 
     /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
     /// would take more than the queue's memory budget as values. What a value costs is estimated from the
-    /// serialized size of one state in 1024. The state also goes to the archive, while it takes states.
-    fn hold(&mut self, t: &StateRef) {
+    /// serialized size of one state in 1024. The state also goes to the archive, while it takes states:
+    /// as the variables it does not share with its parent, when it has one.
+    fn hold(&mut self, t: &StateRef, parent: Option<&StateRef>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = self.count();
-            let archive = self.archive.on();
-            if self.serialize || archive || id % 1024 == 0 {
+            if self.serialize || id % 1024 == 0 {
                 let mut buf = std::mem::take(&mut self.ser_buf);
                 buf.clear();
                 let ok = crate::par::ser_state(t, self.nvars, &mut buf);
-                if archive {
-                    if ok {
-                        self.archive.push(id, &buf);
-                    } else {
-                        self.archive.give_up();
-                    }
+                if ok && self.serialize {
+                    self.archive.push(id, &buf);
+                    self.queue.push(id, &buf);
+                    self.states.push_back(self.empty.clone());
+                    self.ser_buf = buf;
+                    return;
+                }
+                if !ok && self.archive.on() {
+                    self.archive.give_up();
                 }
                 if ok {
-                    if self.serialize {
-                        self.queue.push(id, &buf);
-                        self.states.push_back(self.empty.clone());
-                        self.ser_buf = buf;
-                        return;
-                    }
-                    if id % 1024 == 0 {
-                        let one = 48 + 16 * self.nvars + buf.len();
-                        self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
-                        self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
-                    }
+                    let one = 48 + 16 * self.nvars + buf.len();
+                    self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
+                    self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
                 }
                 self.ser_buf = buf;
+            }
+            if self.archive.on() {
+                match parent {
+                    Some(p) => self.archive.push_delta(id, t, p, self.nvars),
+                    None => self.archive.push_state(id, t, self.nvars),
+                }
             }
         }
         self.states.push_back(t.clone());
@@ -966,9 +972,12 @@ impl<'a> Checker<'a> {
                         break;
                     }
                     let s = &self.states[i];
+                    let p = self.parent[i];
                     if Rc::ptr_eq(s, &self.empty) {
                         let b = self.queue.bytes_of(i);
                         self.archive.push(i, &b);
+                    } else if p != NO_PARENT && !Rc::ptr_eq(&self.states[p as usize], &self.empty) {
+                        self.archive.push_delta(i, s, &self.states[p as usize], self.nvars);
                     } else {
                         self.archive.push_state(i, s, self.nvars);
                     }
@@ -1197,7 +1206,7 @@ impl<'a> Checker<'a> {
                     unseen = self.fps.put(fp, nid as u32).is_none();
                     if unseen {
                         self.note_level(1);
-                        self.hold(&s);
+                        self.hold(&s, None);
                         self.parent.push(NO_PARENT);
                         self.act.push(-1);
                         self.inits.push(nid as u32);
@@ -1505,7 +1514,7 @@ impl<'a> Checker<'a> {
                             None => {
                                 id = nid as i64;
                                 self.note_level(lvl + 1);
-                                self.hold(&t);
+                                self.hold(&t, Some(&s));
                                 self.parent.push(sid as u32);
                                 self.act.push(ai as i32);
                                 if record {
