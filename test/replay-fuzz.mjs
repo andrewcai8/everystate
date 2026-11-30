@@ -19,6 +19,9 @@
 //   side.csv is part of the output. Workers and one worker that disagree (`disagree`): a set filter
 //   reading the level in a definition the initial predicate uses, and z' = y across an interval and its
 //   elements under a temporal property, so that each thread's caches decide what the search finds.
+// - (speed 1) a successor fingerprinted ahead of its turn (`prefetch`): one that ends the search or reads
+//   a count, the level or a register, followed by successors whose filters have effects, read the level
+//   or the counts, fail or enumerate a large set.
 // The whole output (verdict, counts, every trace state and action, what PrintT printed, the files the
 // specification wrote, exit status), apart from times and the worker count, must be the one 0.4.1 prints
 // with one worker, in every mode of test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3
@@ -454,9 +457,52 @@ function specDisagree(r, name) {
   return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: [] };
 }
 
+// ---- speed 1 ----
+// A successor that ends the search (it violates the invariant, or its set fails) or whose set reads a
+// count, the level or a register, followed in the same Next by successors whose sets are filters that
+// print, run a command, set a register, read the level, a count or a definition that reads the level, fail,
+// or enumerate a large set (which a print shows), and sets that evaluate nothing to fingerprint. A filter is
+// evaluated when its successor is fingerprinted, in its turn: after the successors before it, their
+// invariants and counts, at its own level, and never once the search has ended.
+function specPrefetch(r, name) {
+  const width = r.pick([0, 0, 3, 20, 300]);
+  const ends = r.pick(['violate', 'violate', 'error', 'reads', 'reads', 'none']);
+  const lazy = body => `{e \\in SUBSET ${r.pick(['{1}', '{1, 2}', '(1..2)'])} : ${body}}`;
+  const reads = ['TLCGet("generated") = 2', 'TLCGet("distinct") = 2', 'TLCGet("level") = 2', 'TLCGet(1) = 0', 'Cardinality(D) = 0'];
+  const first = {
+    violate: r.pick(['{}', '{9}', lazy('TRUE'), lazy(r.pick(reads)), lazy('TLCSet(1, 7)')]),
+    error: r.pick(['Nat', lazy('Cardinality(Nat) = 0')]),
+    reads: lazy(r.pick(reads)),
+    none: r.pick(['{}', '{{}, {1}}', '1..3']),
+  }[ends];
+  const later = k => r.pick([
+    lazy(`PrintT(<<"S", ${k}>>)`), lazy(`IOExec(<<"sh", "-c", "echo S${k} >> side.log">>).exitValue = 0`), lazy('TLCSet(1, 99)'),
+    lazy(r.pick(reads)), lazy(r.pick(reads)), lazy('Cardinality(Nat) = 0'), `{e \\in SUBSET (1..16) : e # {} \\/ PrintT(<<"large", ${k}>>)}`,
+    '{x}', '{{}, {1}}', 'SUBSET {1}', '1..3',
+  ]);
+  const n = 1 + r.int(3);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC, IOUtils', 'ASSUME TLCSet(1, 0)', 'VARIABLES x, y',
+    `Init == x \\in {0}${width ? ` \\cup 100..${99 + width}` : ''} /\\ y = {}`];
+  const steps = [`  \\/ x = 0 /\\ x' = 1 /\\ y' = ${first}`];
+  for (let k = 2; k <= n + 1; k++) steps.push(`  \\/ x = 0 /\\ x' = ${k} /\\ y' = ${later(k)}`);
+  steps.push(`  \\/ x \\in 1..${n + 1} /\\ x' = x + 10 /\\ y' = ${r.pick(['y', '{}'])}`, '  \\/ x # 0 /\\ UNCHANGED <<x, y>>');
+  L.push('Next ==', ...steps);
+  const inv = [];
+  if (ends === 'violate') inv.push('x # 1');
+  for (let k = 0, m = r.int(3); k < m; k++) {
+    const at = 1 + r.int(n + 1);
+    inv.push(r.pick([`x = ${at} => y ${r.pick(['=', '#'])} {}`, `x = ${at} => TLCGet(1) ${r.pick(['= 0', '= 7', '= 99'])}`, `x = ${at} => Cardinality(D) ${r.pick(['= 0', '= 2'])}`]));
+  }
+  L.push(`Inv == ${inv.length ? inv.map(i => `(${i})`).join(' /\\ ') : 'TRUE'}`, '====');
+  // a definition that reads the level, where one is used (its bound variable is not `e`: a worker-only
+  // difference here is not the level-reading definitions' race, which 0.4.1's workers have too)
+  if (L.some(l => l.includes('Cardinality(D)'))) L.splice(4, 0, 'D == {a \\in SUBSET {1} : TLCGet("level") = 2}');
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [] };
+}
+
 function spec(r, name) {
-  const k = r.int(14);
-  return k < 4 ? specViews(r, name) : k < 6 ? specLevelDef(r, name) : k < 8 ? specStepCache(r, name) : k < 10 ? specLazyOps(r, name) : k < 12 ? specEffects(r, name) : specDisagree(r, name);
+  const k = r.int(16);
+  return k < 4 ? specViews(r, name) : k < 6 ? specLevelDef(r, name) : k < 8 ? specStepCache(r, name) : k < 10 ? specLazyOps(r, name) : k < 12 ? specEffects(r, name) : k < 14 ? specDisagree(r, name) : specPrefetch(r, name);
 }
 
 // ---- running ----
