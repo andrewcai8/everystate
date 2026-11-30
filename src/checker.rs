@@ -81,6 +81,23 @@ pub struct ParConfig {
     pub chunk: usize,
 }
 
+/// A hint that the memory at `p` will be read soon; it reads nothing and cannot fault.
+#[inline(always)]
+fn prefetch(p: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is a hint, valid for any address
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch is a hint, valid for any address
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = p;
+}
+
 /// Open-addressing hash set (linear probing) of 64-bit fingerprints mapping to state ids.
 pub struct FpSet {
     keys: Vec<u64>, // 0 = empty
@@ -137,6 +154,16 @@ impl FpSet {
             }
             i = (i + 1) & self.mask;
         }
+    }
+    /// Starts loading the slots where `fp` is looked for, so that several lookups wait for memory at
+    /// once rather than one after the other: a large set misses the cache (and, without huge pages, the
+    /// TLB) on almost every lookup.
+    #[inline]
+    pub fn prefetch(&self, fp: u64) {
+        let fp = if fp == 0 { 0x9E37_79B9_7F4A_7C15 } else { fp };
+        let i = (fp as usize) & self.mask;
+        prefetch(self.keys.as_ptr().wrapping_add(i) as *const u8);
+        prefetch(self.ids.as_ptr().wrapping_add(i) as *const u8);
     }
     /// Whether `fp` is in the set.
     #[inline]
@@ -1375,6 +1402,8 @@ impl<'a> Checker<'a> {
         // flat mode: the variables of all successors of the current state, and the fingerprint terms of
         // the current state's variables
         let mut rows: Vec<Value> = vec![];
+        // the successor rows' fingerprints (None: it failed, and is reported where the row is taken)
+        let mut row_fps: Vec<Option<u64>> = vec![];
         let mut pterms = ParentTerms::default();
         let record = self.opts.record_graph;
         let ev = self.ev;
@@ -1434,6 +1463,16 @@ impl<'a> Checker<'a> {
                 if let Err(e) = self.parent_terms(&s, &mut pterms) {
                     return self.error(self.describe_err(&e, true), self.trace_to(sid));
                 }
+                // every row's fingerprint first (hashing only: nothing but the fingerprint set looks at
+                // a successor here), and its slots fetched, so that the lookups below overlap their misses
+                row_fps.clear();
+                for i in 0..succ_act.len() {
+                    let fp = self.row_fingerprint(&s, &pterms, &rows[i * nv..(i + 1) * nv]).ok();
+                    if let Some(fp) = fp {
+                        self.fps.prefetch(fp);
+                    }
+                    row_fps.push(fp);
+                }
             }
             for i in 0..succ_act.len() {
                 let ai = succ_act[i] as usize;
@@ -1441,14 +1480,13 @@ impl<'a> Checker<'a> {
                 ev.stats.generated.set(self.generated as i64);
                 let mut known_fp: Option<u64> = None;
                 let t = if flat {
-                    let row = &rows[i * nv..(i + 1) * nv];
-                    match self.row_fingerprint(&s, &pterms, row) {
+                    match row_fps[i] {
                         // seen before: nothing else looks at this successor, so no state is built for it
-                        Ok(fp) if self.fps.contains(fp) => continue,
-                        Ok(fp) => known_fp = Some(fp),
-                        Err(_) => {} // reported below, as when every successor is a state
+                        Some(fp) if self.fps.contains(fp) => continue,
+                        Some(fp) => known_fp = Some(fp),
+                        None => {} // reported below, as when every successor is a state
                     }
-                    StateData::new(row.to_vec())
+                    StateData::new(rows[i * nv..(i + 1) * nv].to_vec())
                 } else {
                     succs[i].clone()
                 };
