@@ -6,8 +6,32 @@ Starting... (T)
 Computing initial states...
 Finished computing initial states: 11 distinct states generated at T.
 Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 10
+/\ y = 0
+
+State 2: <Next line 13, col 9 to line 13, col 38 of module WorkersInitLevelDefinition>
+/\ x = 11
+/\ y = 0
+
+State 3: <Next line 13, col 9 to line 13, col 38 of module WorkersInitLevelDefinition>
+/\ x = 12
+/\ y = 0
+
+State 4: <Next line 13, col 9 to line 13, col 38 of module WorkersInitLevelDefinition>
+/\ x = 13
+/\ y = 0
+
+State 5: <Next line 13, col 9 to line 13, col 38 of module WorkersInitLevelDefinition>
+/\ x = 14
+/\ y = 0
+
+State 6: <Next line 13, col 9 to line 13, col 38 of module WorkersInitLevelDefinition>
+/\ x = 15
+/\ y = 0
+
 30 states generated, 21 distinct states found, 1 states left on queue.
 The depth of the complete state graph search is 6.
 Finished in at (T)
-everystate: the behavior is not printed: a new search with one worker does not find the same violation.
 exit 12

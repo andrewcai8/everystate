@@ -964,7 +964,7 @@ pub fn finish(ck: &mut Checker) {
             let main = cpu(std::path::Path::new("/proc/thread-self/schedstat"));
             let all: f64 = std::fs::read_dir("/proc/self/task").map(|d| d.flatten().map(|e| cpu(&e.path().join("schedstat"))).sum()).unwrap_or(0.0);
             eprintln!("par cpu: {:.0} ms main thread, {:.0} ms other threads", main, all - main);
-            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back, {} bytes of states spilled{}", par.stats.0, par.stats.1, ck.head, par.strikes, ck.queue.spilled, par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
+            eprintln!("par: {} levels, {} of {} states expanded by workers, {} handed back, {} bytes of states spilled, {} archived{}", par.stats.0, par.stats.1, ck.head, par.strikes, ck.queue.spilled, ck.archive.written(), par.stats.2.as_ref().map_or(String::new(), |w| format!("; stopped: {}", w)));
             eprintln!("par times: {:.0} ms before, {:.0} ms workers, {:.0} ms merge, {:.0} ms total", par.times.0, par.times.1, par.times.2, ck.ev.host.borrow().now_ms() - par.t0);
         }
         par.engine = None;
@@ -973,10 +973,6 @@ pub fn finish(ck: &mut Checker) {
 }
 
 impl Par {
-    /// Whether the workers have searched any state.
-    pub(crate) fn used(&self) -> bool {
-        self.stats.1 > 0
-    }
     /// From here on the search is sequential.
     fn give_up(&mut self, events: &mut dyn Events, why: &str) {
         self.off = true;
@@ -1093,7 +1089,7 @@ impl Par {
                     }
                     ck.depth = ck.depth.max(1);
                     ck.init_distinct += 1;
-                    ck.queue.push(nid as usize, frontier.get(c.start + k));
+                    ck.hold_serialized(nid as usize, frontier.get(c.start + k));
                 }
             }
             pos += upto;
@@ -1183,7 +1179,7 @@ impl Par {
                                             ss.push(vec![]);
                                         }
                                     }
-                                    ck.queue.push(nid as usize, bytes);
+                                    ck.hold_serialized(nid as usize, bytes);
                                     ck.depth = ck.depth.max(lvl + 1);
                                     fresh += 1;
                                     nid

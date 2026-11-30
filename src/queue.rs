@@ -245,6 +245,19 @@ impl Queue {
         }
     }
 
+    /// The serialized form of state `i`, which must be held.
+    pub fn bytes_of(&self, i: usize) -> Vec<u8> {
+        if self.open.len() > 0 && i >= self.open.base {
+            return self.open.get(i - self.open.base).to_vec();
+        }
+        let b = self.batch(i);
+        let j = i - b.base;
+        match b.disk {
+            None => b.get(j).to_vec(),
+            Some(at) => self.read(at, b.offs[j], b.offs[j + 1]),
+        }
+    }
+
     /// Forgets the states before `base`, batch by batch.
     pub fn release(&mut self, base: usize) {
         while self.batches.front().is_some_and(|b| b.end() <= base) {
@@ -263,5 +276,191 @@ impl Queue {
         if self.batches.is_empty() && self.open.len() > 0 && self.open.end() <= base {
             self.open = Batch::new(0);
         }
+    }
+}
+
+/// The most bytes the archive writes: `EVERYSTATE_ARCHIVE_MB` (0: no archive), else a quarter of the
+/// memory available.
+fn archive_budget() -> u64 {
+    match std::env::var("EVERYSTATE_ARCHIVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => mb.saturating_mul(1 << 20),
+        // the states, serialized, take a tenth or less of what the new search that the archive saves
+        // would hold as values (see `Checker::release`)
+        None => available().map_or(4 << 30, |b| b / 4) as u64,
+    }
+}
+
+/// An archive batch is written once it holds this many bytes.
+const ARCHIVE_CHUNK: usize = 1 << 20;
+
+/// Every state found from id 0 on, serialized, in a temporary file, so that a behaviour to a state the
+/// search no longer holds is printed from the state the search found (`Checker::trace_to`) rather than
+/// by a new search. A batch of consecutive states is written as its count (u32), the end of each state
+/// in it (u32 each, from 0), then their bytes; in memory each batch costs its first id and where it
+/// starts. Past its budget (`EVERYSTATE_ARCHIVE_MB`, by default a quarter of the memory available,
+/// since the file is in memory where TMPDIR is a tmpfs), or when a state cannot be serialized or the
+/// file not written, the archive is given up and its file deleted.
+#[derive(Default)]
+pub struct Archive {
+    file: Option<File>,
+    /// first id and file offset of each batch written, by ascending id
+    index: Vec<(usize, u64)>,
+    /// the batch being filled: ids `open.base ..`
+    open: Option<Batch>,
+    /// bytes written
+    len: u64,
+    budget: u64,
+    /// the archive was given up: it holds nothing
+    off: bool,
+    /// it takes no more states (every state from here on is kept), but holds those it took
+    frozen: bool,
+}
+
+impl Archive {
+    /// Whether it takes states (it is started, not given up and not frozen).
+    pub fn on(&self) -> bool {
+        self.open.is_some() && !self.frozen
+    }
+    /// It takes no more states, and holds those it took.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+    /// Starts it, at state 0. False when it is off (`EVERYSTATE_ARCHIVE_MB=0`).
+    pub fn start(&mut self) -> bool {
+        if self.off || self.open.is_some() {
+            return self.open.is_some();
+        }
+        self.budget = archive_budget();
+        if self.budget == 0 {
+            self.off = true;
+            return false;
+        }
+        self.open = Some(Batch::new(0));
+        true
+    }
+    /// The next id it takes.
+    pub fn end(&self) -> usize {
+        self.open.as_ref().map_or(0, |b| b.end())
+    }
+    /// Whether it holds state `i`.
+    pub fn holds(&self, i: usize) -> bool {
+        i < self.end()
+    }
+    /// Gives it up: it holds nothing, now and from now on, and its file is gone.
+    pub fn give_up(&mut self) {
+        self.off = true;
+        self.open = None;
+        self.file = None;
+        self.index = Vec::new();
+    }
+    /// Adds state `id`, the next one, in serialized form.
+    pub fn push(&mut self, id: usize, bytes: &[u8]) {
+        if self.frozen {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        open.push(bytes);
+        if open.bytes.len() >= ARCHIVE_CHUNK {
+            self.flush();
+        }
+    }
+    /// Adds state `id`, the next one, as a value; gives up if it cannot be serialized.
+    pub fn push_state(&mut self, id: usize, s: &StateRef, nvars: usize) {
+        if self.frozen {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        if !crate::par::ser_state(s, nvars, &mut open.bytes) {
+            return self.give_up();
+        }
+        open.offs.push(open.bytes.len());
+        if open.bytes.len() >= ARCHIVE_CHUNK {
+            self.flush();
+        }
+    }
+    /// Writes the open batch.
+    fn flush(&mut self) {
+        let Some(open) = &self.open else { return };
+        let n = open.len();
+        if n == 0 {
+            return;
+        }
+        let (base, end) = (open.base, open.end());
+        let mut out = Vec::with_capacity(4 * (n + 2) + open.bytes.len());
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        for &o in &open.offs {
+            out.extend_from_slice(&(o as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&open.bytes);
+        if self.len + out.len() as u64 > self.budget {
+            return self.give_up();
+        }
+        if self.file.is_none() {
+            match Self::create() {
+                Some(f) => self.file = Some(f),
+                None => return self.give_up(),
+            }
+        }
+        if self.file.as_ref().unwrap().seek_write_all(self.len, &out).is_err() {
+            return self.give_up();
+        }
+        self.index.push((base, self.len));
+        self.len += out.len() as u64;
+        self.open = Some(Batch::new(end));
+    }
+    /// A new temporary file, already unlinked so that it goes away with the process however it ends
+    /// (elsewhere than on Unix there is no archive).
+    fn create() -> Option<File> {
+        if !cfg!(unix) {
+            return None;
+        }
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("everystate-{}-{}.archive", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).ok()?;
+        std::fs::remove_file(&path).ok()?;
+        Some(f)
+    }
+    /// The serialized form of state `i`, which it holds; None if the file cannot be read.
+    pub fn get(&self, i: usize) -> Option<Vec<u8>> {
+        let open = self.open.as_ref()?;
+        if i >= open.base {
+            return Some(open.get(i - open.base).to_vec());
+        }
+        let k = self.index.partition_point(|b| b.0 <= i).checked_sub(1)?;
+        let (base, at) = self.index[k];
+        let n = self.index.get(k + 1).map_or(open.base, |b| b.0) - base;
+        let j = i - base;
+        let f = self.file.as_ref()?;
+        let mut ends = [0u8; 8];
+        f.seek_read_exact(at + 4 + 4 * j as u64, &mut ends).ok()?;
+        let lo = u32::from_le_bytes(ends[..4].try_into().unwrap()) as u64;
+        let hi = u32::from_le_bytes(ends[4..].try_into().unwrap()) as u64;
+        let mut buf = vec![0u8; (hi - lo) as usize];
+        f.seek_read_exact(at + 4 + 4 * (n as u64 + 1) + lo, &mut buf).ok()?;
+        Some(buf)
+    }
+    /// Bytes written to its file.
+    pub fn written(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Positional reads and writes of a file (the archive's single thread is the only one using it).
+trait SeekIo {
+    fn seek_write_all(&self, at: u64, b: &[u8]) -> std::io::Result<()>;
+    fn seek_read_exact(&self, at: u64, b: &mut [u8]) -> std::io::Result<()>;
+}
+impl SeekIo for File {
+    fn seek_write_all(&self, at: u64, b: &[u8]) -> std::io::Result<()> {
+        let mut f = self;
+        f.seek(SeekFrom::Start(at))?;
+        f.write_all(b)
+    }
+    fn seek_read_exact(&self, at: u64, b: &mut [u8]) -> std::io::Result<()> {
+        let mut f = self;
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(b)
     }
 }

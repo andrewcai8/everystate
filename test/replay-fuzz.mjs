@@ -22,7 +22,9 @@
 // The whole output (verdict, counts, every trace state and action, what PrintT printed, the files the
 // specification wrote, exit status), apart from times and the worker count, must be the one 0.4.1 prints
 // with one worker, in every mode of test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3
-// workers on every level, and 3 workers with every state spilled. Every output must also be coherent
+// workers on every level, 3 workers with every state spilled, and the last two with no archive
+// (EVERYSTATE_ARCHIVE_MB=0), where a behaviour of dropped states is printed by a new search with one
+// worker. Every output must also be coherent
 // (`incoherent`): no line twice or out of order, no pass after a violation, the counts after the start of
 // the temporal checking those of the line before it.
 //
@@ -35,15 +37,15 @@
 //   both sides of a difference on membership, which 0.4.1 did not once it had the elements).
 // A specification whose output under 0.4.1 is not the same twice is counted apart, not compared. Where the
 // output is not 0.4.1's at one worker by design, it is counted apart when it is what the design says:
-// - a behaviour of dropped states, or found with workers, after the search ran a command or wrote a file:
+// - with no archive, a behaviour of dropped states after the search ran a command or wrote a file:
 //   0.4.1's verdict, counts and files without the behaviour (and without what an ALIAS printed or ran),
 //   with a line on standard error;
 // - with workers (0.4.1's own workers differ from its one worker: each thread caches a definition when it
-//   first evaluates it, and its own steps), what the search printed is the search's own, as 0.4.1's
-//   workers print it: a pass as 0.4.1 with 3 workers prints it; a violation with the report one worker
-//   prints, when the new search with one worker finds the same violation with the same counts at the same
-//   point of the output; otherwise the search's verdict and counts without the behaviour, as 0.4.1 with 3
-//   workers prints them, with a line on standard error.
+//   first evaluates it, and its own steps), the whole output as 0.4.1 with 3 workers prints it, since a
+//   behaviour is printed from the states the search found; with no archive, where every state was
+//   dropped, a violation with the report one worker prints, when the new search with one worker finds the
+//   same violation with the same counts at the same point of the output, otherwise the search's verdict
+//   and counts without the behaviour, as 0.4.1 with 3 workers prints them, with a line on standard error.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,11 +59,14 @@ const BIN = path.resolve(opt('--bin', path.resolve(here, '../target/release/ever
 const N = Number(opt('--n', 1000)), SEED = Number(opt('--seed', 1)), FROM = Number(opt('--from', 0)), JOBS = Number(opt('--jobs', Math.max(1, os.cpus().length >> 1)));
 const TIMEOUT = Number(opt('--timeout', 20)) * 1000;
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
+const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
 const MODES = [
   ['1 worker', [], {}],
   ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
   ['3 workers', ['-workers', '3'], par],
   ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
+  ['-frontier-mb 0 with no archive', ['-frontier-mb', '0'], noArchive],
+  ['3 workers -frontier-mb 0 with no archive', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
 ];
 const TLC = opt('--tlc', '');
 
@@ -484,7 +489,7 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0 }, outcomes = {}, diffs = [];
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0 }, outcomes = {}, diffs = [];
 // Why an output cannot be a run's: a line twice or out of order, or a verdict after another.
 export function incoherent(out) {
   const lines = out.split('\n'), why = [];
@@ -566,28 +571,29 @@ async function one(i) {
   if (bad.length) {
     const again = await run(BASE, dir, name, s.flags, {});
     if (again.out !== want.out) { tally.unstable++; return; }
-    // the search ran a command or wrote a file, so a behaviour of dropped states or found with workers is
-    // not printed: 0.4.1's verdict, counts and files, each effect once, with a line on standard error
+    // with no archive, the search ran a command or wrote a file, so a behaviour of dropped states is not
+    // printed: 0.4.1's verdict, counts and files, each effect once, with a line on standard error
     const unrepeatable = /the behavior is not printed: the search ran a command, wrote a file or read the clock/;
-    if (bad.every(([, out]) => unrepeatable.test(out) && bare(out) === bare(want.out))) return done('effects', 'EFFECTS-ONCE-NO-BEHAVIOUR');
-    // With workers, what the search printed is its own, as 0.4.1's workers print it (each thread has its
-    // own caches, and so do 0.4.1's): a pass as 0.4.1 with 3 workers prints it; a violation with the report
-    // one worker prints; or, where the new search with one worker finds another result, the search's own
-    // verdict and counts without the behaviour, with a line on standard error. Up to six tries of 0.4.1
-    // with 3 workers.
+    if (bad.every(([label, out]) => label.endsWith('no archive') && unrepeatable.test(out) && bare(out) === bare(want.out))) return done('effects', 'EFFECTS-ONCE-NO-BEHAVIOUR');
+    // With workers, the whole output as 0.4.1 with 3 workers prints it (each thread has its own caches, and
+    // so do 0.4.1's). With no archive and every state dropped, a violation's report is one worker's, or,
+    // where the new search with one worker finds another result, the search's own verdict and counts
+    // without the behaviour, with a line on standard error. Up to six tries of 0.4.1 with 3 workers.
     if (bad.every(([label]) => label.startsWith('3 workers'))) {
       const seen = [];
       const own = /the behavior is not printed: a new search with one worker does not find the same violation/;
-      const as = out => own.test(out) ? [want.out, ...seen].some(w => !passes(w) && bare(w) === bare(out))
+      const oneWorker = out => own.test(out) ? [want.out, ...seen].some(w => !passes(w) && bare(w) === bare(out))
         : (passes(out) && seen.includes(out)) || (!passes(out) && reportPart(out) === reportPart(want.out) && [want.out, ...seen].some(w => searchPart(w) === searchPart(out)));
-      for (let k = 0; k < 6 && !bad.every(([, out]) => as(out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
-      if (bad.every(([, out]) => as(out))) {
+      const as = (label, out) => seen.includes(out) || (label.endsWith('no archive') && oneWorker(out));
+      for (let k = 0; k < 6 && !bad.every(([label, out]) => as(label, out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+      if (bad.every(([label, out]) => as(label, out))) {
         fs.writeFileSync(path.join(dir, 'base-3-workers.out'), seen.join('----\n'));
         if (bad.some(([, out]) => own.test(out))) {
           const t = TLC ? kind(await tlc(dir, name, s.flags)) : 'not run';
           return done('workersOwn', `THE-SEARCH-VERDICT-WITHOUT-BEHAVIOUR (with one worker: ${v}; with workers: ${verdict(bad.find(([, out]) => own.test(out))[1])}; TLC: ${t})`);
         }
-        if (bad.some(([, out]) => !passes(out))) return done('workersPrints', 'AS-ONE-WORKER-AFTER-THE-SEARCH-PRINTS');
+        if (bad.some(([, out]) => !passes(out) && !seen.includes(out))) return done('workersPrints', 'AS-ONE-WORKER-AFTER-THE-SEARCH-PRINTS');
+        if (bad.some(([, out]) => !passes(out))) return done('workersAs', 'VIOLATION-AS-0.4.1-WITH-WORKERS');
         return done('workers', 'AS-0.4.1-WITH-WORKERS');
       }
       // a definition holding a set filter that reads the level: each thread caches it when it first
@@ -643,7 +649,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where the search ran a command or wrote a file and a behaviour of dropped states or found with workers is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across an interval and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across an interval and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);

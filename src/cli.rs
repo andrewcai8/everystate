@@ -335,7 +335,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the verdict and counts are the same\n                      as with 1, and what the search prints up to a violation is its own; the\n                      violation is reported as 1 worker reports it if a search with 1 worker finds\n                      the same one, else without the counterexample (TLC's workers vary too)\n  -frontier-mb N      memory for the states still to be expanded before they go to temporary files\n                      (default: a quarter of the available memory); a counterexample whose states\n                      were dropped is printed by a new search with 1 worker that keeps them all\n  -fp N, -lncheck S, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the verdict and counts are the same\n                      as with 1; the counterexample is the one the workers found, as with TLC and\n                      everystate 0.4.1 (their workers can find another one from one run to the next)\n  -frontier-mb N      memory for the states still to be expanded before they go to temporary files\n                      (default: a quarter of the available memory); the states expanded go to a\n                      temporary file, from which a counterexample is printed\n  -fp N, -lncheck S, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// The number of cores, which is what `-workers auto` means.
 fn cores() -> usize {
@@ -500,10 +500,11 @@ fn this_program() -> std::io::Result<std::path::PathBuf> {
 }
 
 /// Prints the report of a violation from a new run of this program, when the first search dropped
-/// states on the way to it or found it with workers: the same specification with one worker that keeps
-/// every state as a value, from the start, as everystate 0.4.1 did. A new process's caches start empty
-/// and fill as the first search's did, so what it prints is what one worker prints. The new run replaces
-/// this process (exec), so nothing of the first search's memory stays beside it, and runs under
+/// states on the way to it that the archive does not hold (`Checker::release`): the same specification
+/// with one worker that keeps every state as a value, from the start, as everystate 0.4.1 did. A new
+/// process's caches start empty and fill as the first search's did, so what it prints is what one worker
+/// prints. The new run replaces this process (exec), so nothing of the first search's memory stays
+/// beside it, and runs under
 /// `exact_report`, which prints `fallback` (this search's report without the behaviour, and `code`)
 /// unless the new run printed its report for the same result. Returns only if the new run could not be
 /// started, and why.
@@ -1002,9 +1003,10 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
         out.print(&trailer(e.nonce, Ok(code)));
         return code;
     }
-    // A behaviour some of whose states were dropped, or that workers found, is printed from a new search,
-    // which prints what one worker prints.
-    if res.trace_dropped || (res.trace.is_some() && checker.searched_in_parallel()) {
+    // A behaviour is printed from the states the search found (held, or read back from the archive), as
+    // 0.4.1 printed it with as many workers. Only one some of whose states were dropped is printed from a
+    // new search, which prints what one worker prints.
+    if res.trace_dropped {
         let held = res.trace.is_some();
         let why = if crate::intern::unrepeatable() {
             "the search ran a command, wrote a file or read the clock, which a second search would do again".to_string()

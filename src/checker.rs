@@ -370,6 +370,13 @@ pub struct Checker<'a> {
     /// about what a state held as a value costs, in bytes
     #[cfg(not(target_arch = "wasm32"))]
     value_bytes: usize,
+    /// Every state found, serialized, on disk once the states stop being all kept (see `release`): a
+    /// behaviour to a state no longer held is printed from it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) archive: crate::queue::Archive,
+    /// a buffer for serializing a state
+    #[cfg(not(target_arch = "wasm32"))]
+    ser_buf: Vec<u8>,
     /// Successors are kept as rows of a reusable buffer and a state is allocated only when its fingerprint
     /// is new. Possible when nothing but the fingerprint set looks at a generated state: no CONSTRAINT,
     /// ACTION_CONSTRAINT, VIEW, SYMMETRY, action property or recorded graph. EVERYSTATE_ENGINE=classic
@@ -493,6 +500,10 @@ impl<'a> Checker<'a> {
             serialize: false,
             #[cfg(not(target_arch = "wasm32"))]
             value_bytes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            archive: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ser_buf: Vec::new(),
             #[cfg(feature = "memstats")]
             mem_base: 0,
         }
@@ -673,13 +684,6 @@ impl<'a> Checker<'a> {
     pub(crate) fn full_fingerprint(&self, s: &StateRef) -> R<u64> {
         Ok(fp_finish(s.with(|vals| fp_sum(&vals[..self.nvars]))?))
     }
-    /// Whether workers searched some of the states (`-workers N`).
-    pub fn searched_in_parallel(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.par.as_ref().is_some_and(|p| p.used());
-        #[cfg(target_arch = "wasm32")]
-        false
-    }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
     pub(crate) fn is_flat(&self) -> bool {
@@ -788,21 +792,42 @@ impl<'a> Checker<'a> {
         Some(Outdegree { min: at(0), avg, p95: at(p), max: at(n - 1) })
     }
 
-    /// The shortest behaviour to state `id`: the states along its parent links, as the search found them.
-    /// None when one of them is no longer held (`trace_lost` says so).
+    /// The shortest behaviour to state `id`: the states along its parent links, as the search found them
+    /// (held, or read back from the archive). None when one of them is no longer held and not in the
+    /// archive (`trace_lost` says so).
     pub fn trace_to(&self, id: usize) -> Option<Vec<TraceStep>> {
         let mut ids = vec![];
         let mut i = id as u32;
         while i != NO_PARENT {
-            if (i as usize) < self.base {
-                self.trace_lost.set(true);
-                return None;
-            }
             ids.push(i as usize);
             i = self.parent[i as usize];
         }
         ids.reverse();
-        Some(ids.into_iter().map(|i| TraceStep { state: self.state_at(i), action: usize::try_from(self.act[i]).ok(), id: i as i64 }).collect())
+        let mut steps = Vec::with_capacity(ids.len());
+        for i in ids {
+            let state = if i >= self.base {
+                self.state_at(i)
+            } else {
+                match self.archived(i) {
+                    Some(s) => s,
+                    None => {
+                        self.trace_lost.set(true);
+                        return None;
+                    }
+                }
+            };
+            steps.push(TraceStep { state, action: usize::try_from(self.act[i]).ok(), id: i as i64 });
+        }
+        Some(steps)
+    }
+    /// State `i`, no longer held, read back from the archive.
+    fn archived(&self, i: usize) -> Option<StateRef> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.archive.holds(i) {
+            return self.archive.get(i).map(|b| self.queue.decode(&b, self.nvars));
+        }
+        let _ = i;
+        None
     }
 
     /// Whether initial state `s` is in the model: the constraints, at level 1. The level stays 1, at which
@@ -840,38 +865,63 @@ impl<'a> Checker<'a> {
 
     /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
     /// would take more than the queue's memory budget as values. What a value costs is estimated from the
-    /// serialized size of one state in 1024.
+    /// serialized size of one state in 1024. The state also goes to the archive, while it takes states.
     fn hold(&mut self, t: &StateRef) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = self.count();
-            if self.serialize || id % 1024 == 0 {
-                let mut buf = vec![];
-                if crate::par::ser_state(t, self.nvars, &mut buf) {
+            let archive = self.archive.on();
+            if self.serialize || archive || id % 1024 == 0 {
+                let mut buf = std::mem::take(&mut self.ser_buf);
+                buf.clear();
+                let ok = crate::par::ser_state(t, self.nvars, &mut buf);
+                if archive {
+                    if ok {
+                        self.archive.push(id, &buf);
+                    } else {
+                        self.archive.give_up();
+                    }
+                }
+                if ok {
                     if self.serialize {
                         self.queue.push(id, &buf);
                         self.states.push_back(self.empty.clone());
+                        self.ser_buf = buf;
                         return;
                     }
-                    let one = 48 + 16 * self.nvars + buf.len();
-                    self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
-                    self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
+                    if id % 1024 == 0 {
+                        let one = 48 + 16 * self.nvars + buf.len();
+                        self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
+                        self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
+                    }
                 }
+                self.ser_buf = buf;
             }
         }
         self.states.push_back(t.clone());
     }
+    /// Holds a new state the workers found, in serialized form, and archives it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_serialized(&mut self, id: usize, bytes: &[u8]) {
+        self.queue.push(id, bytes);
+        self.archive.push(id, bytes);
+    }
 
     /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
     /// search turns out to depend on the order of exploration, every state from here on is kept. Until the
-    /// states found take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too:
-    /// a violation among them is printed from them, with no new search (`cli::exact_run`).
+    /// states found take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too.
+    /// From then on every state found is also archived, serialized, on disk (`queue::Archive`), so that a
+    /// behaviour to any state is printed from the states the search found, with no new search; only when
+    /// the archive gives up (past its budget, or a state it cannot serialize) does a behaviour to a dropped
+    /// state need one (`cli::exact_run`).
     pub(crate) fn release(&mut self) {
         if self.keep {
             return;
         }
         if crate::intern::order_dependent() {
             self.keep = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.archive.freeze();
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -881,6 +931,22 @@ impl<'a> Checker<'a> {
                 return;
             }
             self.cheap = false;
+            // nothing was dropped yet: every state found so far goes to the archive, in order
+            debug_assert_eq!(self.base, 0);
+            if self.base == 0 && self.archive.start() {
+                for i in 0..self.count() {
+                    if !self.archive.on() {
+                        break;
+                    }
+                    let s = &self.states[i];
+                    if Rc::ptr_eq(s, &self.empty) {
+                        let b = self.queue.bytes_of(i);
+                        self.archive.push(i, &b);
+                    } else {
+                        self.archive.push_state(i, s, self.nvars);
+                    }
+                }
+            }
         }
         while self.base < self.head {
             self.states.pop_front();

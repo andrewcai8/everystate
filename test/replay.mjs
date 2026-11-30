@@ -1,10 +1,14 @@
 // Traces of states that are no longer held, against everystate 0.4.1, which held every state: for each
 // case in test/replay/ the whole output (verdict, counts, every trace state and action, exit status) must
-// be the one 0.4.1 printed with one worker, in <Case>.out, apart from times, the worker count and the
-// clock. Each case runs with one worker, with every state serialized and spilled (-frontier-mb 0), with 3
-// workers on every level, and with 3 workers and every state spilled. A behaviour some of whose states
-// were dropped, or that workers found, is printed from a new search with one worker (`cli::exact_run`),
-// so with workers too it is what 0.4.1 printed with one worker.
+// be the one 0.4.1 printed, in <Case>.out (one worker), apart from times, the worker count and the clock.
+// Each case runs with one worker, with every state serialized and spilled (-frontier-mb 0), with 3 workers
+// on every level, with 3 workers and every state spilled, and the last two again with no archive
+// (EVERYSTATE_ARCHIVE_MB=0). A behaviour is printed from the states the search found, held or read back
+// from the archive, so it is what 0.4.1 printed with as many workers: with one worker <Case>.out, with 3
+// <Case>.3w.out where 0.4.1's workers print otherwise than its one worker. With no archive, a behaviour
+// some of whose states were dropped is printed from a new search with one worker (`cli::exact_run`), so it
+// is what 0.4.1 printed with one worker, or the verdict without the behaviour where that new search cannot
+// run or finds another result.
 //
 // What a case leaves in side.log or side.csv (a command it ran, a line it wrote) is part of its output. A
 // case with a <Case>.limit file runs, on Linux, with that many KB of address space: what 0.4.1 never
@@ -12,13 +16,16 @@
 // 0.4.1 never walks through must not be walked through. A case with a <Case>.env file (JSON) runs with
 // that environment. A case with a <Case>.mutate file (JSON: {"after": text, "write": {file: text},
 // "remove": [file]}) has its files changed once its output holds that text, as an editor would change them
-// while the search runs. A case with a <Case>.flags file runs with those flags too. Where this branch prints otherwise than 0.4.1 by design, which the module says,
-// a case is compared with <Case>.<mode>.out in that mode (1w, mb0, 3w, 3w-mb0), else with
-// <Case>.dropped.out in the modes that drop every state, else with <Case>.new.out.
+// while the search runs. A case with a <Case>.flags file runs with those flags too. Where this branch prints
+// otherwise than 0.4.1 by design, which the module says, a case is compared with <Case>.<mode>.out in that
+// mode (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch), else with <Case>.dropped.out in the modes with no
+// archive (which drop every state), else with <Case>.new.out. An expected output may list the outputs any
+// of which is right, one after the other with a line `----or----` between them: 0.4.1's workers can print
+// another behaviour from one run to the next (each thread has its own step cache).
 //
 // usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
-//   --update --mode M --ext E writes <Case>.E from a run in mode M (1w, mb0, 3w, 3w-mb0) instead.
+//   --update --mode M --ext E writes <Case>.E from a run in mode M instead.
 //   --case runs (or writes) only the cases named.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,11 +39,14 @@ const update = args.includes('--update');
 const cases = path.join(here, 'replay');
 const only = args.flatMap((a, i) => (a === '--case' ? [args[i + 1]] : []));
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
+const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
 const runs = [
   ['1 worker', '1w', [], {}],
   ['-frontier-mb 0', 'mb0', ['-frontier-mb', '0'], {}],
   ['3 workers', '3w', ['-workers', '3'], par],
   ['3 workers -frontier-mb 0', '3w-mb0', ['-workers', '3', '-frontier-mb', '0'], par],
+  ['-frontier-mb 0 with no archive', 'mb0-noarch', ['-frontier-mb', '0'], noArchive],
+  ['3 workers -frontier-mb 0 with no archive', '3w-mb0-noarch', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
 ];
 // the case's own directory, so that a module it instantiates and the file it reads are found (copied
 // again before each run, since a case may change its files)
@@ -86,10 +96,11 @@ for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f =
     continue;
   }
   // where this branch prints otherwise than 0.4.1 by design, the case says why and <Case>.<mode>.out,
-  // <Case>.dropped.out (the modes that drop every state, -frontier-mb 0) or <Case>.new.out has it
-  const want = (slug, flags) => own(name, `${slug}.out`) ?? ((flags.includes('-frontier-mb') && own(name, 'dropped.out')) || own(name, 'new.out') || own(name, 'out'));
+  // <Case>.dropped.out (the modes with no archive, which drop every state) or <Case>.new.out has it; with
+  // workers, <Case>.3w.out has what 0.4.1 prints with 3 workers where that is not what it prints with one
+  const want = slug => own(name, `${slug}.out`) ?? ((slug.endsWith('-noarch') && own(name, 'dropped.out')) || (slug.startsWith('3w') && !slug.endsWith('-noarch') && own(name, '3w.out')) || own(name, 'new.out') || own(name, 'out'));
   const bad = [];
-  for (const [what, slug, flags, env] of runs) if ((await run(name, flags, env)) !== want(slug, flags)) bad.push(what);
+  for (const [what, slug, flags, env] of runs) if (!want(slug).split(/^----or----\n/m).includes(await run(name, flags, env))) bad.push(what);
   if (bad.length) failed++;
   console.log(`${bad.length ? 'FAIL' : 'ok  '} ${name}${bad.length ? ': output differs from 0.4.1 with ' + bad.join(', ') : ''}`);
 }
