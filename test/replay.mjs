@@ -18,10 +18,15 @@
 // "remove": [file]}) has its files changed once its output holds that text, as an editor would change them
 // while the search runs. A case with a <Case>.flags file runs with those flags too. Where this branch prints
 // otherwise than 0.4.1 by design, which the module says, a case is compared with <Case>.<mode>.out in that
-// mode (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch), else with <Case>.dropped.out in the modes with no
-// archive (which drop every state), else with <Case>.new.out. An expected output may list the outputs any
-// of which is right, one after the other with a line `----or----` between them: 0.4.1's workers can print
-// another behaviour from one run to the next (each thread has its own step cache).
+// mode (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch, and -notrace after one of the first four), else
+// with <Case>.dropped.out in the modes with no archive (which drop every state), else with <Case>.new.out.
+// An expected output may list the outputs any of which is right, one after the other with a line
+// `----or----` between them: 0.4.1's workers can print another behaviour from one run to the next (each
+// thread has its own step cache).
+//
+// The first four modes run again with -no-trace, whose output must be the one expected in that mode less
+// the behaviour's lines (`noTrace`), with nothing on standard error; a case whose behaviour has effects of
+// its own (an ALIAS that runs a command) has the output it expects in <Case>.notrace.out.
 //
 // usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
@@ -47,7 +52,19 @@ const runs = [
   ['3 workers -frontier-mb 0', '3w-mb0', ['-workers', '3', '-frontier-mb', '0'], par],
   ['-frontier-mb 0 with no archive', 'mb0-noarch', ['-frontier-mb', '0'], noArchive],
   ['3 workers -frontier-mb 0 with no archive', '3w-mb0-noarch', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
+  ['1 worker -no-trace', '1w-notrace', ['-no-trace'], {}],
+  ['-frontier-mb 0 -no-trace', 'mb0-notrace', ['-no-trace', '-frontier-mb', '0'], {}],
+  ['3 workers -no-trace', '3w-notrace', ['-no-trace', '-workers', '3'], par],
+  ['3 workers -frontier-mb 0 -no-trace', '3w-mb0-notrace', ['-no-trace', '-workers', '3', '-frontier-mb', '0'], par],
 ];
+// -no-trace: an output less its behaviour, from `The behavior up to this point is:` or a temporal
+// property's counter-example to the end of its last state, `trace` and `loopTo` in -json, and the line
+// saying why a behaviour is not printed
+const noTrace = s => s
+  .replace(/^Error: The behavior up to this point is:\n[\s\S]*?(?=^\d+ states generated|^Error: The error occurred when TLC|^Finished in)/m, '')
+  .replace(/^Error: The following behavior constitutes a counter-example:\n\n[\s\S]*?(?=^Finished checking temporal properties)/m, '')
+  .replace(/^everystate: the behavior is not printed: .*\n/m, '')
+  .replace(/,"loopTo":-?\d+/, '').replace(/,"trace":\[.*\]\}$/m, '}');
 // the case's own directory, so that a module it instantiates and the file it reads are found (copied
 // again before each run, since a case may change its files)
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-test-'));
@@ -98,7 +115,9 @@ for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f =
   // where this branch prints otherwise than 0.4.1 by design, the case says why and <Case>.<mode>.out,
   // <Case>.dropped.out (the modes with no archive, which drop every state) or <Case>.new.out has it; with
   // workers, <Case>.3w.out has what 0.4.1 prints with 3 workers where that is not what it prints with one
-  const want = slug => own(name, `${slug}.out`) ?? ((slug.endsWith('-noarch') && own(name, 'dropped.out')) || (slug.startsWith('3w') && !slug.endsWith('-noarch') && own(name, '3w.out')) || own(name, 'new.out') || own(name, 'out'));
+  const plain = slug => own(name, `${slug}.out`) ?? ((slug.endsWith('-noarch') && own(name, 'dropped.out')) || (slug.startsWith('3w') && !slug.endsWith('-noarch') && own(name, '3w.out')) || own(name, 'new.out') || own(name, 'out'));
+  const want = slug => !slug.endsWith('-notrace') ? plain(slug)
+    : own(name, `${slug}.out`) ?? own(name, 'notrace.out') ?? plain(slug.slice(0, -'-notrace'.length)).split(/^----or----\n/m).map(noTrace).join('----or----\n');
   const bad = [];
   for (const [what, slug, flags, env] of runs) if (!want(slug).split(/^----or----\n/m).includes(await run(name, flags, env))) bad.push(what);
   if (bad.length) failed++;

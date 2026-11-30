@@ -294,6 +294,14 @@ another result, or runs out of memory or time (it is stopped at nine tenths of t
 printed without the counterexample and a line on standard error says why. The WebAssembly build
 keeps every state. See [MEMORY.md](MEMORY.md).
 
+`-no-trace` prints a violation's verdict and counts without the behaviour that leads to it: the
+output is the one without `-no-trace` less the behaviour's lines (`The behavior up to this point is:`
+or the counter-example of a temporal property, and the states after it; in `-json`, `trace` and
+`loopTo`), with nothing on standard error. An initial state that violates an invariant or a property
+is still printed, as part of the verdict. With it no state is archived and no new run is started, so
+a violation costs only the search: for a run that only needs to know that a model violates its
+properties, such as a mutant's.
+
 ## Not supported
 
 Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs

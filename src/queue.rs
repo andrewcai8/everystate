@@ -9,11 +9,13 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// `-frontier-mb N`: the memory budget of the serialized states in bytes (usize::MAX = not set).
 pub static BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// `-no-trace`: no behaviour is printed, so no state is archived to print one.
+pub static NO_TRACE: AtomicBool = AtomicBool::new(false);
 /// A budget no search reaches: every state is held as a value (see `cli::exact_run`).
 pub const UNLIMITED: usize = usize::MAX - 1;
 
@@ -318,9 +320,12 @@ impl Queue {
     }
 }
 
-/// The most bytes the archive writes: `EVERYSTATE_ARCHIVE_MB` (0: no archive), else a quarter of the
-/// memory available.
+/// The most bytes the archive writes: none with `-no-trace`, else `EVERYSTATE_ARCHIVE_MB` (0: no
+/// archive), else a quarter of the memory available.
 fn archive_budget() -> u64 {
+    if NO_TRACE.load(Ordering::Relaxed) {
+        return 0;
+    }
     match std::env::var("EVERYSTATE_ARCHIVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(mb) => mb.saturating_mul(1 << 20),
         // the states, serialized, take a tenth or less of what the new search that the archive saves
