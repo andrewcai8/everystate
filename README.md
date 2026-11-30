@@ -270,7 +270,15 @@ everystate [options] SPEC[.tla]
   -dump dot,actionlabels FILE   write the state graph
   -workers N|auto  search with N threads
   -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
+  -no-trace        a violation's verdict and counts, without its behaviour
 ```
+
+`-no-trace` prints a violation's verdict and counts without the behaviour that leads to it: the
+output is the one without `-no-trace` less the behaviour's lines (`The behavior up to this point is:`
+or the counter-example of a temporal property, and the states after it; in `-json`, `trace` and
+`loopTo`), with nothing on standard error, and nothing of the specification is evaluated to print one
+(an ALIAS). An initial state that violates an invariant or a property is still printed, as part of the
+verdict. For a run that only needs to know that a model violates its properties, such as a mutant's.
 
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
 151 config error.
