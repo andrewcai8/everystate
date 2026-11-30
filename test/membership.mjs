@@ -3,7 +3,8 @@
 // functions, sequences, SUBSET, intervals, filters, differences, intersections, unions and UNION of
 // them), written inline, held in a state, and held in one of 1101 initial states so that the search
 // writes it to disk and reads it back. Each cell must give TLC's verdict, which test/membership.tsv
-// records (TRUE, FALSE, or ERR when TLC fails), held cells also with every state spilled (-frontier-mb 0).
+// records (TRUE, FALSE, or ERR when TLC fails), held cells also with 3 workers, which serialize the states
+// and read them back.
 // A cell whose `expect` column differs from its `tlc` column is a known difference, and its note says why.
 //
 // usage: node test/membership.mjs [--bin path/to/everystate] [--jobs N] [--only regex]
@@ -71,14 +72,16 @@ for (const [sn, st, held] of SETS) for (const [vn, vt] of VALUES) for (const mod
   cells.push({ id, st, vt, mode });
 }
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'membership-test-'));
-function run(cell, k, flags) {
+// with workers, a state held in one of 1101 initial states is serialized and read back by a worker
+const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
+function run(cell, k, flags, env = {}) {
   const mod = `M${k}`, d = path.join(dir, mod);
   fs.mkdirSync(d, { recursive: true });
   const s = spec(cell.st, cell.vt, cell.mode, mod);
   fs.writeFileSync(path.join(d, `${mod}.tla`), s.tla);
   fs.writeFileSync(path.join(d, `${mod}.cfg`), s.cfg);
   return new Promise(resolve => {
-    const p = spawn(bin, [...flags, '-config', `${mod}.cfg`, `${mod}.tla`], { cwd: d, env: { ...process.env, TMPDIR: d } });
+    const p = spawn(bin, [...flags, '-config', `${mod}.cfg`, `${mod}.tla`], { cwd: d, env: { ...process.env, ...env, TMPDIR: d } });
     let out = '';
     p.stdout.on('data', x => { out += x; });
     p.stderr.on('data', x => { out += x; });
@@ -92,7 +95,7 @@ await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < cells.length) {
     const k = next++, c = cells[k], want = recorded.get(c.id).expect;
     const got = [await run(c, k, [])];
-    if (c.mode !== 'inline') got.push(await run(c, k, ['-frontier-mb', '0']));
+    if (c.mode !== 'inline') got.push(await run(c, k, ['-workers', '3'], par));
     if (got.some(g => g !== want)) failed.push(`${c.id}: ${c.vt} \\in ${c.st} (${c.mode}) gives ${got.join(' / ')}, TLC ${recorded.get(c.id).tlc}${want !== recorded.get(c.id).tlc ? `, expected ${want}` : ''}`);
   }
 }));
