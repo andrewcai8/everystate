@@ -508,6 +508,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
         let nvars = c.model.vars.len();
         let budget = c.queue.budget();
+        if n.saturating_mul(48 + 16 * nvars) > budget {
+            return; // they cannot fit: the loop below would give up, after allocating `all`
+        }
         let mut used = 0usize;
         let mut all: Vec<StateRef> = Vec::with_capacity(n);
         let mut parent_bytes: Option<(usize, Vec<u8>)> = None;
