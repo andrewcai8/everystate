@@ -899,6 +899,8 @@ impl Drop for Engine {
 }
 
 // ---------- the main thread ----------
+/// The workers are handed at least this many bytes of a level at a time (see `Par::slice`).
+const SLICE: usize = 1 << 20;
 /// The parallel side of a `Checker`. The states the workers find are held in `Checker::queue`.
 pub struct Par {
     cfg: ParConfig,
@@ -1110,27 +1112,37 @@ impl Par {
         p
     }
 
-    /// The states from `a` on, up to `b`, as one batch in memory: a batch of the queue (read back from
-    /// disk when it went there), or the states found by the sequential search serialized now. None when
-    /// one of them cannot be serialized.
+    /// The states from `a` on, up to `b`, as one batch in memory: batches of the queue (read back from disk
+    /// when they went there), or the states found by the sequential search serialized now, at least
+    /// `SLICE` bytes of them unless the level ends first, so that every worker gets states however small
+    /// the queue's batches are (`-frontier-mb 0` makes them 4 KB). None when one of them cannot be
+    /// serialized.
     fn slice(ck: &mut Checker, a: usize, b: usize) -> Option<(Arc<Batch>, usize, usize)> {
-        if Rc::ptr_eq(&ck.states[a - ck.base], &ck.empty) {
-            return Some(ck.queue.slice(a, b));
-        }
         let nvars = ck.model.vars.len();
-        let mut f = Batch::new(a);
+        let want = ck.queue.chunk().max(SLICE);
+        let mut f: Option<Batch> = None;
         let mut i = a;
-        while i < b && f.bytes.len() < ck.queue.chunk() {
-            let s = &ck.states[i - ck.base];
-            if Rc::ptr_eq(s, &ck.empty) {
-                break;
+        while i < b && f.as_ref().map_or(0, |f| f.bytes.len()) < want {
+            if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) {
+                let (q, lo, hi) = ck.queue.slice(i, b);
+                if f.is_none() && (q.offs[hi] - q.offs[lo] >= want || i + (hi - lo) >= b) {
+                    return Some((q, lo, hi));
+                }
+                let f = f.get_or_insert_with(|| Batch::new(a));
+                for j in lo..hi {
+                    f.push(q.get(j));
+                }
+                i += hi - lo;
+            } else {
+                let f = f.get_or_insert_with(|| Batch::new(a));
+                if !ser_state(&ck.states[i - ck.base], nvars, &mut f.bytes) {
+                    return None;
+                }
+                f.offs.push(f.bytes.len());
+                i += 1;
             }
-            if !ser_state(s, nvars, &mut f.bytes) {
-                return None;
-            }
-            f.offs.push(f.bytes.len());
-            i += 1;
         }
+        let f = f.unwrap_or_else(|| Batch::new(a));
         let n = f.len();
         Some((Arc::new(f), 0, n))
     }
