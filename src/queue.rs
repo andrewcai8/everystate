@@ -107,6 +107,8 @@ pub struct Queue {
     read_back: RefCell<Option<(usize, Vec<u8>)>>,
     /// the last state read with `get`
     last: std::cell::Cell<usize>,
+    /// the last spilled batch read back whole by `bytes_of` (its first id and bytes)
+    taken_back: RefCell<Option<(usize, Vec<u8>)>>,
     /// bytes written to disk so far
     pub spilled: u64,
 }
@@ -120,14 +122,14 @@ impl Default for Queue {
 impl Queue {
     pub fn new() -> Queue {
         let budget = budget();
-        Queue { batches: VecDeque::new(), open: Batch::new(0), mem: 0, budget, chunk: (budget / 16).clamp(4 << 10, 16 << 20), segs: vec![], de: RefCell::default(), read_back: RefCell::default(), last: std::cell::Cell::new(usize::MAX), spilled: 0 }
+        Queue { batches: VecDeque::new(), open: Batch::new(0), mem: 0, budget, chunk: (budget / 16).clamp(4 << 10, 16 << 20), segs: vec![], de: RefCell::default(), read_back: RefCell::default(), last: std::cell::Cell::new(usize::MAX), taken_back: RefCell::default(), spilled: 0 }
     }
 
     /// A state from its serialized form.
     pub fn decode(&self, bytes: &[u8], nvars: usize) -> StateRef {
         self.de.borrow_mut().state(bytes, nvars)
     }
-    /// A state from its encoding as a successor of `prev` (`Archive::push_delta`).
+    /// A state from its encoding as a successor of `prev` (`Archive::push_shared`).
     pub fn decode_delta(&self, bytes: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
         self.de.borrow_mut().state_delta(bytes, prev, nvars)
     }
@@ -265,7 +267,8 @@ impl Queue {
         }
     }
 
-    /// The serialized form of state `i`, which must be held.
+    /// The serialized form of state `i`, which must be held. The states are taken in order (as the
+    /// search releases them to the archive), so a spilled batch is read back once.
     pub fn bytes_of(&self, i: usize) -> Vec<u8> {
         if self.open.len() > 0 && i >= self.open.base {
             return self.open.get(i - self.open.base).to_vec();
@@ -274,7 +277,13 @@ impl Queue {
         let j = i - b.base;
         match b.disk {
             None => b.get(j).to_vec(),
-            Some(at) => self.read(at, b.offs[j], b.offs[j + 1]),
+            Some(at) => {
+                let mut rb = self.taken_back.borrow_mut();
+                if rb.as_ref().is_none_or(|(base, _)| *base != b.base) {
+                    *rb = Some((b.base, self.read(at, 0, b.size())));
+                }
+                rb.as_ref().unwrap().1[b.offs[j]..b.offs[j + 1]].to_vec()
+            }
         }
     }
 
@@ -282,8 +291,10 @@ impl Queue {
     pub fn release(&mut self, base: usize) {
         while self.batches.front().is_some_and(|b| b.end() <= base) {
             let b = self.batches.pop_front().unwrap();
-            if self.read_back.get_mut().as_ref().is_some_and(|(rb, _)| *rb == b.base) {
-                *self.read_back.get_mut() = None;
+            for back in [self.read_back.get_mut(), self.taken_back.get_mut()] {
+                if back.as_ref().is_some_and(|(rb, _)| *rb == b.base) {
+                    *back = None;
+                }
             }
             match b.disk {
                 None => self.mem -= b.size(),
@@ -317,7 +328,7 @@ fn archive_budget() -> u64 {
 const ARCHIVE_CHUNK: usize = 1 << 20;
 /// The first byte of an archived state: its whole encoding follows (`par::ser_state`) ...
 pub const FULL: u8 = 0;
-/// ... or only the variables it does not share with its parent (`Archive::push_delta`).
+/// ... or only the variables it does not share with its parent (`Archive::push_shared`).
 pub const DELTA: u8 = 1;
 
 /// Every state found from id 0 on, serialized, in a temporary file, so that a behaviour to a state the
@@ -411,30 +422,21 @@ impl Archive {
             self.flush();
         }
     }
-    /// Adds state `id`, the next one, a successor of `parent`: only the variables it does not share with
-    /// `parent` (by identity, as the search left them untouched) are serialized; gives up if one cannot be.
-    pub fn push_delta(&mut self, id: usize, t: &StateRef, parent: &StateRef, nvars: usize) {
+    /// Adds state `id`, the next one, a successor of the state before it on its behaviour: `shared` has bit
+    /// k set when variable k is its parent's (by identity: the step left it untouched, `par::same_rc`), and
+    /// only the other variables are serialized; gives up if one cannot be.
+    pub fn push_shared(&mut self, id: usize, t: &StateRef, shared: u64, nvars: usize) {
         if self.frozen {
             return;
         }
         let Some(open) = &mut self.open else { return };
         debug_assert_eq!(open.end(), id, "the archive takes the states in order");
         open.bytes.push(DELTA);
-        let at = open.bytes.len();
-        open.bytes.resize(at + nvars.div_ceil(8), 0);
+        for byte in 0..nvars.div_ceil(8) {
+            open.bytes.push((shared >> (8 * byte)) as u8);
+        }
         let tmp = &mut self.tmp;
-        let ok = t.with(|tv| {
-            parent.with(|pv| {
-                for k in 0..nvars {
-                    if crate::par::same_rc(&tv[k], &pv[k]) {
-                        open.bytes[at + k / 8] |= 1 << (k % 8);
-                    } else if !crate::par::ser_var(&tv[k], &mut open.bytes, tmp) {
-                        return false;
-                    }
-                }
-                true
-            })
-        });
+        let ok = t.with(|tv| (0..nvars).all(|k| shared >> k & 1 == 1 || crate::par::ser_var(&tv[k], &mut open.bytes, tmp)));
         if !ok {
             return self.give_up();
         }

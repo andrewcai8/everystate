@@ -404,6 +404,10 @@ pub struct Checker<'a> {
     /// a buffer for serializing a state
     #[cfg(not(target_arch = "wasm32"))]
     ser_buf: Vec<u8>,
+    /// For each state held, the variables it shares with its parent (bit k: variable k is the parent's,
+    /// by identity), or `WHOLE`: what the archive needs of it, which it takes when the state is released.
+    #[cfg(not(target_arch = "wasm32"))]
+    shared: VecDeque<u64>,
     /// Successors are kept as rows of a reusable buffer and a state is allocated only when its fingerprint
     /// is new. Possible when nothing but the fingerprint set looks at a generated state: no CONSTRAINT,
     /// ACTION_CONSTRAINT, VIEW, SYMMETRY, action property or recorded graph. EVERYSTATE_ENGINE=classic
@@ -417,6 +421,11 @@ pub struct Checker<'a> {
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
+
+/// A held state is archived whole (`Checker::shared`): it has no parent, it is held serialized, or the
+/// model has more variables than a mask has bits.
+#[cfg(not(target_arch = "wasm32"))]
+const WHOLE: u64 = u64::MAX;
 
 /// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
 /// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
@@ -531,6 +540,8 @@ impl<'a> Checker<'a> {
             archive: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ser_buf: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared: VecDeque::new(),
             #[cfg(feature = "memstats")]
             mem_base: 0,
         }
@@ -897,8 +908,8 @@ impl<'a> Checker<'a> {
 
     /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
     /// would take more than the queue's memory budget as values. What a value costs is estimated from the
-    /// serialized size of one state in 1024. The state also goes to the archive, while it takes states:
-    /// as the variables it does not share with its parent, when it has one.
+    /// serialized size of one state in 1024. Which variables it shares with its parent is noted for the
+    /// archive (`shared`).
     fn hold(&mut self, t: &StateRef, parent: Option<&StateRef>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -906,47 +917,46 @@ impl<'a> Checker<'a> {
             if self.serialize || id % 1024 == 0 {
                 let mut buf = std::mem::take(&mut self.ser_buf);
                 buf.clear();
-                let ok = crate::par::ser_state(t, self.nvars, &mut buf);
-                if ok && self.serialize {
-                    self.archive.push(id, &buf);
-                    self.queue.push(id, &buf);
-                    self.states.push_back(self.empty.clone());
-                    self.ser_buf = buf;
-                    return;
-                }
-                if !ok && self.archive.on() {
-                    self.archive.give_up();
-                }
-                if ok {
+                if crate::par::ser_state(t, self.nvars, &mut buf) {
+                    if self.serialize {
+                        self.queue.push(id, &buf);
+                        self.states.push_back(self.empty.clone());
+                        self.shared.push_back(WHOLE);
+                        self.ser_buf = buf;
+                        return;
+                    }
                     let one = 48 + 16 * self.nvars + buf.len();
                     self.value_bytes = if self.value_bytes == 0 { one } else { (self.value_bytes * 7 + one) / 8 };
                     self.serialize = self.states.len().saturating_mul(self.value_bytes) > self.queue.budget();
                 }
                 self.ser_buf = buf;
             }
-            if self.archive.on() {
-                match parent {
-                    Some(p) => self.archive.push_delta(id, t, p, self.nvars),
-                    None => self.archive.push_state(id, t, self.nvars),
+            let shared = match parent {
+                Some(p) if self.nvars < 64 => {
+                    t.with(|tv| p.with(|pv| (0..self.nvars).filter(|&k| crate::par::same_rc(&tv[k], &pv[k])).fold(0u64, |m, k| m | 1 << k)))
                 }
-            }
+                _ => WHOLE,
+            };
+            self.shared.push_back(shared);
         }
         self.states.push_back(t.clone());
     }
-    /// Holds a new state the workers found, in serialized form, and archives it.
+    /// Holds a new state the workers found, in serialized form.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn hold_serialized(&mut self, id: usize, bytes: &[u8]) {
         self.queue.push(id, bytes);
-        self.archive.push(id, bytes);
+        self.states.push_back(self.empty.clone());
+        self.shared.push_back(WHOLE);
     }
 
     /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
     /// search turns out to depend on the order of exploration, every state from here on is kept. Until the
     /// states found take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too.
-    /// From then on every state found is also archived, serialized, on disk (`queue::Archive`), so that a
-    /// behaviour to any state is printed from the states the search found, with no new search; only when
-    /// the archive gives up (past its budget, or a state it cannot serialize) does a behaviour to a dropped
-    /// state need one (`cli::exact_run`).
+    /// From then on a state is archived, serialized, on disk (`queue::Archive`) as it is forgotten (only
+    /// the variables it does not share with its parent, when it has one), so that a behaviour to any state
+    /// is printed from the states the search found, with no new search; the states found but never
+    /// expanded are never archived. Only when the archive gives up (past its budget, or a state it cannot
+    /// serialize) does a behaviour to a forgotten state need a new search (`cli::exact_run`).
     pub(crate) fn release(&mut self) {
         if self.keep {
             return;
@@ -964,28 +974,28 @@ impl<'a> Checker<'a> {
                 return;
             }
             self.cheap = false;
-            // nothing was dropped yet: every state found so far goes to the archive, in order
+            // nothing was forgotten yet: the archive takes every state from 0 on as it is forgotten
             debug_assert_eq!(self.base, 0);
-            if self.base == 0 && self.archive.start() {
-                for i in 0..self.count() {
-                    if !self.archive.on() {
-                        break;
-                    }
-                    let s = &self.states[i];
-                    let p = self.parent[i];
-                    if Rc::ptr_eq(s, &self.empty) {
-                        let b = self.queue.bytes_of(i);
-                        self.archive.push(i, &b);
-                    } else if p != NO_PARENT && !Rc::ptr_eq(&self.states[p as usize], &self.empty) {
-                        self.archive.push_delta(i, s, &self.states[p as usize], self.nvars);
-                    } else {
-                        self.archive.push_state(i, s, self.nvars);
-                    }
-                }
+            if self.base == 0 {
+                self.archive.start();
             }
         }
         while self.base < self.head {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.archive.on() {
+                let (i, s) = (self.base, &self.states[0]);
+                match self.shared.front().copied().unwrap_or(WHOLE) {
+                    _ if Rc::ptr_eq(s, &self.empty) => {
+                        let b = self.queue.bytes_of(i);
+                        self.archive.push(i, &b);
+                    }
+                    WHOLE => self.archive.push_state(i, s, self.nvars),
+                    shared => self.archive.push_shared(i, s, shared, self.nvars),
+                }
+            }
             self.states.pop_front();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.shared.pop_front();
             self.base += 1;
         }
         #[cfg(not(target_arch = "wasm32"))]

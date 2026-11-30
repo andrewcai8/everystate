@@ -492,7 +492,7 @@ impl De {
         debug_assert_eq!(pos, b.len());
         StateData::new(vals)
     }
-    /// A state from its encoding as a successor of `prev` (`queue::Archive::push_delta`): a bitmap of the
+    /// A state from its encoding as a successor of `prev` (`queue::Archive::push_shared`): a bitmap of the
     /// variables that are `prev`'s, which it shares, then the others in `state`'s encoding.
     pub fn state_delta(&mut self, b: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
         let mut pos = nvars.div_ceil(8);
@@ -1105,7 +1105,6 @@ impl Par {
                 let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
                     ck.note_level(1);
-                    ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
                     ck.act.push(-1);
                     ck.inits.push(nid);
@@ -1214,7 +1213,6 @@ impl Par {
                             match ck.fps.put(e.fp, nid) {
                                 None => {
                                     ck.note_level(lvl + 1);
-                                    ck.states.push_back(ck.empty.clone());
                                     ck.parent.push(sid as u32);
                                     ck.act.push(e.act as i32);
                                     if record {
