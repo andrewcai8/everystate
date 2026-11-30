@@ -1,0 +1,731 @@
+#!/usr/bin/env node
+// Differential fuzzing of traces of states that are no longer held, against everystate 0.4.1, which held
+// every state. Each random specification is aimed at what a trace of dropped states can get wrong:
+// - (round 3) a VIEW or SYMMETRY that leaves variables out, lazy sets (SUBSET, \X, [D -> R], record sets,
+//   intervals, filters, unions and differences of them) shared through a LET or a definition across
+//   successors and also written as their elements, so that equal values are represented differently;
+//   ToString and PrintT on them, which print the representation; action properties, invariants and guards
+//   that enumerate them, which fill the caches a value carries; TLCGet and TLCSet, and
+//   TLCSet("exit", TRUE) on a branch that only a wrong state takes;
+// - (round 4) a set filter definition, or a function of one, whose predicate reads TLCGet("level"),
+//   tested for membership at one level and enumerated at another (`levelDef`); z' = y where y is an
+//   interval in one initial state and its elements in another, then ToString(z), with up to 1100 initial
+//   states so that the step cache warms (`stepCache`); intersections, differences and unions of lazy sets
+//   held in a state and tested for membership with values of another type, past the 1024 states at which
+//   the sequential search starts spilling (`lazyOps`).
+// - (round 5) effects (`effects`): an ALIAS that prints and runs a command, a command or a file write in
+//   a constant (CONSTANT C <- Op), in the set an action is split over, in the symmetry set, in an ASSUME,
+//   in a temporal property or the set it quantifies over, or in a step; what they leave in side.log and
+//   side.csv is part of the output. Workers and one worker that disagree (`disagree`): a set filter
+//   reading the level in a definition the initial predicate uses, and z' = y across an interval and its
+//   elements under a temporal property, so that each thread's caches decide what the search finds.
+// - (speed 1) a successor fingerprinted ahead of its turn (`prefetch`): one that ends the search or reads
+//   a count, the level or a register, followed by successors whose filters have effects, read the level
+//   or the counts, fail or enumerate a large set.
+// The whole output (verdict, counts, every trace state and action, what PrintT printed, the files the
+// specification wrote, exit status), apart from times and the worker count, must be the one 0.4.1 prints
+// with one worker, in every mode of test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3
+// workers on every level, 3 workers with every state spilled, and the last two with no archive
+// (EVERYSTATE_ARCHIVE_MB=0), where a behaviour of dropped states is printed by a new search with one
+// worker. Every output must also be coherent
+// (`incoherent`): no line twice or out of order, no pass after a violation, the counts after the start of
+// the temporal checking those of the line before it.
+//
+// usage: node test/replay-fuzz.mjs --base <0.4.1 binary> [--bin <binary>] [--n 1000] [--seed 1]
+//          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print] [--tlc <command>]
+//   specification I of seed S is F<S * 1000003 + I>; --from starts at I (to run one again: --n 1)
+//   --print writes the specification of seed --seed (an index of 0) and stops.
+//   --tlc runs TLC (a command that takes TLC's arguments) on a specification whose output is the same in
+//   every mode but not 0.4.1's: it is counted apart when its verdict is TLC's and not 0.4.1's (TLC tests
+//   both sides of a difference on membership, which 0.4.1 did not once it had the elements).
+// A specification whose output under 0.4.1 is not the same twice is counted apart, not compared. Where the
+// output is not 0.4.1's at one worker by design, it is counted apart when it is what the design says:
+// - with no archive, a behaviour of dropped states after the search ran a command or wrote a file:
+//   0.4.1's verdict, counts and files without the behaviour (and without what an ALIAS printed or ran),
+//   with a line on standard error;
+// - with workers (0.4.1's own workers differ from its one worker: each thread caches a definition when it
+//   first evaluates it, and its own steps), the whole output as 0.4.1 with 3 workers prints it, since a
+//   behaviour is printed from the states the search found; with no archive, where every state was
+//   dropped, a violation with the report one worker prints, when the new search with one worker finds the
+//   same violation with the same counts at the same point of the output, otherwise the search's verdict
+//   and counts without the behaviour, as 0.4.1 with 3 workers prints them, with a line on standard error.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+const args = process.argv.slice(2);
+const opt = (n, d) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : d; };
+const here = import.meta.dirname;
+const BASE = opt('--base') && path.resolve(opt('--base'));
+const BIN = path.resolve(opt('--bin', path.resolve(here, '../target/release/everystate')));
+const N = Number(opt('--n', 1000)), SEED = Number(opt('--seed', 1)), FROM = Number(opt('--from', 0)), JOBS = Number(opt('--jobs', Math.max(1, os.cpus().length >> 1)));
+const TIMEOUT = Number(opt('--timeout', 20)) * 1000;
+const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
+const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
+const MODES = [
+  ['1 worker', [], {}],
+  ['-frontier-mb 0', ['-frontier-mb', '0'], {}],
+  ['3 workers', ['-workers', '3'], par],
+  ['3 workers -frontier-mb 0', ['-workers', '3', '-frontier-mb', '0'], par],
+  ['-frontier-mb 0 with no archive', ['-frontier-mb', '0'], noArchive],
+  ['3 workers -frontier-mb 0 with no archive', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
+];
+const TLC = opt('--tlc', '');
+
+function rng(seed) { // mulberry32
+  let a = seed >>> 0;
+  const next = () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const int = n => Math.floor(next() * n);
+  return { int, pick: xs => xs[int(xs.length)], chance: p => next() < p, shuffle: xs => { const a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = int(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; } };
+}
+
+// ---- values, to write a lazy set out as its elements ----
+// A number or a string, or { k: 's' | 't' | 'r' | 'f', ... }: a set (elements sorted by key, no
+// duplicates), a tuple, a record, a function.
+const key = v => JSON.stringify(v);
+const mkset = es => { const m = new Map(es.map(e => [key(e), e])); return { k: 's', e: [...m.keys()].sort().map(k => m.get(k)) }; };
+const range = (lo, hi) => Array.from({ length: Math.max(0, hi - lo + 1) }, (_, i) => lo + i);
+const subsets = es => es.reduce((acc, e) => acc.concat(acc.map(s => [...s, e])), [[]]).map(mkset);
+const fcns = (dom, rng) => dom.reduce((acc, d) => acc.flatMap(f => rng.map(v => [...f, [d, v]])), [[]]).map(ps => ({ k: 'f', e: ps }));
+function tla(v) {
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (v.k === 's') return `{${v.e.map(tla).join(', ')}}`;
+  if (v.k === 't') return `<<${v.e.map(tla).join(', ')}>>`;
+  if (v.k === 'r') return `[${v.e.map(([n, x]) => `${n} |-> ${tla(x)}`).join(', ')}]`;
+  return v.e.length ? `(${v.e.map(([d, x]) => `${tla(d)} :> ${tla(x)}`).join(' @@ ')})` : '<<>>';
+}
+
+// ---- the specification ----
+// x drives the behaviour and is always in the view; y holds the sets; z marks the successors whose sets
+// are enumerated (by the action property, the invariant or a guard); w, when there is one, is a second
+// payload the view also leaves out.
+function specViews(r, name) {
+  // Half the specifications have the shape a wrong or lost trace needs (nothing else enumerates the set
+  // the successors share, nothing order-dependent keeps every state, the successor that enumerates it
+  // comes first); the other half are drawn freely.
+  const focus = r.chance(0.5);
+  const sym = r.chance(0.15);
+  // the base of a lazy set, sometimes depending on the state (then a LET over it is not a constant): its
+  // text and its elements at a value of x (null: not written out)
+  const base = () => sym
+    ? r.pick([['P', null], ['{CHOOSE p \\in P : TRUE}', null], ['(P \\cup {})', null]])
+    : r.pick([['{0, 1}', () => [0, 1]], ['{1, 2}', () => [1, 2]], ['{x % 3, 1}', x => [...new Set([x % 3, 1])].sort()], ['(0..1)', () => [0, 1]],
+      ['{"a", "b"}', () => ['a', 'b']], ['{}', () => []], ['{x % 4}', x => [x % 4]], ['(1..(x % 3 + 1))', x => range(1, x % 3 + 1)]]);
+  const preds = [['Cardinality(e) > 0', e => e.e.length > 0], ['TRUE', () => true], ['TLCGet("level") > 1', null], ['e # {}', e => e.e.length > 0], ['Cardinality(e) # 1', e => e.e.length !== 1]];
+  // a set as a lazy value: { t: its text, v: x => its elements, or null }
+  const lazy = () => {
+    const [b, bv] = base();
+    const of = f => x => { if (!bv) return null; const v = f(bv(x), x); return v && v.e.length <= 64 ? v : null; };
+    const [pt, pf] = r.pick(preds);
+    const lo = r.int(3), hi = 1 + r.int(4), k = r.int(3);
+    return r.pick([
+      { t: `SUBSET ${b}`, v: of(e => mkset(subsets(e))) },
+      { t: `SUBSET ${b}`, v: of(e => mkset(subsets(e))) },
+      { t: `(${b}) \\X {0, 1}`, v: of(e => mkset(e.flatMap(a => [0, 1].map(c => ({ k: 't', e: [a, c] }))))) },
+      { t: `[${b} -> {0, 1}]`, v: of(e => mkset(fcns(e, [0, 1]))) },
+      { t: `[f : ${b}, g : {0, 1}]`, v: of(e => mkset(e.flatMap(a => [0, 1].map(c => ({ k: 'r', e: [['f', a], ['g', c]] }))))) },
+      sym ? { t: `SUBSET ${b}`, v: () => null } : { t: `${lo}..${hi}`, v: () => mkset(range(lo, hi)) },
+      sym ? { t: `[${b} -> {0, 1}]`, v: () => null } : { t: `x..x + ${k}`, v: x => mkset(range(x, x + k)) },
+      { t: `{e \\in SUBSET ${b} : ${pt}}`, v: pf ? of(e => mkset(subsets(e).filter(pf))) : () => null },
+      { t: `{e \\in [${b} -> {0, 1}] : ${r.pick(['TRUE', 'TLCGet("level") > 1'])}}`, v: () => null },
+      { t: `(SUBSET ${b}) \\cup {{}}`, v: of(e => mkset(subsets(e))) },
+      { t: `(SUBSET ${b}) \\ {{}}`, v: of(e => mkset(subsets(e).filter(s => s.e.length))) },
+      { t: `UNION {SUBSET ${b}, {{}}}`, v: of(e => mkset(subsets(e))) },
+      { t: `SUBSET SUBSET ${b}`, v: of(e => e.length <= 2 ? mkset(subsets(subsets(e))) : null) },
+    ]);
+  };
+  // the same set written another way: its elements most often (no evaluation touches the lazy set then)
+  const written = (s, v) => {
+    const other = r.pick([`{v : v \\in ${s}}`, `{v \\in ${s} : TRUE}`, `${s} \\cap ${s}`, s]);
+    return v && r.chance(focus ? 0.9 : 0.75) ? tla(v) : other;
+  };
+  const nv = r.chance(0.3) ? 4 : 3;
+  const vars = nv === 4 ? ['x', 'y', 'z', 'w'] : ['x', 'y', 'z'];
+  const vt = `<<${vars.join(', ')}>>`;
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, Sequences, TLC'];
+  if (sym) L.push('CONSTANT P');
+  L.push(`VARIABLES ${vars.join(', ')}`);
+  // definitions shared by every successor (a top-level constant is evaluated once per thread)
+  const defs = [];
+  const nd = r.int(3);
+  for (let i = 0; i < nd; i++) {
+    const d = lazy();
+    defs.push({ t: `D${i}`, v: () => d.v(0) });
+    L.push(`D${i} == ${d.t.replaceAll(/\bx\b/g, '0')}`);
+  }
+  const anySet = () => (defs.length && r.chance(0.4)) ? r.pick(defs) : lazy();
+  const width = r.chance(0.1) ? 1100 : r.pick([0, 0, 1, 3, 20, 200]);
+  const warm = defs.length && r.chance(0.3) ? ` /\\ Cardinality(${r.pick(defs).t}) >= 0` : '';
+  const initW = nv === 4 ? ` /\\ w = ${r.chance(0.5) ? '{}' : anySet().t}` : '';
+  L.push(`Init == x \\in 0..${width} /\\ y = ${r.chance(0.8) ? '{}' : anySet().t} /\\ z = 0${initW}${warm}`);
+  // the branch: from x = width, successors with the same view and the set shared, or written out
+  const B = width;
+  let s0 = anySet();
+  // (a filter makes the state be kept; an interval is told from its elements by the fingerprint too)
+  for (let i = 0; focus && i < 8 && /\{e \\in|\.\./.test(s0.t); i++) s0 = anySet();
+  const s0v = s0.v(B);
+  const shared = r.chance(0.7);
+  const keepW = nv === 4 ? (r.chance(0.5) ? ' /\\ w\' = w' : ` /\\ w' = ${r.pick(['s', '{}', written('s', s0v)])}`) : '';
+  // the order that hid a wrong state before: a successor that enumerates the set, one that holds it, one
+  // that holds its elements
+  const first = [
+    `(x' = ${B} /\\ z' = 1 /\\ y' = s${keepW})`,
+    `(x' = ${B + 1} /\\ z' = 0 /\\ y' = s${keepW})`,
+    `(x' = ${B + 1} /\\ z' = 0 /\\ y' = ${written('s', s0v)}${keepW})`,
+  ];
+  const more = [];
+  if (r.chance(0.3)) more.push(`(x' = ${B + 1} /\\ z' = 1 /\\ y' = s${keepW})`);
+  if (r.chance(0.2)) more.push(`(x' = ${B + 1} /\\ z' = 0 /\\ y' = ${lazy().t}${keepW})`);
+  if (r.chance(0.2)) more.push(`(x' = ${B + 1} /\\ z' = 0 /\\ y' = ${written('s', s0v)}${keepW})`);
+  const succ = focus || r.chance(0.5) ? [...first, ...r.shuffle(more)] : r.shuffle([...first, ...more]);
+  const s0t = s0.t;
+  const guard = r.pick(focus ? ['', ' /\\ PrintT(<<"branch", s>>)', ' /\\ TLCGet("level") >= 0'] : ['', '', ' /\\ \\E e \\in s : TRUE', ' /\\ Cardinality(s) >= 0', ' /\\ PrintT(<<"branch", s>>)', ' /\\ TLCGet("level") >= 0']);
+  const branch = shared
+    ? [`  \\/ /\\ x = ${B}`, `     /\\ LET s == ${s0t}`, `        IN /\\ TRUE${guard}`, `           /\\ \\/ ${succ.join('\n              \\/ ')}`]
+    : [`  \\/ /\\ x = ${B}${guard.replaceAll(/\bs\b/g, `(${s0t})`)}`, `     /\\ \\/ ${succ.map(t => t.replaceAll(/\bs\b/g, `(${s0t})`)).join('\n        \\/ ')}`];
+  const steps = [...branch];
+  // the other initial states go nowhere (they stutter, or end in states of their own)
+  if (width > 0) steps.push(`  \\/ /\\ x < ${B} /\\ x' = ${r.pick(['x', `x + ${B + 1000}`, `${B + 1000}`])} /\\ y' = ${r.chance(0.8) ? '{}' : 'y'} /\\ z' = ${r.chance(0.7) ? '0' : '1'}${nv === 4 ? " /\\ w' = w" : ''}`);
+  if (width > 0) steps.push(`  \\/ /\\ x > ${B + 999} /\\ x' = x /\\ y' = y /\\ z' = z${nv === 4 ? " /\\ w' = w" : ''}`);
+  // then a chain that reads how y is represented, to a violation (or not)
+  const len = 1 + r.int(3);
+  let at = B + 1;
+  for (let k = 0; k < len; k++) {
+    const look = r.pick([
+      '', '',
+      ` /\\ ToString(y) = ToString(${r.chance(0.5) ? s0t.replaceAll(/\bx\b/g, String(B)) : 'y'})`,
+      ` /\\ PrintT(<<"at", x, y>>)`,
+      ` /\\ (IF ToString(y) = ToString(${s0t.replaceAll(/\bx\b/g, String(B))}) THEN TRUE ELSE TLCSet("exit", TRUE))`,
+      ` /\\ (\\A e \\in y : TRUE)`,
+      focus ? '' : ` /\\ TLCSet(1, x)`,
+      ` /\\ (IF ToString(y) # ToString(${s0t.replaceAll(/\bx\b/g, String(B))}) THEN TLCSet(2, 1) ELSE TRUE)`,
+    ]);
+    const ny = r.pick(['y', 'y', '{}', lazy().t.replaceAll(/\bx\b/g, String(at))]);
+    const nw = nv === 4 ? ` /\\ w' = ${r.pick(['w', '{}'])}` : '';
+    if (look.includes('y') && ny !== 'y' && r.chance(0.3)) {
+      // a second branch: whether the next step can be taken depends on the representation
+      steps.push(`  \\/ /\\ x = ${at}${look} /\\ x' = ${at + 1} /\\ y' = ${ny} /\\ z' = 0${nw}`);
+      steps.push(`  \\/ /\\ x = ${at} /\\ x' = ${at + 50} /\\ y' = {} /\\ z' = 0${nw}`);
+    } else {
+      steps.push(`  \\/ /\\ x = ${at}${look} /\\ x' = ${at + 1} /\\ y' = ${ny} /\\ z' = 0${nw}`);
+    }
+    at++;
+  }
+  const end = at;
+  const stutterEnd = r.chance(0.8);
+  if (stutterEnd) steps.push(`  \\/ /\\ x \\in {${end}, ${end + 49}} /\\ UNCHANGED ${vt}`);
+  L.push('Next ==', ...steps);
+  // the view leaves y (and w) out, or keeps a part of them
+  const view = r.pick(focus ? ['x', '<<x, z>>'] : ['x', 'x', '<<x, z>>', '<<x, Cardinality(y) > 1>>', '<<x, y>>']);
+  L.push(`View == ${view}`);
+  const props = [];
+  if (focus || r.chance(0.6)) props.push(['ActProp', `[][z' = 1 => \\E a \\in y' : TRUE]_${vt}`]);
+  if (r.chance(0.15)) props.push(['ActPrint', `[][z' = 1 => PrintT(<<"act", y'>>)]_${vt}`]);
+  if (!focus && r.chance(0.1)) props.push(['ActReg', `[][TLCSet(3, x)]_${vt}`]);
+  for (const [n, d] of props) L.push(`${n} == ${d}`);
+  const inv = [`x # ${r.chance(0.8) ? end : end + 5}`];
+  if (r.chance(0.5)) inv.push(r.pick(['z = 1 => \\A a \\in y : TRUE', 'z = 1 => Cardinality(y) >= 0', `z = 1 => \\E a \\in ${defs.length ? r.pick(defs).t : 'SUBSET {1}'} : TRUE`]));
+  if (r.chance(0.1)) inv.push('PrintT(<<"inv", x, y>>)');
+  if (!focus && r.chance(0.05)) inv.push('TLCSet(4, x)');
+  if (r.chance(0.05)) inv.push(`x # ${B + 1} \\/ TLCGet("level") < 100`);
+  L.push(`Inv == ${inv.map(i => `(${i})`).join(' /\\ ')}`);
+  if (r.chance(0.15)) L.push(`Alias == [x |-> x, y |-> y, shown |-> ToString(y)${r.chance(0.3) ? ', lvl |-> TLCGet("level")' : ''}]`);
+  if (sym) L.push('Perms == Permutations(P)');
+  L.push('====');
+  const cfg = [];
+  if (sym) cfg.push('CONSTANT P = {p1, p2}');
+  cfg.push('INIT Init', 'NEXT Next');
+  if (!sym || r.chance(0.6)) cfg.push('VIEW View');
+  if (sym) cfg.push('SYMMETRY Perms');
+  for (const [n] of props) cfg.push(`PROPERTY ${n}`);
+  cfg.push('INVARIANT Inv');
+  if (L.some(l => l.startsWith('Alias =='))) cfg.push('ALIAS Alias');
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: stutterEnd || r.chance(0.5) ? [] : ['-deadlock'] };
+}
+
+
+// ---- round 4 ----
+const BASES = [['{0, 1}', [0, 1]], ['{1, 2}', [1, 2]], ['(0..1)', [0, 1]], ['{}', []], ['{0}', [0]]];
+// x drives the behaviour; the other initial states (x in 1..width) go nowhere of interest
+function initStates(r) {
+  return r.pick([0, 0, 3, 20, 300, 1100]);
+}
+function finish(L, cfg, view, r) {
+  if (view) cfg.push('VIEW View');
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: r.chance(0.5) ? [] : ['-deadlock'] };
+}
+
+// A set filter whose predicate reads the level, in a definition or a function: one step asks whether a
+// set is in it, which does not enumerate it, another enumerates it, at another level.
+function specLevelDef(r, name) {
+  const [b] = r.pick(BASES);
+  const pred = `TLCGet("level") ${r.pick(['=', '>=', '<', '#'])} ${1 + r.int(3)}`;
+  const filter = `{e \\in SUBSET ${b} : ${pred}}`;
+  const asFcn = r.chance(0.3);
+  const D = asFcn ? 'F[0]' : 'D';
+  const width = initStates(r);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', 'VARIABLES x, y'];
+  L.push(asFcn ? `F[n \\in {0, 1}] == IF n = 0 THEN ${filter} ELSE F[0]` : `D == ${filter}`);
+  L.push(`Init == x \\in 0..${width} /\\ y = 0`);
+  const uses = [
+    `IF {} \\in ${D} THEN 1 ELSE 0`, `IF {0} \\in ${D} THEN 1 ELSE 0`, `IF ${r.pick(['{}', '{0}', '{1}'])} \\notin ${D} THEN 2 ELSE 3`,
+    `Cardinality(${D})`, `Cardinality(${D}) + 10`, `IF \\E e \\in ${D} : TRUE THEN 4 ELSE 5`, '0', 'y',
+  ];
+  const len = 2 + r.int(4);
+  const steps = [];
+  const start = width + 100;
+  steps.push(`  \\/ /\\ x = 0 /\\ x' = ${start} /\\ y' = ${r.pick(uses)}`);
+  if (width) steps.push(`  \\/ /\\ x \\in 1..${width} /\\ x' = ${r.pick(['x', `x + ${start + 1000}`])} /\\ y' = ${r.pick(['0', 'y'])}`);
+  for (let k = 0; k < len; k++) {
+    const look = r.pick(['', '', '', ` /\\ PrintT(<<"at", x, y>>)`, ` /\\ PrintT(ToString(${D}))`, ` /\\ ${D} # {}`, ` /\\ (IF y = 1 THEN TRUE ELSE TLCSet("exit", TRUE))`]);
+    if (r.chance(0.25)) {
+      // whether the step is taken depends on what an earlier step saw
+      steps.push(`  \\/ /\\ x = ${start + k} /\\ y ${r.pick(['=', '#'])} ${r.pick(['0', '1', '2'])}${look} /\\ x' = ${start + k + 1} /\\ y' = ${r.pick(uses)}`);
+      steps.push(`  \\/ /\\ x = ${start + k} /\\ x' = ${start + k + 50} /\\ y' = 7`);
+    } else {
+      steps.push(`  \\/ /\\ x = ${start + k}${look} /\\ x' = ${start + k + 1} /\\ y' = ${r.pick(uses)}`);
+    }
+  }
+  const end = start + len;
+  steps.push(`  \\/ /\\ x \\in {${end}, ${end + 49}} /\\ UNCHANGED <<x, y>>`);
+  if (width) steps.push(`  \\/ /\\ x > ${start + 999} /\\ UNCHANGED <<x, y>>`);
+  L.push('Next ==', ...steps);
+  const view = r.chance(0.3);
+  if (view) L.push('View == x');
+  const inv = [`x # ${r.chance(0.85) ? end : end + 3}`];
+  if (r.chance(0.3)) inv.push(`x = ${end - 1} => Cardinality(${D}) ${r.pick(['>=', '<'])} 0`);
+  if (r.chance(0.15)) inv.push(`x # ${start + 1} \\/ TLCGet("level") < 100`);
+  L.push(`Inv == ${inv.map(i => `(${i})`).join(' /\\ ')}`);
+  if (r.chance(0.1)) L.push(`Alias == [x |-> x, y |-> y, lvl |-> TLCGet("level")]`);
+  L.push('====');
+  const cfg = ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+  if (L.some(l => l.startsWith('Alias =='))) cfg.push('ALIAS Alias');
+  return finish(L, cfg, view, r);
+}
+
+// z' = y, where y is a lazy set in one initial state and its elements in another: the step cache finds
+// an entry by value, so the second can get the first's successor; ToString(z) then reads which.
+function specStepCache(r, name) {
+  const [t, elems] = r.pick([
+    ['1..3', '{1, 2, 3}'], ['0..1', '{0, 1}'], ['SUBSET {0, 1}', '{{}, {0}, {1}, {0, 1}}'], ['{0, 1} \\X {2}', '{<<0, 2>>, <<1, 2>>}'],
+    ['[a : {0, 1}]', '{[a |-> 0], [a |-> 1]}'], ['[{0} -> {1, 2}]', '{(0 :> 1), (0 :> 2)}'], ['2..2', '{2}'],
+  ]);
+  const width = r.pick([3, 100, 257, 260, 300, 600, 1100]);
+  const [i0, i1] = r.shuffle([0, 1]);
+  const flag = r.chance(0.5);
+  const none = flag ? '0' : r.chance(0.2) ? '0' : '{}';
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', `VARIABLES x, y, z${flag ? ', f' : ''}`];
+  const fv = flag ? ' /\\ f = 0' : '';
+  L.push('Init ==', `  /\\ x \\in 0..${width}`, `  /\\ y = IF x = ${i0} THEN ${t} ELSE IF x = ${i1} THEN ${elems} ELSE {x + 10}`, `  /\\ z = ${none}${fv}`);
+  const empty = flag ? 'f = 0' : `z = ${none}`;
+  const full = flag ? 'f = 1' : `z # ${none}`;
+  const keepF = (v) => flag ? ` /\\ f' = ${v}` : '';
+  const target = r.pick([i0, i1, 2]);
+  const str = x => JSON.stringify(x); // (a TLA+ string escapes a backslash as JSON does)
+  const look = r.pick([` /\\ ToString(z) = ${str(t)}`, ` /\\ ToString(z) = ${str(elems)}`, ` /\\ ToString(z) # ${str(t)}`, ` /\\ PrintT(z)`, '', ` /\\ \\A e \\in z : TRUE`, ` /\\ (IF ToString(z) = ${str(t)} THEN TRUE ELSE TLCSet("exit", TRUE))`]);
+  const steps = [
+    `  \\/ /\\ ${empty} /\\ z' = y /\\ x' = x /\\ y' = y${keepF(1)}`,
+    `  \\/ /\\ x = ${target} /\\ ${full}${look} /\\ x' = 1000 /\\ y' = ${r.pick(['{}', 'y'])} /\\ z' = ${r.pick(['z', none])}${keepF(1)}`,
+  ];
+  const len = 1 + r.int(3);
+  for (let k = 0; k < len; k++) steps.push(`  \\/ /\\ x = ${1000 + k} /\\ x' = ${1001 + k} /\\ y' = {} /\\ z' = ${r.pick(['z', none, '{9}'])}${keepF(1)}`);
+  steps.push(`  \\/ /\\ x # ${target} /\\ x < 1000 /\\ ${full} /\\ UNCHANGED <<x, y, z${flag ? ', f' : ''}>>`);
+  steps.push(`  \\/ /\\ x = ${1000 + len} /\\ UNCHANGED <<x, y, z${flag ? ', f' : ''}>>`);
+  L.push('Next ==', ...steps);
+  if (r.chance(0.2)) L.push(`ActProp == [][x' = 1000 => ToString(z) # "x"]_<<x, y, z${flag ? ', f' : ''}>>`);
+  L.push(`Inv == x # ${r.chance(0.85) ? 1000 + len : 999}`);
+  const view = r.chance(0.2);
+  if (view) L.push(`View == <<x, ${flag ? 'f' : 'Cardinality(y)'}>>`);
+  L.push('====');
+  const cfg = ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+  if (L.some(l => l.startsWith('ActProp =='))) cfg.push('PROPERTY ActProp');
+  return finish(L, cfg, view, r);
+}
+
+// An intersection, difference or union of lazy sets held in a state, tested for membership (with values
+// of other types too) after the state may have been spilled and read back, and enumerated or not before.
+function specLazyOps(r, name) {
+  const [b] = r.pick(BASES);
+  const side = () => r.pick([`SUBSET ${b}`, b, '1..2', '{}', `[${b} -> {0, 1}]`, `{e \\in SUBSET ${b} : Cardinality(e) # 1}`, `(${b} \\X {0})`, `SUBSET SUBSET ${b}`]);
+  const set = `(${side()}) ${r.pick(['\\cap', '\\cap', '\\', '\\', '\\cup'])} (${side()})`;
+  const width = r.pick([0, 3, 1100, 1100, 1500]);
+  const val = () => r.pick(['1', '{}', '{0}', '"a"', '<<0>>', '(0 :> 1)', '{{}}']);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', 'VARIABLES x, y'];
+  L.push(`Init == x \\in 0..${width} /\\ y = IF x = ${width} THEN ${set} ELSE {}`);
+  const tests = [`~(${val()} \\in y)`, `${val()} \\notin y`, `(${val()} \\in y \\/ TRUE)`, `y # {}`, `\\E e \\in y : TRUE`, `Cardinality(y) >= 0`, `ToString(y) # ""`];
+  const t1 = r.pick(tests);
+  const steps = [`  \\/ /\\ x = ${width} /\\ ${t1} /\\ x' = ${width + 1} /\\ y' = ${r.pick(['{}', 'y'])}`];
+  const len = r.int(3);
+  for (let k = 0; k < len; k++) steps.push(`  \\/ /\\ x = ${width + 1 + k} /\\ ${r.pick([...tests, 'TRUE'])} /\\ x' = ${width + 2 + k} /\\ y' = ${r.pick(['{}', 'y'])}`);
+  if (width) steps.push(`  \\/ /\\ x < ${width} /\\ UNCHANGED <<x, y>>`);
+  steps.push(`  \\/ /\\ x = ${width + 1 + len} /\\ UNCHANGED <<x, y>>`);
+  L.push('Next ==', ...steps);
+  const inv = [r.pick(['TRUE', `x = ${width} => Cardinality(y) >= 0`, `x = ${width} => \\A e \\in y : TRUE`, `x = ${width} => ${r.pick(tests)}`])];
+  if (r.chance(0.7)) inv.push(`x # ${width + 1 + len}`);
+  L.push(`Inv == ${inv.map(i => `(${i})`).join(' /\\ ')}`);
+  const view = r.chance(0.25);
+  if (view) L.push('View == x');
+  L.push('====');
+  return finish(L, ['INIT Init', 'NEXT Next', 'INVARIANT Inv'], view, r);
+}
+
+// ---- round 5 ----
+// Effects: what a second search would do again (`unrepeatable`), wherever the specification has them, and
+// an ALIAS that prints and runs a command, which only the report of a behaviour evaluates.
+const sh = tag => `IOExec(<<"sh", "-c", "echo ${tag} >> side.log">>).exitValue`;
+function specEffects(r, name) {
+  const width = r.pick([0, 3, 20, 1100]);
+  const end = width + 2 + r.int(4);
+  const where = r.shuffle(['const', 'split', 'sym', 'assume', 'live', 'bound', 'step', 'csv']).slice(0, r.int(3));
+  const alias = r.chance(0.6) ? r.pick(['print', 'run', 'both', 'csv']) : '';
+  const sym = where.includes('sym');
+  const vars = sym ? ['x', 'p'] : ['x'];
+  const vt = `<<${vars.join(', ')}>>`;
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, TLC, IOUtils, CSV'];
+  if (sym) L.push('CONSTANT P');
+  if (where.includes('const')) L.push('CONSTANT C', `MakeC == ${sh('const')}`);
+  L.push(`VARIABLES ${vars.join(', ')}`);
+  if (where.includes('assume')) L.push(`ASSUME ${sh('assume')} = 0`);
+  if (sym) L.push(`Perms == IF ${sh('sym')} = 0 THEN Permutations(P) ELSE {}`);
+  L.push(`Init == x \\in 0..${width}${sym ? ' /\\ p \\in P' : ''}`);
+  const c = where.includes('const') ? ' + C' : '';
+  const step = where.includes('step') ? ` /\\ (x = ${width + 1} => ${sh('step')} = 0)` : '';
+  const stutter = r.chance(0.7) ? `\n  \\/ x = ${end} /\\ UNCHANGED ${vt}` : '';
+  const move = `x < ${end} /\\ x' = x + 1${c}${sym ? " /\\ p' = p" : ''}${step}`;
+  L.push(where.includes('split') ? `Next == \\E i \\in {${sh('split')}} : (${move.replace("x + 1", "x + 1 + i")})${stutter}` : `Next ==\n  \\/ ${move}${stutter}`);
+  const fair = r.chance(0.5) ? ` /\\ WF_${vt}(Next)` : '';
+  L.push(`Spec == Init /\\ [][Next]_${vt}${fair}`);
+  const props = [];
+  if (where.includes('live')) props.push(['Live', `<>(x = ${r.pick([end, end + 7])} /\\ ${sh('live')} = ${r.pick([0, 9])})`]);
+  if (where.includes('csv')) props.push(['LiveCsv', `<>(x = ${end} /\\ CSVWrite("%s", <<x>>, "side.csv") /\\ x = ${r.pick([end, end + 7])})`]);
+  if (where.includes('bound')) props.push(['Bound', `\\E i \\in {${sh('bound')}} : <>(x = ${r.pick([end, end + 7])} + i)`]);
+  if (r.chance(0.2)) props.push(['LivePlain', `<>(x = ${r.pick([end, end + 7])})`]);
+  for (const [n, d] of props) L.push(`${n} == ${d}`);
+  L.push(`Inv == x # ${r.chance(0.6) ? end - r.int(2) : end + 5}`);
+  if (alias) {
+    const f = { print: 'p |-> PrintT(<<"alias", x>>)', run: `r |-> IF x = ${end - 1} THEN IOExec(<<"sh", "-c", "echo alias >> side.log">>).exitValue ELSE 0`,
+      both: `p |-> PrintT(<<"alias", x>>), r |-> IF x = ${end - 1} THEN IOExec(<<"sh", "-c", "echo alias >> side.log">>).exitValue ELSE 0`,
+      csv: 'w |-> CSVWrite("alias %s", <<x>>, "side.csv")' }[alias];
+    L.push(`Alias == [x |-> x, ${f}]`);
+  }
+  L.push('====');
+  const cfg = [];
+  if (sym) cfg.push('CONSTANT P = {p1, p2}', 'SYMMETRY Perms');
+  if (where.includes('const')) cfg.push('CONSTANT C <- MakeC');
+  cfg.push(props.length ? 'SPECIFICATION Spec' : r.pick(['SPECIFICATION Spec', 'INIT Init\nNEXT Next']));
+  for (const [n] of props) cfg.push(`PROPERTY ${n}`);
+  cfg.push('INVARIANT Inv');
+  if (alias) cfg.push('ALIAS Alias');
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: stutter || r.chance(0.5) ? [] : ['-deadlock'] };
+}
+
+// Workers and one worker that disagree: a definition holding a level-reading filter that the initial
+// predicate or an invariant uses (each thread evaluates it first at its own level), and z' = y across an
+// interval and its elements past the step cache's warm-up, under a temporal property or an invariant.
+function specDisagree(r, name) {
+  if (r.chance(0.5)) {
+    const width = r.pick([10, 20, 300]);
+    const lvl = r.pick(['= 0', '= 1', '>= 1', '< 2']);
+    const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', 'VARIABLES x, y',
+      `D == {e \\in SUBSET {0, 1} : TLCGet("level") ${lvl}}`,
+      `Init == x \\in 0..${width} /\\ y = IF x = 0 THEN Cardinality(D) ELSE 0`,
+      `Next == x < ${width + 10} /\\ x' = x + 1 /\\ y' = ${r.pick(['y', 'Cardinality(D)'])}`,
+      `Inv == (x = ${1 + r.int(width)} => Cardinality(D) ${r.pick(['= 0', '= 4', '>= 1'])}) /\\ (x # ${width + 5 + r.int(10)})`];
+    const live = r.chance(0.3);
+    if (live) L.push('Spec == Init /\\ [][Next]_<<x, y>>', `Live == <>(Cardinality(D) ${r.pick(['= 4', '= 0'])})`);
+    L.push('====');
+    const cfg = live ? ['SPECIFICATION Spec', 'INVARIANT Inv', 'PROPERTY Live'] : ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+    return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: r.chance(0.5) ? [] : ['-deadlock'] };
+  }
+  const [t, elems] = r.pick([['1..3', '{1, 2, 3}'], ['0..1', '{0, 1}'], ['SUBSET {0}', '{{}, {0}}']]);
+  const width = r.pick([300, 600, 1100]);
+  const str = x => JSON.stringify(x);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, TLC', 'VARIABLES x, y, z, f',
+    'Init ==', `  /\\ x \\in 0..${width}`, `  /\\ y = IF x = 0 THEN ${t} ELSE IF x = 1 THEN ${elems} ELSE {x + 10}`, '  /\\ z = {}', '  /\\ f = 0',
+    'Next ==', "  \\/ /\\ f = 0 /\\ z' = y /\\ x' = x /\\ y' = y /\\ f' = 1",
+    `  \\/ /\\ x = 1 /\\ f = 1 /\\ ToString(z) = ${str(elems)} /\\ x' = 1000 /\\ y' = y /\\ z' = z /\\ f' = 1`,
+    '  \\/ /\\ x = 1000 /\\ UNCHANGED <<x, y, z, f>>',
+    '  \\/ /\\ x # 1 /\\ x < 1000 /\\ f = 1 /\\ UNCHANGED <<x, y, z, f>>',
+    `  \\/ /\\ x = 1 /\\ f = 1 /\\ ToString(z) # ${str(elems)} /\\ UNCHANGED <<x, y, z, f>>`,
+    'Spec == Init /\\ [][Next]_<<x, y, z, f>>'];
+  const kind = r.pick(['live', 'live', 'inv']);
+  if (kind === 'live') L.push(`Live == ${r.pick(['<>(x # 1000)', '<>(x = 9999)', '[](x = 1000 => <>(x = 2000))', '<>[](x # 1000)'])}`);
+  L.push(`Inv == x # ${r.pick([1000, 2000])}`, '====');
+  const cfg = kind === 'live' ? ['SPECIFICATION Spec', 'PROPERTY Live'] : ['INIT Init', 'NEXT Next', 'INVARIANT Inv'];
+  return { tla: L.join('\n') + '\n', cfg: cfg.join('\n') + '\n', flags: [] };
+}
+
+// ---- speed 1 ----
+// A successor that ends the search (it violates the invariant, or its set fails) or whose set reads a
+// count, the level or a register, followed in the same Next by successors whose sets are filters that
+// print, run a command, set a register, read the level, a count or a definition that reads the level, fail,
+// or enumerate a large set (which a print shows), and sets that evaluate nothing to fingerprint. A filter is
+// evaluated when its successor is fingerprinted, in its turn: after the successors before it, their
+// invariants and counts, at its own level, and never once the search has ended.
+function specPrefetch(r, name) {
+  const width = r.pick([0, 0, 3, 20, 300]);
+  const ends = r.pick(['violate', 'violate', 'error', 'reads', 'reads', 'none']);
+  const lazy = body => `{e \\in SUBSET ${r.pick(['{1}', '{1, 2}', '(1..2)'])} : ${body}}`;
+  const reads = ['TLCGet("generated") = 2', 'TLCGet("distinct") = 2', 'TLCGet("level") = 2', 'TLCGet(1) = 0', 'Cardinality(D) = 0'];
+  const first = {
+    violate: r.pick(['{}', '{9}', lazy('TRUE'), lazy(r.pick(reads)), lazy('TLCSet(1, 7)')]),
+    error: r.pick(['Nat', lazy('Cardinality(Nat) = 0')]),
+    reads: lazy(r.pick(reads)),
+    none: r.pick(['{}', '{{}, {1}}', '1..3']),
+  }[ends];
+  const later = k => r.pick([
+    lazy(`PrintT(<<"S", ${k}>>)`), lazy(`IOExec(<<"sh", "-c", "echo S${k} >> side.log">>).exitValue = 0`), lazy('TLCSet(1, 99)'),
+    lazy(r.pick(reads)), lazy(r.pick(reads)), lazy('Cardinality(Nat) = 0'), `{e \\in SUBSET (1..16) : e # {} \\/ PrintT(<<"large", ${k}>>)}`,
+    '{x}', '{{}, {1}}', 'SUBSET {1}', '1..3',
+  ]);
+  const n = 1 + r.int(3);
+  // A successor whose set reads the level and is, at the successors' level, an initial state: a worker
+  // fingerprints it at that level, finds it seen and keeps the state (a successor holding a filter is
+  // otherwise new, and its state goes back to the sequential search, which cannot be sent to a worker);
+  // one worker fingerprints it at the parent's level, as 0.4.1's does, and finds a new state.
+  const dup = width && r.chance(0.4) ? 1 + r.int(n + 1) : 0;
+  const dupSet = `{e \\in SUBSET {1} : TLCGet("level") ${r.pick(['= 2', '# 2'])}}`;
+  const init = `x \\in {0}${width ? ` \\cup 100..${99 + width}` : ''} /\\ y = {}`;
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC, IOUtils', 'ASSUME TLCSet(1, 0)', 'VARIABLES x, y',
+    dup ? `Init == \\/ (${init})\n        \\/ (x = ${dup} /\\ y = ${r.pick(['{{}, {1}}', '{}'])})` : `Init == ${init}`];
+  const steps = [`  \\/ x = 0 /\\ x' = 1 /\\ y' = ${dup === 1 ? dupSet : first}`];
+  for (let k = 2; k <= n + 1; k++) steps.push(`  \\/ x = 0 /\\ x' = ${k} /\\ y' = ${dup === k ? dupSet : later(k)}`);
+  steps.push(`  \\/ x \\in 1..${n + 1} /\\ x' = x + 10 /\\ y' = ${r.pick(['y', '{}'])}`, '  \\/ x # 0 /\\ UNCHANGED <<x, y>>');
+  L.push('Next ==', ...steps);
+  const inv = [];
+  if (ends === 'violate') inv.push('x # 1');
+  if (dup && r.chance(0.7)) inv.push(`x = ${dup} => y = ${r.pick(['{{}, {1}}', '{}'])}`);
+  for (let k = 0, m = r.int(3); k < m; k++) {
+    const at = 1 + r.int(n + 1);
+    inv.push(r.pick([`x = ${at} => y ${r.pick(['=', '#'])} {}`, `x = ${at} => TLCGet(1) ${r.pick(['= 0', '= 7', '= 99'])}`, `x = ${at} => Cardinality(D) ${r.pick(['= 0', '= 2'])}`]));
+  }
+  L.push(`Inv == ${inv.length ? inv.map(i => `(${i})`).join(' /\\ ') : 'TRUE'}`, '====');
+  // a definition that reads the level, where one is used (its bound variable is not `e`: a worker-only
+  // difference here is not the level-reading definitions' race, which 0.4.1's workers have too)
+  if (L.some(l => l.includes('Cardinality(D)'))) L.splice(4, 0, 'D == {a \\in SUBSET {1} : TLCGet("level") = 2}');
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], workersVerdict: !!dup };
+}
+
+function spec(r, name) {
+  const k = r.int(16);
+  return k < 4 ? specViews(r, name) : k < 6 ? specLevelDef(r, name) : k < 8 ? specStepCache(r, name) : k < 10 ? specLazyOps(r, name) : k < 12 ? specEffects(r, name) : k < 14 ? specDisagree(r, name) : specPrefetch(r, name);
+}
+
+// ---- running ----
+const norm = (s, dir) => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T').replace(/with \d+ workers? on \d+ cores/, 'with W')
+  .replace(/Finished in \d+\w*( \d+\w+)?/, 'Finished in').replace(/\(([\d,]+) s\/min\)|\(([\d,]+) ds\/min\)/g, '(R)')
+  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
+const SIDE = ['side.log', 'side.csv'];
+function run(bin, dir, name, flags, env) {
+  for (const f of SIDE) fs.rmSync(path.join(dir, f), { force: true });
+  return new Promise(resolve => {
+    const p = spawn(bin, [...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir, env: { ...process.env, ...env } });
+    let out = '', err = '';
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { err += d; });
+    const t = setTimeout(() => p.kill('SIGKILL'), TIMEOUT);
+    p.on('close', (code, sig) => {
+      clearTimeout(t);
+      const files = SIDE.filter(f => fs.existsSync(path.join(dir, f))).map(f => `${f}:\n${fs.readFileSync(path.join(dir, f), 'utf8')}`).join('');
+      resolve({ out: norm(out + err, dir) + `exit ${code ?? sig}\n` + files, timedOut: sig === 'SIGKILL' });
+    });
+  });
+}
+
+if (args.includes('--print')) {
+  const s = spec(rng(SEED), `F${SEED}`);
+  process.stdout.write(s.tla + '---- cfg\n' + s.cfg + (s.flags.length ? `---- flags ${s.flags.join(' ')}\n` : ''));
+  process.exit(0);
+}
+if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
+const keep = opt('--keep', '');
+const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
+fs.mkdirSync(root, { recursive: true });
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0 }, outcomes = {}, diffs = [];
+// Why an output cannot be a run's: a line twice or out of order, or a verdict after another.
+export function incoherent(out) {
+  const lines = out.split('\n'), why = [];
+  const count = re => lines.filter(l => re.test(l)).length;
+  if (count(/^Computing initial states\.\.\.$/) > 1) why.push('the initial states announced twice');
+  if (count(/^Finished computing initial states/) > 1) why.push('the initial states finished twice');
+  const fin = lines.findIndex(l => l.startsWith('Finished computing initial states'));
+  if (fin >= 0 && lines.slice(fin).some(l => /violated by the initial state|^While working on the initial state/.test(l))) why.push('an initial state violated after the initial states finished');
+  const pass = lines.some(l => l.startsWith('Model checking completed. No error has been found.'));
+  if (pass && lines.some(l => /^Error: /.test(l))) why.push('a pass and an error');
+  const t = lines.findIndex(l => /^Checking (\d+ branches of )?temporal properties for the complete state space/.test(l));
+  if (t >= 0) {
+    const p = lines[t - 1]?.match(/^Progress\(\d+\) at T: ([\d,]+) states generated, ([\d,]+) distinct states found, 0 states left on queue\.$/);
+    const end = lines.slice(t).find(l => /^\d+ states generated, \d+ distinct states found, \d+ states left on queue\.$/.test(l))?.match(/^(\d+) states generated, (\d+) distinct/);
+    if (p && end && (p[1].replaceAll(',', '') !== end[1] || p[2].replaceAll(',', '') !== end[2])) why.push('the counts after the temporal checking differ from those before it');
+    if ((pass || lines.some(l => l.startsWith('Error: Temporal properties were violated'))) && !lines.slice(t).some(l => l.startsWith('Finished checking temporal properties'))) why.push('the temporal checking never finished');
+  }
+  return why;
+}
+// The output without the behaviour and what only the report of a behaviour evaluates (an ALIAS: what it
+// printed, the commands it ran, the lines it wrote), and without the line that says it is not printed.
+const NOT_PRINTED = /^everystate: the behavior is not printed: .*\n/gm;
+const bare = out => out.replace(NOT_PRINTED, '')
+  .replace(/^Error: The behavior up to this point is:\n[\s\S]*?(?=^(\d+ states generated|Finished in|The error occurred when|Error: ))/m, '')
+  .replace(/^Error: The following behavior constitutes a counter-example:\n[\s\S]*?(?=^Finished checking temporal properties)/m, '')
+  .replace(/^<<"alias", \d+>>\n/gm, '').replace(/^alias( \d+)?\n/gm, '').replace(/^(side\.log|side\.csv):\n(?=side\.|$)/gm, '');
+const passes = out => out.includes('No error has been found');
+const verdict = out => passes(out) ? 'no error' : (out.match(/^Error: (.*)$/m)?.[1] ?? 'other').replace(/\d+/g, 'N');
+const counts = out => out.match(/^\d+ states generated, \d+ distinct states found, \d+ states left on queue\.$/m)?.[0];
+// the kind of verdict, which TLC words otherwise for errors (and for an invariant false at the start)
+const kind = out => passes(out) ? 'ok' : /^Error: (Invariant \w+ is violated|The invariant of \w+ is equal to FALSE)/m.test(out) ? 'invariant' : /^Error: Deadlock reached/m.test(out) ? 'deadlock' : /^Error: Action property/m.test(out) ? 'action' : 'error';
+// the output without the words of its error: from the error's first line to the behaviour or the counts
+const noErrorText = out => out.replace(/^Error: (?!The behavior)[\s\S]*?(?=^Error: The behavior|^\d+ states generated|^Finished in)/m, 'Error:\n');
+// what the search prints (PrintT, progress), and the report of its result from the verdict on
+const reportAt = out => { const k = out.search(/^(Error: |Model checking completed\.)/m); return k < 0 ? out.length : k; };
+const searchPart = out => out.slice(0, reportAt(out));
+const reportPart = out => out.slice(reportAt(out));
+// TLC's output on the specification in `dir` (see --tlc)
+function tlc(dir, name, flags) {
+  return new Promise(resolve => {
+    const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.cfg`, `${name}.tla`], { cwd: dir });
+    let out = '';
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { out += d; });
+    const t = setTimeout(() => p.kill('SIGKILL'), 4 * TIMEOUT);
+    p.on('close', () => { clearTimeout(t); resolve(out); });
+  });
+}
+async function one(i) {
+  const seed = SEED * 1000003 + i, name = `F${seed}`, s = spec(rng(seed), name);
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${name}.tla`), s.tla);
+  fs.writeFileSync(path.join(dir, `${name}.cfg`), s.cfg);
+  const want = await run(BASE, dir, name, s.flags, {});
+  if (want.timedOut) { tally.timeout++; fs.rmSync(dir, { recursive: true, force: true }); return; }
+  const v = verdict(want.out);
+  outcomes[v] = (outcomes[v] ?? 0) + 1;
+  let bad = [];
+  const outs = [];
+  for (const [label, flags, env] of MODES) {
+    const got = await run(BIN, dir, name, [...s.flags, ...flags], env);
+    outs.push([label, got.out]);
+    if (got.out !== want.out) bad.push([label, got.out]);
+  }
+  const done = (what, line) => {
+    tally[what]++;
+    console.log(`${line} ${dir}`);
+    if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+  };
+  // 0.4.1's workers fingerprint a successor at its own level and its one worker at the parent's
+  // (`specPrefetch`'s successor that equals an initial state at one level only): where that gives its
+  // workers another verdict than its one worker, in two runs, a worker mode with one worker's verdict
+  // found what no worker finds, though its output is 0.4.1's at one worker
+  if (s.workersVerdict) {
+    const w3 = [];
+    for (let k = 0; k < 2; k++) w3.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+    const wrong = w3[0] === w3[1] && passes(w3[0]) !== passes(want.out) ? outs.filter(([label, out]) => label.startsWith('3 workers') && passes(out) === passes(want.out)) : [];
+    if (wrong.length) {
+      tally.diff++;
+      diffs.push(`DIFF ${dir} with ${wrong.map(w => w[0]).join(', ')}: one worker's verdict, where 0.4.1's workers find another`);
+      fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+      fs.writeFileSync(path.join(dir, 'base-3-workers.out'), w3[0]);
+      for (const [label, out] of wrong) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+      console.log(diffs.at(-1));
+      return;
+    }
+  }
+  // an output a run cannot have is a difference whatever else holds
+  const broken = bad.find(([, out]) => incoherent(out).length);
+  if (broken) {
+    tally.diff++;
+    diffs.push(`DIFF ${dir} with ${broken[0]}: ${incoherent(broken[1]).join(', ')}`);
+    fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+    for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+    console.log(diffs.at(-1));
+    return;
+  }
+  if (bad.length) {
+    const again = await run(BASE, dir, name, s.flags, {});
+    if (again.out !== want.out) { tally.unstable++; return; }
+    // with no archive, the search ran a command or wrote a file, so a behaviour of dropped states is not
+    // printed: 0.4.1's verdict, counts and files, each effect once, with a line on standard error
+    const unrepeatable = /the behavior is not printed: the search ran a command, wrote a file or read the clock/;
+    if (bad.every(([label, out]) => label.endsWith('no archive') && unrepeatable.test(out) && bare(out) === bare(want.out))) return done('effects', 'EFFECTS-ONCE-NO-BEHAVIOUR');
+    // With workers, the whole output as 0.4.1 with 3 workers prints it (each thread has its own caches, and
+    // so do 0.4.1's). With no archive and every state dropped, a violation's report is one worker's, or,
+    // where the new search with one worker finds another result, the search's own verdict and counts
+    // without the behaviour, with a line on standard error. Up to six tries of 0.4.1 with 3 workers.
+    if (bad.every(([label]) => label.startsWith('3 workers'))) {
+      const seen = [];
+      const own = /the behavior is not printed: a new search with one worker does not find the same violation/;
+      const oneWorker = out => own.test(out) ? [want.out, ...seen].some(w => !passes(w) && bare(w) === bare(out))
+        : (passes(out) && seen.includes(out)) || (!passes(out) && reportPart(out) === reportPart(want.out) && [want.out, ...seen].some(w => searchPart(w) === searchPart(out)));
+      const as = (label, out) => seen.includes(out) || (label.endsWith('no archive') && oneWorker(out));
+      for (let k = 0; k < 6 && !bad.every(([label, out]) => as(label, out)); k++) seen.push((await run(BASE, dir, name, [...s.flags, '-workers', '3'], par)).out);
+      if (bad.every(([label, out]) => as(label, out))) {
+        fs.writeFileSync(path.join(dir, 'base-3-workers.out'), seen.join('----\n'));
+        if (bad.some(([, out]) => own.test(out))) {
+          const t = TLC ? kind(await tlc(dir, name, s.flags)) : 'not run';
+          return done('workersOwn', `THE-SEARCH-VERDICT-WITHOUT-BEHAVIOUR (with one worker: ${v}; with workers: ${verdict(bad.find(([, out]) => own.test(out))[1])}; TLC: ${t})`);
+        }
+        if (bad.some(([, out]) => !passes(out) && !seen.includes(out))) return done('workersPrints', 'AS-ONE-WORKER-AFTER-THE-SEARCH-PRINTS');
+        if (bad.some(([, out]) => !passes(out))) return done('workersAs', 'VIOLATION-AS-0.4.1-WITH-WORKERS');
+        return done('workers', 'AS-0.4.1-WITH-WORKERS');
+      }
+      // a definition holding a set filter that reads the level: each thread caches it when it first
+      // evaluates it and enumerates the filter at its own level, which 0.4.1's workers race on too
+      if (/^\w+(\[[^\]]*\])? == .*\{e \\in .*TLCGet\("level"\)/m.test(s.tla)) return done('workersLevel', 'WORKERS-LEVEL-DEFINITION');
+      // z' = y across a lazy set and its elements (specStepCache's y): each thread's step cache decides how
+      // z is written (which a trace, ToString or PrintT shows), and so which state a step reaches and the
+      // verdict, and 0.4.1's workers race on it too, so which result a run gets is the race's. What is
+      // printed follows the rule: the workers' own result from the states they found, or, where a state of
+      // the behaviour was dropped with no archive, a pass, one worker's report, or the search's verdict
+      // without the behaviour; either way a coherent output (checked above).
+      if (/z' = y/.test(s.tla) && /y = IF x = \d+ THEN .+ ELSE IF x = \d+ THEN .+ ELSE \{x \+ 10\}/.test(s.tla)) return done('workersStep', 'WORKERS-STEP-CACHE');
+    }
+    if (TLC && bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1])) {
+      // the same in every mode, and not 0.4.1's: TLC's kind of verdict, with TLC's counts where 0.4.1's
+      // kind differs, or else 0.4.1's output but for the words of an error?
+      const got = bad[0][1], t = await tlc(dir, name, s.flags);
+      if (kind(t) === kind(got) && (counts(t) === counts(got) || (kind(got) === kind(want.out) && noErrorText(got) === noErrorText(want.out)))) {
+        fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+        fs.writeFileSync(path.join(dir, 'new.out'), got);
+        fs.writeFileSync(path.join(dir, 'tlc.out'), t);
+        return done('tlc', `AS-TLC (${kind(t)}; 0.4.1: ${kind(want.out)})`);
+      }
+      // an error where TLC's, at another step: TLC computes every variable of a state it finds and
+      // everystate, as 0.4.1, only what a VIEW reads; everystate computes `S \ T` of an explicit S at
+      // once where TLC computes it when it fingerprints the state; and it counts an initial state that
+      // fails among those generated
+      const attempt = out => out.match(/Attempted[^\n]*/)?.[0];
+      if (kind(t) === 'error' && kind(got) === 'error' && (/^VIEW /m.test(s.cfg) || (attempt(t) && attempt(t) === attempt(got)))) {
+        fs.writeFileSync(path.join(dir, 'tlc.out'), t);
+        return done('tlcView', `AS-TLC-LATER (0.4.1: ${kind(want.out)})`);
+      }
+      // an error where TLC fails too, at another step or comparing other values first (each compares
+      // the elements of a set in its own order)
+      if (kind(t) === 'error' && kind(got) === 'error') {
+        fs.writeFileSync(path.join(dir, 'tlc.out'), t);
+        return done('tlcError', `AN-ERROR-WHERE-TLC-FAILS (0.4.1: ${kind(want.out)})`);
+      }
+    }
+    // an error where 0.4.1 fails at the same step, but for a union with one explicit side, built as TLC
+    // builds it: that side first, so it prints first (as TLC prints it) and its elements are compared first
+    const cupOrder = out => out.replace(/^((?:\/\\ )?\w+ = )(.+) \\cup (.+)$/mg, (m, p, a, b) => p + [a, b].sort().join(' \\cup '));
+    if (bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1]) && kind(bad[0][1]) === 'error' && kind(want.out) === 'error' && noErrorText(cupOrder(bad[0][1])) === noErrorText(cupOrder(want.out)) && /\\cup/.test(bad[0][1])) {
+      return done('unionOrder', 'AS-0.4.1-BUT-FOR-THE-ORDER-OF-A-UNION');
+    }
+    tally.diff++;
+    diffs.push(`DIFF ${dir} with ${bad.map(b => b[0]).join(', ')}`);
+    fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+    for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+    console.log(diffs.at(-1));
+    return;
+  }
+  tally.same++;
+  if (!keep) fs.rmSync(dir, { recursive: true, force: true });
+}
+let next = 0;
+await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across a lazy set and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it`);
+console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
+if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
+process.exit(tally.diff ? 1 : 0);

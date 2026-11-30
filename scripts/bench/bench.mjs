@@ -3,6 +3,7 @@
 // all single-threaded, on a fixed list of safety-only models from tlaplus/Examples.
 //
 // usage: node scripts/bench/bench.mjs [--runs 3] [--only substring] [--skip tlc,bun] [--timeout 900]
+// RS=binary overrides the Rust build; RS2=binary adds a second one, run right after it on every model.
 //
 // Every engine is run RUNS times per model, sequentially; the median wall-clock time is reported.
 // All engines must report the same generated/distinct state counts, otherwise the row is flagged.
@@ -17,7 +18,8 @@ const EXAMPLES = process.env.EXAMPLES ?? refs.EXAMPLES;
 const TS_CLI = process.env.TS_CLI ?? path.resolve(here, 'ts-engine-removed/cli.ts');
 const TLA2TOOLS = process.env.TLA2TOOLS ?? refs.TLA2TOOLS_JAR;
 const TLA_LIBRARY = process.env.TLA_LIBRARY ?? refs.TLA_LIBRARY;
-const RS = path.join(here, 'target/release/everystate');
+const RS = process.env.RS ?? path.join(here, 'target/release/everystate');
+const RS2 = process.env.RS2; // a second build, run right after the first on every model
 const WASM_CLI = path.join(here, 'wasm/cli.mjs');
 
 const args = process.argv.slice(2);
@@ -53,6 +55,7 @@ const lastJson = s => { try { return JSON.parse(s.trim().split('\n').pop()); } c
 
 const engines = {
   rust: (cfg, spec) => { const r = timed(RS, ['-json', '-config', cfg, spec], { cwd: EXAMPLES }); const j = lastJson(r.stdout); return { ...r, generated: j?.generated, distinct: j?.distinct, status: j?.status }; },
+  rust2: (cfg, spec) => { const r = timed(RS2, ['-json', '-config', cfg, spec], { cwd: EXAMPLES }); const j = lastJson(r.stdout); return { ...r, generated: j?.generated, distinct: j?.distinct, status: j?.status }; },
   wasm: (cfg, spec) => { const r = timed('node', [WASM_CLI, '-config', cfg, spec], { cwd: EXAMPLES }); const j = lastJson(r.stdout); return { ...r, generated: j?.generated, distinct: j?.distinct, status: j?.status }; },
   node: (cfg, spec) => { const r = timed('node', ['--experimental-strip-types', '--no-warnings', TS_CLI, '-json', '-config', cfg, spec], { cwd: EXAMPLES }); const j = lastJson(r.stdout); return { ...r, generated: j?.generated, distinct: j?.distinct, status: j?.status }; },
   bun: (cfg, spec) => { const r = timed('bun', [TS_CLI, '-json', '-config', cfg, spec], { cwd: EXAMPLES }); const j = lastJson(r.stdout); return { ...r, generated: j?.generated, distinct: j?.distinct, status: j?.status }; },
@@ -69,6 +72,7 @@ const engines = {
   },
 };
 for (const s of SKIP) delete engines[s];
+if (!RS2) delete engines.rust2;
 if (!fs.existsSync(TS_CLI)) { delete engines.node; delete engines.bun; } // TypeScript engine not present
 
 // Peak RSS of one run, in MB: /usr/bin/time -v when available, otherwise getrusage(RUSAGE_CHILDREN) via python3.
@@ -100,19 +104,19 @@ for (const [cfg, spec, note] of MODELS) {
   }
   const ref = res.rust;
   const agree = Object.values(res).every(r => r.timedOut || (r.generated === ref.generated && r.distinct === ref.distinct));
-  const rss = { rust: peakRssMb(RS, ['-json', '-config', cfg, spec]) };
+  const rss = { rust: peakRssMb(RS, ['-json', '-config', cfg, spec]), rust2: RS2 ? peakRssMb(RS2, ['-json', '-config', cfg, spec]) : null };
   if (engines.node) rss.node = peakRssMb('node', ['--experimental-strip-types', '--no-warnings', TS_CLI, '-json', '-config', cfg, spec]);
   rows.push({ cfg, note, res, agree, rss });
 }
 
 const names = Object.keys(engines);
-const label = { rust: 'Rust', wasm: 'Rust/WASM (Node)', node: 'TS/Node', bun: 'TS/Bun', tlc: 'TLC (1 worker)' };
-let md = `| model | distinct | generated | ${names.map(n => label[n] + ' s').join(' | ')} | Rust states/s | TS/Node states/s | TLC states/s | Rust vs Node | Rust vs Bun | Rust vs TLC | RSS Rust MB | RSS Node MB | counts agree |\n`;
+const label = { rust: 'Rust', rust2: 'Rust (RS2)', wasm: 'Rust/WASM (Node)', node: 'TS/Node', bun: 'TS/Bun', tlc: 'TLC (1 worker)' };
+let md = `| model | distinct | generated | ${names.map(n => label[n] + ' s').join(' | ')} | Rust states/s | TS/Node states/s | TLC states/s | Rust vs Node | Rust vs Bun | Rust vs TLC | RSS Rust MB | RSS ${RS2 ? 'RS2' : 'Node'} MB | counts agree |\n`;
 md += `|---|---:|---:|${names.map(() => '---:').join('|')}|---:|---:|---:|---:|---:|---:|---:|---:|---|\n`;
 for (const r of rows) {
   const g = r.res.rust.generated, rs = r.res.rust.secs;
   const sp = n => r.res[n]?.secs && rs ? f(r.res[n].secs / rs, 1) + 'x' : 'n/a';
-  md += `| ${path.basename(r.cfg, '.cfg')} (${r.note}) | ${r.res.rust.distinct} | ${g} | ${names.map(n => r.res[n].timedOut ? 'timeout' : f(r.res[n].secs)).join(' | ')} | ${rate(g, rs)} | ${rate(g, r.res.node?.secs)} | ${rate(g, r.res.tlc?.secs)} | ${sp('node')} | ${sp('bun')} | ${sp('tlc')} | ${r.rss.rust ?? 'n/a'} | ${r.rss.node ?? 'n/a'} | ${r.agree ? 'yes' : '**NO**'} |\n`;
+  md += `| ${path.basename(r.cfg, '.cfg')} (${r.note}) | ${r.res.rust.distinct} | ${g} | ${names.map(n => r.res[n].timedOut ? 'timeout' : f(r.res[n].secs)).join(' | ')} | ${rate(g, rs)} | ${rate(g, r.res.node?.secs)} | ${rate(g, r.res.tlc?.secs)} | ${sp('node')} | ${sp('bun')} | ${sp('tlc')} | ${r.rss.rust ?? 'n/a'} | ${(RS2 ? r.rss.rust2 : r.rss.node) ?? 'n/a'} | ${r.agree ? 'yes' : '**NO**'} |\n`;
 }
 console.log(md);
 if (rows.some(r => !r.agree)) process.exitCode = 1;

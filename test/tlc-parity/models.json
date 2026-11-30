@@ -1,0 +1,74 @@
+{
+ "StrSet": {
+  "es": "tlc",
+  "tlc": "ok 32"
+ },
+ "StrSetBad": {
+  "es": "tlc",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedLit": {
+  "es": "error",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedCard": {
+  "es": "error",
+  "tlc": "invariant Inv trace 0"
+ },
+ "MixedMiss": {
+  "es": "error",
+  "tlc": "invariant NoBad trace 0"
+ },
+ "MixedVar": {
+  "es": "error",
+  "tlc": "error"
+ },
+ "MixedEq": {
+  "es": "error",
+  "tlc": "ok 2"
+ },
+ "ExceptStrKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptRecKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptIntKey": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptMissing": {
+  "es": "tlc",
+  "tlc": "ok 4"
+ },
+ "ExceptOk": {
+  "es": "tlc",
+  "tlc": "ok 4"
+ },
+ "ExceptInv": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "ExceptMvSub": {
+  "es": "error",
+  "tlc": "ok 1"
+ },
+ "ExceptMvSubOk": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "ExceptMvTwoArg": {
+  "es": "error",
+  "tlc": "ok 1"
+ },
+ "ExceptMvTwoArgOk": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "ExceptMvCross": {
+  "es": "error",
+  "tlc": "ok 1"
+ }
+}

@@ -1,5 +1,6 @@
 # Opens or updates the "Version Packages" pull request from the files in .changeset/.
 # Merging that pull request changes package.json on main, which starts the Release workflow.
+# Runs only on mattzcarey/everystate, never on a fork.
 # Needs the repository setting "Allow GitHub Actions to create and approve pull requests".
 name: Version
 on:
@@ -11,6 +12,7 @@ permissions:
   pull-requests: write
 jobs:
   version:
+    if: github.repository == 'mattzcarey/everystate'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

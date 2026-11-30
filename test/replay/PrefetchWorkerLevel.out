@@ -1,0 +1,21 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrefetchWorkerLevel.tla
+Semantic processing of module PrefetchWorkerLevel
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 21 distinct states generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ x = 0
+/\ y = {}
+
+State 2: <Next line 12, col 13 to line 12, col 76 of module PrefetchWorkerLevel>
+/\ x = 1
+/\ y = {}
+
+22 states generated, 22 distinct states found, 20 states left on queue.
+The depth of the complete state graph search is 2.
+Finished in at (T)
+exit 12

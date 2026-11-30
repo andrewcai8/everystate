@@ -1,0 +1,68 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/ViewSymmetryConstraints.tla
+Semantic processing of module ViewSymmetryConstraints
+Starting... (T)
+<<"init", 0>>
+<<"init", 1>>
+<<"init", 0>>
+<<"init", 1>>
+<<"init", 0>>
+<<"init", 1>>
+Computing initial states...
+Finished computing initial states: 6 states generated, with 1 of them distinct at T.
+<<"ac", 0>>
+<<"ac", 0>>
+<<"ac", 0>>
+<<"ac", 0>>
+<<"ac", 0>>
+<<"ac", 0>>
+<<"ac", 1>>
+<<"ac", 1>>
+<<"ac", 1>>
+<<"ac", 1>>
+<<"ac", 1>>
+<<"ac", 1>>
+<<"ac", 2>>
+<<"ac", 2>>
+<<"ac", 2>>
+<<"ac", 2>>
+<<"ac", 2>>
+<<"ac", 2>>
+<<"ac", 3>>
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ c = n1
+/\ s = 0
+/\ e = 0
+/\ next_s = 1
+
+State 2: <ActA line 15, col 3 to line 20, col 26 of module ViewSymmetryConstraints>
+/\ c = n2
+/\ s = 1
+/\ e = 0
+/\ next_s = 2
+
+State 3: <ActA line 15, col 3 to line 20, col 26 of module ViewSymmetryConstraints>
+/\ c = n1
+/\ s = 2
+/\ e = 0
+/\ next_s = 3
+
+State 4: <ActA line 15, col 3 to line 20, col 26 of module ViewSymmetryConstraints>
+/\ c = n1
+/\ s = 3
+/\ e = 0
+/\ next_s = 4
+
+State 5: <ActA line 15, col 3 to line 20, col 26 of module ViewSymmetryConstraints>
+/\ c = n1
+/\ s = 4
+/\ e = 0
+/\ next_s = 4
+
+28 states generated, 5 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in at (T)
+exit 12

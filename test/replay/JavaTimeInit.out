@@ -1,0 +1,25 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/JavaTimeInit.tla
+Semantic processing of module JavaTimeInit
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+Error: Invariant Inv is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ step = 0
+/\ clock = T
+
+State 2: <Next line 10, col 6 to line 10, col 44 of module JavaTimeInit>
+/\ step = 1
+/\ clock = T
+
+State 3: <Next line 11, col 6 to line 11, col 57 of module JavaTimeInit>
+/\ step = 2
+/\ clock = T
+
+3 states generated, 3 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in at (T)
+exit 12
