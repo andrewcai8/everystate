@@ -707,13 +707,20 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
         if !acts.is_empty() && ck.parent_terms(s, &mut scratch.terms).is_err() {
             return Some(Event::Check);
         }
+        // every row's fingerprint first (hashing only), and its slot fetched, so that the lookups below
+        // overlap their misses
+        scratch.fps.clear();
+        for i in 0..acts.len() {
+            let fp = ck.row_fingerprint(s, &scratch.terms, &scratch.rows[i * nv..(i + 1) * nv]).ok();
+            if let Some(fp) = fp {
+                fps.prefetch(fp);
+            }
+            scratch.fps.push(fp);
+        }
         for i in 0..acts.len() {
             let row = &scratch.rows[i * nv..(i + 1) * nv];
             level.set(lvl as i64 + 1);
-            let fp = match ck.row_fingerprint(s, &scratch.terms, row) {
-                Ok(fp) => fp,
-                Err(_) => return Some(Event::Check),
-            };
+            let Some(fp) = scratch.fps[i] else { return Some(Event::Check) };
             let candidate = fps.get(fp).is_none() && local.put(fp, 0).is_none();
             if candidate {
                 let mark = out.bytes.len();
@@ -836,6 +843,8 @@ struct Scratch {
     /// flat mode: the variables of the successors of the state being expanded, and its fingerprint terms
     rows: Vec<Value>,
     terms: crate::checker::ParentTerms,
+    /// flat mode: the successors' fingerprints (None: it failed)
+    fps: Vec<Option<u64>>,
 }
 
 struct Engine {
