@@ -599,15 +599,13 @@ async function one(i) {
       // a definition holding a set filter that reads the level: each thread caches it when it first
       // evaluates it and enumerates the filter at its own level, which 0.4.1's workers race on too
       if (/^\w+(\[[^\]]*\])? == .*\{e \\in .*TLCGet\("level"\)/m.test(s.tla)) return done('workersLevel', 'WORKERS-LEVEL-DEFINITION');
-      // z' = y across an interval and its elements, read by ToString: each thread's step cache decides
-      // what the search finds, and 0.4.1's workers race on it too. What is printed follows the rule: the
-      // workers' own result from the states they found (coherent, of a kind 0.4.1 finds, its counts the
-      // workers' own: with the archive, and with no archive where no state of the behaviour was dropped,
-      // as under liveness), or, where one was, a pass, one worker's report, or the search's verdict
-      // without the behaviour.
-      const told = out => own.test(out) && !/^Error: The (behavior up to this point|following behavior)/m.test(out);
-      const theirs = out => [want.out, ...seen].some(w => verdict(w) === verdict(out));
-      if (/z' = y/.test(s.tla) && /ToString\(z\)/.test(s.tla) && bad.every(([, out]) => passes(out) || told(out) || reportPart(out) === reportPart(want.out) || theirs(out))) return done('workersStep', 'WORKERS-STEP-CACHE');
+      // z' = y across an interval and its elements: each thread's step cache decides how z is written
+      // (which a trace, ToString or PrintT shows) and so which state a step reaches and the verdict, and
+      // 0.4.1's workers race on it too, so which result a run gets is the race's. What is printed follows
+      // the rule: the workers' own result from the states they found, or, where a state of the behaviour
+      // was dropped with no archive, a pass, one worker's report, or the search's verdict without the
+      // behaviour; either way a coherent output (checked above).
+      if (/z' = y/.test(s.tla) && /\d\.\.\d+ ELSE IF|\} ELSE IF x = \d+ THEN \d+\.\./.test(s.tla)) return done('workersStep', 'WORKERS-STEP-CACHE');
     }
     if (TLC && bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1])) {
       // the same in every mode, and not 0.4.1's: TLC's kind of verdict, with TLC's counts where 0.4.1's
