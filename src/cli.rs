@@ -349,7 +349,7 @@ impl Events for CliEvents<'_> {
     }
 }
 
-const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
+const USAGE: &str = concat!("everystate ", env!("CARGO_PKG_VERSION"), " - a TLA+ model checker (TLC-compatible command line)\n\nUsage: everystate [options] SPEC[.tla]\n\n  -config FILE        configuration file (default: SPEC.cfg)\n  -deadlock           do not check for deadlock\n  -simulate [num=N][,file=PREFIX]   random simulation: generate N behaviors instead of all states\n                      (without num=N it runs until an error is found; with -json the default is 1000)\n  -depth N            simulation: maximal length of a behavior (default 100)\n  -seed N, -aril N    simulation: seed of the random choices (the same seed repeats the run)\n  -tool               machine-readable output (TLC's -tool message framing)\n  -dump [dot[,actionlabels]] FILE   write the reachable state graph\n  -json               print a single JSON result object instead of TLC-style output\n  -workers N|auto     search with N threads (auto: one per core); the result is the same as with 1\n  -lncheck default|final|off   when temporal properties are checked: during the search and at the\n                      end (default), at the end only (final), never (off)\n  -no-trace           print a violation's verdict and counts without the behaviour that leads to it\n                      (model checking)\n  -fp N, -metadir DIR, ...   accepted for compatibility\n\n       everystate conform [options] -trace TRACE SPEC[.tla]\n\n  checks that a recorded run of the real system (JSON Lines) is a behaviour of the spec;\n  exit status 0 conforms, 20 does not conform (see: everystate conform -help)\n\nExit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error, 151 config error.\n");
 
 /// The number of cores, which is what `-workers auto` means.
 fn cores() -> usize {
@@ -414,7 +414,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
     let mut spec: Option<String> = None;
     let mut config: Option<String> = None;
-    let (mut deadlock, mut tool, mut json) = (true, false, false);
+    let (mut deadlock, mut tool, mut json, mut no_trace) = (true, false, false, false);
     let mut dump: Option<Dump> = None;
     let mut workers: usize = 1;
     // EVERYSTATE_LNCHECK_FIRST: the number of expanded states at the first periodic liveness check (test hook)
@@ -469,6 +469,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
                 }
             }
             "-deadlock" => deadlock = false,
+            "-no-trace" => no_trace = true,
             "-cdot" | "-Dtlc2.tool.impl.Tool.cdot=true" => crate::eval::CDOT.store(true, std::sync::atomic::Ordering::Relaxed),
             "-tool" => tool = true,
             "-json" => json = true,
@@ -691,7 +692,21 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     }
     let mut events = CliEvents { rep: &rep, json, first: true };
     let par = par_config(workers, &root_name, cfg_text.take(), sources.take());
-    let (res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par }, &mut events);
+    let (mut res, checker) = model_check(&model, CheckOptions { check_deadlock: deadlock && model.check_deadlock, record_graph: dump.is_some(), lncheck, par }, &mut events);
+    // -no-trace: the verdict and the counts the search found, without the behaviour (an initial state the
+    // verdict names is still printed within it), so nothing of the specification is evaluated to print one
+    // (an ALIAS, a state's values)
+    if no_trace && !trace_is_subject(&res) {
+        let drop_trace = |r: &mut CheckResult| {
+            r.trace = None;
+            r.loop_to = None;
+            r.loop_action = None;
+        };
+        if let Some(a) = res.also.as_deref_mut() {
+            drop_trace(a);
+        }
+        drop_trace(&mut res);
+    }
     let first = events.first;
     if let Some(d) = &dump {
         if let Err(e) = write_dump(&model, &checker, d, &host) {
@@ -800,6 +815,17 @@ fn alias_text(model: &Model, cur: &StateRef, nxt: &StateRef) -> Result<Option<St
         }
     }
     Ok(Some(out))
+}
+
+/// Whether the trace of `res` is the state its verdict names, which `report` prints within the verdict
+/// (an initial state that violates an invariant or a property, or whose evaluation failed), rather than
+/// a behaviour after it.
+fn trace_is_subject(res: &CheckResult) -> bool {
+    match res.status {
+        "invariant-init" | "implied-init" => true,
+        "ok" | "assumption" | "invariant" | "action-property" | "deadlock" | "liveness" | "incomplete" => false,
+        _ => res.code.is_none() && res.trace.as_ref().is_some_and(|t| t.len() == 1 && t[0].id == -1 && t[0].action.is_none()),
+    }
 }
 
 fn print_trace(rep: &Reporter, model: &Model, res: &CheckResult) {
@@ -912,24 +938,29 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
         "deadlock" => rep.msg(2114, 1, "Deadlock reached."),
         "liveness" => {
             rep.msg(2116, 1, "Temporal properties were violated.\n");
-            rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
-            print_trace(rep, model, res);
-            if res.finite {
-                // found during the search: the behaviour ends in its last state (TLC prints no stuttering line)
-                summary();
-                return;
-            }
-            let n = res.trace.as_ref().map_or(0, |t| t.len());
-            let la = action_label(res.loop_action.map(|a| &model.actions[a]));
-            match res.loop_to {
-                Some(l) if l >= 0 => {
-                    if rep.tool {
-                        rep.msg(2122, 4, &format!("{}: Back to state: {}\n", l + 1, la));
-                    } else {
-                        rep.host.print(&format!("Back to state {}: {}\n\n", l + 1, la));
+            // (with -no-trace, the verdict and the counts without the behaviour)
+            if let Some(tr) = &res.trace {
+                rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
+                print_trace(rep, model, res);
+                // found during the search (`finite`): the behaviour ends in its last state (TLC prints no
+                // stuttering line)
+                if !res.finite {
+                    let la = action_label(res.loop_action.map(|a| &model.actions[a]));
+                    match res.loop_to {
+                        Some(l) if l >= 0 => {
+                            if rep.tool {
+                                rep.msg(2122, 4, &format!("{}: Back to state: {}\n", l + 1, la));
+                            } else {
+                                rep.host.print(&format!("Back to state {}: {}\n\n", l + 1, la));
+                            }
+                        }
+                        _ => rep.msg(2218, 4, &format!("{}: Stuttering", tr.len() + 1)),
                     }
                 }
-                _ => rep.msg(2218, 4, &format!("{}: Stuttering", n + 1)),
+            }
+            if res.finite {
+                summary();
+                return;
             }
             if rep.init_label.borrow().is_some() {
                 return; // simulation prints its own statistics
@@ -947,14 +978,12 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
             if let Some(code) = res.code {
                 rep.msg(code, 1, m);
             } else {
-                if let Some(tr) = &res.trace {
-                    if tr.len() == 1 && tr[0].id == -1 && tr[0].action.is_none() {
-                        rep.msg(2102, 1, &format!("{}\nWhile working on the initial state:\n{}", m, state_text(model, &tr[0].state)));
-                        if res.print_summary {
-                            summary();
-                        }
-                        return;
+                if let Some(tr) = res.trace.as_ref().filter(|_| trace_is_subject(res)) {
+                    rep.msg(2102, 1, &format!("{}\nWhile working on the initial state:\n{}", m, state_text(model, &tr[0].state)));
+                    if res.print_summary {
+                        summary();
                     }
+                    return;
                 }
                 rep.msg(
                     1000,
@@ -970,8 +999,10 @@ pub(crate) fn report(rep: &Reporter, model: &Model, res: &CheckResult, t0: f64) 
     }
     if let Some(a) = &res.also {
         rep.msg(2116, 1, "Temporal properties were violated.\n");
-        rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
-        print_trace(rep, model, a);
+        if a.trace.is_some() {
+            rep.msg(2264, 1, "The following behavior constitutes a counter-example:\n");
+            print_trace(rep, model, a);
+        }
     }
     if let Some(cs) = &res.call_stack {
         rep.msg(2103, 1, &format!("The error occurred when TLC was evaluating the nested\nexpressions at the following positions:\n{}", cs));
