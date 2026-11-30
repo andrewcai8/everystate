@@ -396,6 +396,14 @@ impl SetV {
         }
     }
 
+    /// The elements when they are known without computing them (an explicit set, or one enumerated already).
+    pub fn known_elems(&self) -> Option<&[Value]> {
+        match &self.k {
+            SetK::Enum(e) => Some(e),
+            _ => self.cache.get().map(|c| &c[..]),
+        }
+    }
+
     fn compute(&self) -> R<Vec<Value>> {
         match &self.k {
             SetK::Enum(_) => unreachable!(),
@@ -1220,6 +1228,66 @@ pub fn value_word(v: &Value) -> R<u64> {
         }
         _ => composite_word(v)?,
     })
+}
+/// The longest interval whose word `word_ahead` computes: an interval's word streams its elements, so a
+/// longer one is hashed only in its turn, as 0.4.1 hashes it.
+const AHEAD_INTERVAL: i64 = 1 << 16;
+/// `value_word(v)` where computing it evaluates nothing, so that it can be computed ahead of its turn (a
+/// successor fingerprinted before the successors ahead of it are checked); None where it would enumerate
+/// a lazy set whose elements are not computed yet (which can run a filter's predicate, a TLCGet, a TLCSet
+/// or a command, fail, or take long), stream an interval of more than `AHEAD_INTERVAL` numbers, or meet an
+/// operator or a lazy function (an error `value_word` reports in its turn). The words it computes are
+/// `value_word`'s, cached as `value_word` caches them; a value it gives up on keeps no word.
+pub fn word_ahead(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(v).ok(),
+        Value::Tuple(t) => cached_or(&t.h, || {
+            let mut w = fn_tag(t.len());
+            for (i, x) in t.iter().enumerate() {
+                w = w.wrapping_add(entry_term(int_word(i as i64 + 1), word_ahead(x)?));
+            }
+            Some(w)
+        }),
+        Value::Record(r) => cached_or(&r.h, || {
+            let mut w = fn_tag(r.names.len());
+            for i in 0..r.names.len() {
+                w = w.wrapping_add(entry_term(str_word(r.names[i]), word_ahead(&r.vals[i])?));
+            }
+            Some(w)
+        }),
+        Value::Fcn(f) => cached_or(&f.h, || {
+            let mut w = fn_tag(f.dom.len());
+            for i in 0..f.dom.len() {
+                w = w.wrapping_add(entry_term(word_ahead(&f.dom[i])?, word_ahead(&f.vals[i])?));
+            }
+            Some(w)
+        }),
+        Value::Set(s) => cached_or(&s.h, || match &s.k {
+            SetK::Interval(lo, hi) if hi.saturating_sub(*lo) >= AHEAD_INTERVAL => None,
+            SetK::Interval(..) => value_word(v).ok(),
+            _ => {
+                let e = s.known_elems()?;
+                let mut w = set_tag(e.len());
+                for x in e {
+                    w = w.wrapping_add(elem_term(word_ahead(x)?));
+                }
+                Some(w)
+            }
+        }),
+        Value::Undef | Value::Closure(_) | Value::DefRef(_) | Value::LazyFcn(_) | Value::Thunk(_) => None,
+    }
+}
+/// A composite's cached word, or the one `f` computes, then cached.
+#[inline]
+fn cached_or(h: &Cell<u64>, f: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    match h.get() {
+        0 => {
+            let w = f()?;
+            h.set(w);
+            Some(w)
+        }
+        c => Some(c),
+    }
 }
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {

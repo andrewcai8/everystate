@@ -1025,8 +1025,9 @@ impl<'a> Checker<'a> {
     }
 
     /// The fingerprints of the successor rows of `s` (whose ids are `cur`), as `row_fingerprint` computes
-    /// them from values: a changed variable is one whose id differs. None where a value has no word (the
-    /// error is reported when the successor is fingerprinted from its values).
+    /// them from values: a changed variable is one whose id differs. None where a value's word cannot be had
+    /// without evaluating something (`word_ahead`): that successor is fingerprinted from its values in its
+    /// turn, where an error is reported.
     pub(crate) fn id_fingerprints(&self, s: &StateRef, cur: &[crate::hashcons::Id], pt: &ParentTerms, rows: &crate::stepcache::Rows, out: &mut Vec<Option<u64>>) {
         use crate::hashcons::NOT_INTERNED;
         let nv = self.nvars;
@@ -1053,9 +1054,13 @@ impl<'a> Checker<'a> {
                             if same_value(v, &pv[k]) {
                                 continue;
                             }
-                            match value_word(v) {
-                                Ok(w) => w,
-                                Err(_) => {
+                            // ahead of its turn only where hashing evaluates nothing: a lazy set enumerated
+                            // here would run its filter (a print, a command, TLCSet, TLCGet of the level or the
+                            // counts) or fail before the successors ahead of it are checked, where TLC and
+                            // 0.4.1 never get to it. Otherwise the successor is fingerprinted in its turn.
+                            match word_ahead(v) {
+                                Some(w) => w,
+                                None => {
                                     ok = false;
                                     break;
                                 }
@@ -1878,9 +1883,25 @@ impl<'a> Checker<'a> {
                         Some(fp) => known_fp = Some(fp),
                         None => {}
                     }
-                    StateData::new(row.iter().map(|&x| r.value(x)).collect())
+                    let t = StateData::new(row.iter().map(|&x| r.value(x)).collect());
+                    if known_fp.is_none() {
+                        // a successor whose word could not be had ahead of its turn (`id_fingerprints`):
+                        // fingerprinted now, at the level of the state expanded, as the flat search (and
+                        // 0.4.1) fingerprints every successor, so that a set filter reading the level sees
+                        // the one TLC gives it
+                        drop(r);
+                        ev.stats.generated.set(self.generated as i64); // (it can read the count)
+                        match self.fingerprint(&t) {
+                            Ok(fp) if self.fps.contains(fp) => continue,
+                            Ok(fp) => known_fp = Some(fp),
+                            Err(_) => {} // reported below, as when every successor is a state
+                        }
+                    }
+                    t
                 } else if flat {
                     self.generated += 1;
+                    // (counted before it is fingerprinted, which can read the count, as 0.4.1 counts it)
+                    ev.stats.generated.set(self.generated as i64);
                     let row = &rows[i * nv..(i + 1) * nv];
                     match self.row_fingerprint(&s, &pterms, row) {
                         // seen before: nothing else looks at this successor, so no state is built for it
