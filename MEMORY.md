@@ -8,10 +8,10 @@ it, and a counterexample some of whose states were dropped is printed by a new s
 worker that keeps them all, as 0.4.1 did. Verdicts, state counts, depth and traces are unchanged.
 The sections on review rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
 
-> On sync/upstream (upstream 0.4.4 rebuilt with the fork's guarantees, steps 1 to 3): every state is kept, as
-> upstream keeps them, and there is no -frontier-mb, archive or second search yet. The sections below up to
-> "Release minds-0.4.1.1" describe release 1's design, which steps 4 to 6 bring back; "Upstream sync" at the
-> end describes this branch.
+> On sync/upstream-2 (upstream 0.4.5 rebuilt with the fork's guarantees, steps 1 to 6): the design below is
+> back, on upstream's search on value ids, with release 2's archive (origin/main's "Perf 1" section) in front of
+> the new search. The sections below up to "Release minds-0.4.1.1" describe release 1's design; "Upstream
+> sync" at the end describes steps 1 to 3 and then steps 4 to 6.
 
 ## Where the bytes went
 
@@ -942,3 +942,126 @@ Gates, on E2B copies (8 vCPU) with the release build at 8b80132 (src as at 7e2bb
   memory or time on); every row both answer has the same verdict, every passing row the same counts, and 56
   violating rows other counts, all temporal properties (upstream's checks during the search, as in round 1).
   Time was not a gate (single runs: 22,036 s against 0.4.1's 26,028 on the rows both answer).
+
+## Upstream sync, steps 4 to 6, and the catch-up (branch sync/upstream-2)
+
+Steps 4 to 6 of UPSTREAM-1-PLAN on top of steps 1 to 3, the whole stack rebased first onto upstream `main` e019e61
+(0.4.5), so that every gate ran once, on the final base. Release 1's bounded memory and release 2's archive are back,
+written on upstream's search on value ids; every state the search found is still printable from the states
+themselves, never from a replay.
+
+### The catch-up (e019e61)
+
+Upstream added since b0fe0ff: 0adb04e (filters whose predicate reads the state through a LET, an argument or an
+instance are no longer taken for constants; an initial state is checked as soon as it is found, with workers too
+when Init or a check may have an effect; TLCDefer; a set of records, tuples or functions of more than 50 million
+elements fails before it is built; config scopes; SANY; variable order), 1a4bad0 (SVG operators, gzip in
+IOSerialize, finite k-subsets, CounterExample of a clean run, -noTE), da85581 (an opt-in SQLite state store,
+`-store sqlite:FILE`, behind a cargo feature our release does not enable, and the serialization moved from par.rs
+to codec.rs), and a WebAssembly rebuild, the 0.4.5 version and the Homebrew formula. The rebase conflicted in three
+places, each kept both sides (value.rs: `enum_size` beside `known_elems`; cli.rs and README: `-store` beside
+`-no-trace`); the wasm commit was dropped and rebuilt at the end. What it changed in our tests: one replay case,
+WorkersInitLevelDefinition, whose workers now report the initial state one worker reports (TLC's verdict), since
+0adb04e checks initial states as they are found when a check reads the level; its 3-worker outputs went.
+Nothing else in replay, membership, the grids or the fuzzer moved.
+
+### Step 4: memory
+
+- **The window.** `Checker::states` is a window over ids `base ..` (a VecDeque); a state leaves once it is expanded
+  (`release`), unless every state is kept (a recorded graph, a state store, an order-dependent evaluation,
+  `KEEP_ALL`) or the states held take less than a sixteenth of the budget (at most 256 MB: a small search keeps
+  everything and prints from it). The level of a state comes from the first id of each level (`level_start`), the
+  outdegrees from a histogram: a visited state costs its fingerprint-set slot, parent and action.
+- **The queue.** release 1's `queue.rs` (batches of consecutive states, spilled to unlinked temporary files past
+  `-frontier-mb`, a quarter of the available memory by default, read back in order), with u32 offsets and batches
+  shrunk when closed. The search on value ids holds each state as its row of ids there (4 bytes a variable), so a
+  frontier spills as rows; values that cannot be interned are kept beside it (`IdStore`) until their state leaves.
+  The search on values holds a state as a value, serialized in the queue once those held would pass the budget
+  (`hold`).
+- **The value table.** Measured first, on the largest rows at one worker with every state kept (cargo feature
+  `memstats`, `EVERYSTATE_MEM_STATS=1`, E2B copies; out/m1 to m4): it is at most 14.7 MB, under 1 byte per state —
+  connector-leader holder_account_lease 0.3 MB (2,038 values) at 36.4M states, invited-friend split_kept 14.7 MB at
+  16.9M, post_withholds_ack 2.6 MB at 15.5M, keyword_row_lost and sends_off 1.8 MB at 8–11M, cross-owner owner_sends
+  0.1 MB at 20.5M, and on the VIEW rows of send-once, which run on values, nothing. What took the memory was the
+  states (118 to 283 bytes of ids, about 730 as values), the fingerprint set (26 to 48 bytes) and the per-state
+  vectors (26 to 44): every state kept ran out of 15 GB of address space at 15 to 22 million states on six of the nine
+  rows. So the table's budget is a quarter of the available memory (`EVERYSTATE_TABLE_MB`), which these rows never
+  reach; it guards a model with many distinct values. Past it, at the start of a level, the table moves to a new
+  epoch that holds only what the states held refer to (`Checker::compact`): in id mode every held row is renumbered
+  (`hashcons::Moved` interns each value again, keeping its node), on values the held states keep their values. Every
+  cache of ids starts again: the step cache (`Plans::clear_cache`) and a skeleton's constant sets, whose values are
+  evaluated once and whose ids are taken again per epoch (`compile::Dom::Const`). Nothing is evaluated.
+  EVERYSTATE_TABLE_MB=0 compacts at every level (a test mode).
+- **Liveness and -dump** keep every state, as bytes past the budget and, with workers, the workers' bytes; nothing
+  rebuilds them all as values any more (upstream did, at the end and before every periodic check, which ran the
+  liveness rows out of memory at 4 workers). Liveness reads a state through `state_at` and keeps what it read
+  (`liveness::States`): every state decoded once, sharing with its parent the variables encoded the same, while they
+  fit the budget (release 2's preload), else the states read last in a table sized by it.
+- **A behaviour to a dropped state** is printed, where the archive does not hold it, by release 1's new search
+  (`cli::exact_run`, `host::Gate`, `host::Capture`), with every rule of review round 5.
+
+### Step 5: the archive
+
+release 2's archive (perf/speed-1 be5652a, bbaf0c2, c519757, and 85a89b2's gating): once the states stop being all
+kept, a state is written to an unlinked temporary file when it is released after being expanded, in id order, as
+only the variables it does not share with its parent: by identity on values, by id in id mode (equal ids are one
+node), whole where it is held serialized or numbered. `trace_to` reads a dropped state back from it, each a
+successor of the one before, so a behaviour is the very states the search found. The new search runs only when the
+archive gave up (`EVERYSTATE_ARCHIVE_MB`, a quarter of the available memory by default, or a state that cannot be
+serialized, or a file that cannot be written). `-no-trace` archives nothing. `-frontier-mb` is back in the usage,
+and test/replay.mjs, test/replay-fuzz.mjs and test/membership.mjs run their spilled modes again by default.
+
+### Step 6: the parallel search
+
+The workers' states go to the checker's queue as they are merged: serialized, or, in id mode, as the numbers of
+their values (`hold_numbered`; `Dict` moved to the checker so that `state_at` decodes them). `Par::store` and the
+whole-level frontier batch are gone; a level is searched a slice at a time (`Par::slice`: at least 1 MB or a batch
+of the queue, copied whole), upstream's `level_ids` (claims and `Firsts` per slice, in slice order, so the first
+occurrence of a fingerprint is still the one the sequential search meets first) or `Par::level` for a model that is
+not flat, and the states expanded are released and archived after each slice. The numbers of values are bounded as
+the table is: at a level boundary past the budget, the numbered states held are serialized (`Checker::renumber`)
+and a new `Dict` starts; a worker forgets the numbers of another numbering (`Dict::gen`), and past its share of the
+budget starts its table of values, its encodings and its step cache again between two jobs.
+
+### A set of more than 1,000,000 elements
+
+TLC 1.7.4 builds an enumerated set an element at a time in a `ValueVec`, whose `ensureCapacity` throws once its
+capacity is at `TLCGlobals.setBound` (1,000,000), read from the jar's bytecode: building a set of more elements
+fails with `Attempted to construct a set with too many elements (>1000000).`, wherever it happens. Probed on 75
+specifications (Init, a step, an invariant):
+
+| fails in TLC 1.7.4 | passes |
+|---|---|
+| a set comprehension of more than 1,000,000 elements, duplicates counted (`{i % 2 : i \in 1..1000001}`) | SUBSET (1..20) (1,048,576) held in a state, Cardinality, `\E`, CHOOSE, `=`, `\in`, ToString |
+| a filter keeping more than 1,000,000 | Cardinality of a product of 1,001,000 |
+| `\cup`, `\cap`, `\`, UNION of enumerated sets past it (`(1..1000001) \cup {0}`, `(1..1000002) \ {1}`) | an interval of 1,000,001 held; `(1..1000001) \ {1}` |
+| a set of functions, records or tuples past it held in a state, or compared with another set (`=`, `\in` a set of sets) | two products with the same factors compared; `\E`, `\subseteq` over one past it |
+| a function holding such a set | a function with a domain of 1,000,001 |
+
+everystate answered on all 36 such probes; it now fails at the same places (`value::SET_BOUND`, `converted_elems`),
+a set of functions, records or tuples from its count before any of it is enumerated, and reports a successor's
+failure without the behaviour, as TLC does (an initial state's with the state). 73 of the 75 as TLC; the other 2 a
+union of two comprehensions TLC 1.7.4 does not finish within 90 s, whose result holds 1,000,001 elements. 71 are
+cells of the whole-models grid; replay cases HugeProductState and HugeComprehensionStep (as TLC by
+test/replay-tlc.mjs).
+
+### Gates (E2B copies, 8 vCPU; the binary of 6ad469e, the stack's code)
+
+- npm test 0: node 155 pass of 159 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27
+  of 27, replay 112 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
+  test/store.test.ts with `--features sqlite`: 7 of 7 (upstream's store keeps every state, `hold_elsewhere`).
+- Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type
+  14,377 and 935, precedence 2,159, grouping 7, whole models 82 and 7 of 89, membership 2,826 and 6: 0 different and 0
+  unsound in each. Replay 112 of 112 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
+  epoch, numbering and worker tables at every level).
+- test/replay-tlc.mjs: 68 cases as TLC (ef6e0d8: 66); the others are ef6e0d8's.
+- test/replay-fuzz.mjs --tlc, six modes, seeds 301 to 304, 5,000 each: 12,577 identical in all six modes, 6,025
+  with TLC's verdict and counts where 0.4.1 differs, 309 errors where TLC fails too, 223 effects and 673 worker
+  cases as its rules allow, 193 outside them, each classified with TLC run on it: 179 have 0.4.1's verdict and counts
+  in every mode and differ in printing only (TLCSet("exit") 110, a level-reading definition 27, IOUtils 22, a lazy set
+  printed as TLC prints it 19, an ALIAS's TLCGet("level") 1), and 14 give another verdict with workers, each one 0.4.1
+  or ef6e0d8 gives with 3 workers too (level-reading definition races and TLCSet handed back). None is new here.
+  One of them, F301005687, passes under ef6e0d8 and this build where TLC reports an invariant violation and 0.4.1 a
+  deadlock: a zero-argument definition holding a filter that reads the level (TLC evaluates it once at the start)
+  meets the printing of a lazy set in a guard; a follow-up for the parity layer.
+- release-minds.yml dispatched on the branch: the four platforms build and pass the smoke test.
