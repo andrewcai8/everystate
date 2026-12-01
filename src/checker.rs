@@ -1350,6 +1350,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Successors can be kept as rows and looked up before a state is built for them (see `flat`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn is_flat(&self) -> bool {
         self.flat
     }
