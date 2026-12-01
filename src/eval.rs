@@ -1679,6 +1679,7 @@ impl Evaluator {
                         ctx: ctx.clone(),
                         cur: self.cur.borrow().clone(),
                         nxt: self.nxt.borrow().clone(),
+                        failed: Cell::new(false),
                     }))))));
                 }
                 let es = s.elems()?;

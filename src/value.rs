@@ -88,6 +88,9 @@ pub struct FilterSet {
     pub ctx: Option<Rc<Ctx>>,
     pub cur: StateRef,
     pub nxt: Option<StateRef>,
+    /// an enumeration or a membership test of this set failed: a behaviour or a message prints it as written
+    /// rather than evaluate its predicate again
+    pub failed: Cell<bool>,
 }
 
 pub enum SetK {
@@ -376,7 +379,11 @@ impl SetV {
             // a filter answers from its elements once they are known, as TLC's does once converted
             SetK::Filter(f) => match self.cache.get() {
                 Some(c) => Ok(bsearch(c, v)?.is_some()),
-                None => Ok(f.s.contains(v)? && ev().filter_test(f, v)?),
+                None => {
+                    let r = f.s.contains(v).and_then(|b| Ok(b && ev().filter_test(f, v)?));
+                    f.failed.set(f.failed.get() || r.is_err());
+                    r
+                }
             },
         }
     }
@@ -577,7 +584,9 @@ impl SetV {
                 if !f.s.enumerable() {
                     return self.not_enum();
                 }
-                sort_dedup(ev().filter_elems(f)?)
+                let r = ev().filter_elems(f).and_then(sort_dedup);
+                f.failed.set(f.failed.get() || r.is_err());
+                r
             }
         }
     }
@@ -1450,20 +1459,23 @@ fn is_ident(s: &str) -> bool {
         && !(s.chars().count() > 3 && (s.starts_with("WF_") || s.starts_with("SF_")))
 }
 
-thread_local! {
-    static FMT_ERR: std::cell::RefCell<Option<Box<Fail>>> = const { std::cell::RefCell::new(None) };
+/// What a print does where TLC's print fails (TLC's `swallow`): a set it cannot count or enumerate, or an error
+/// in evaluating a part of one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pr {
+    /// ToString, Print and PrintT: the print fails with the first error and evaluates nothing after it.
+    Strict,
+    /// A behaviour, -json, an ALIAS, a dot graph or a message: the set prints as it is written, as TLC swallows
+    /// the error there, and a set filter that failed is not evaluated again.
+    Shown,
 }
-/// Like `fmt`, but reports an error raised while enumerating a lazy set that has to be printed
-/// (the TypeScript `fmt` throws in that case).
+/// The value as ToString, Print and PrintT print it, or the first error where TLC's print fails there.
 pub fn fmt_checked(v: &Value) -> R<String> {
-    FMT_ERR.with(|c| *c.borrow_mut() = None);
-    let s = fmt(v);
-    match FMT_ERR.with(|c| c.borrow_mut().take()) {
-        Some(e) => Err(e),
-        None => Ok(s),
-    }
+    let mut o = String::new();
+    w_value(v, &mut o, Pr::Strict)?;
+    Ok(o)
 }
-
+/// The value as a behaviour or a message prints it.
 pub fn fmt(v: &Value) -> String {
     let mut o = String::new();
     fmt_into(v, &mut o);
@@ -1471,26 +1483,33 @@ pub fn fmt(v: &Value) -> String {
 }
 pub fn fmt_set(s: &SetV) -> String {
     let mut o = String::new();
-    fmt_set_into(s, &mut o);
+    let _ = w_set(s, &mut o, Pr::Shown); // (a print that is shown fails nowhere)
     o
 }
-fn join(items: &[Value], sep: &str, o: &mut String) {
+pub fn fmt_into(v: &Value, o: &mut String) {
+    let _ = w_value(v, o, Pr::Shown); // (a print that is shown fails nowhere)
+}
+fn w_join(items: &[Value], sep: &str, o: &mut String, p: Pr) -> R<()> {
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
             o.push_str(sep);
         }
-        fmt_into(x, o);
+        w_value(x, o, p)?;
     }
+    Ok(())
 }
-/// Notes the first error a print meets: `fmt_checked` (ToString, Print, PrintT) fails with it, and a trace or a
-/// message prints the set as it is written, as TLC swallows it there.
-fn fmt_fail(e: Box<Fail>) {
-    FMT_ERR.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_none() {
-            *c = Some(e);
-        }
-    });
+fn w_elems(e: &[Value], o: &mut String, p: Pr) -> R<()> {
+    o.push('{');
+    w_join(e, ", ", o, p)?;
+    o.push('}');
+    Ok(())
+}
+/// What a print does with an error: a strict one fails with it, a shown one goes on (with the set as written).
+fn met(e: Box<Fail>, p: Pr) -> R<()> {
+    match p {
+        Pr::Strict => Err(e),
+        Pr::Shown => Ok(()),
+    }
 }
 /// TLC prints SUBSET S as its elements when S has fewer than 7, and a set of functions, records or tuples of
 /// fewer than 2000 elements as its elements (SubsetValue, SetOfFcnsValue, SetOfRcdsValue and
@@ -1546,57 +1565,52 @@ fn not_enumerable(s: &SetV) -> Box<Fail> {
     };
     Box::new(Fail::Tla(TlaError { msg, loc: None, module: None, kind: "eval" }))
 }
-fn fmt_set_into(s: &SetV, o: &mut String) {
+fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
     match &s.k {
-        SetK::Enum(e) => {
-            o.push('{');
-            join(e, ", ", o);
-            o.push('}');
-        }
+        SetK::Enum(e) => w_elems(e, o, p),
         // (TLC prints an empty interval as the empty set)
-        SetK::Interval(lo, hi) if hi < lo => o.push_str("{}"),
+        SetK::Interval(lo, hi) if hi < lo => {
+            o.push_str("{}");
+            Ok(())
+        }
         SetK::Interval(lo, hi) => {
             o.push_str(&format!("{}..{}", lo, hi));
+            Ok(())
         }
         SetK::Subset(_) | SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) => {
             let bound = if matches!(s.k, SetK::Subset(_)) { PRINT_SUBSET_BASE } else { PRINT_ENUM_BOUND };
             match print_count(s) {
                 Ok(n) if n < bound => match s.elems() {
-                    Ok(e) => {
-                        o.push('{');
-                        join(e, ", ", o);
-                        o.push('}');
-                        return;
-                    }
-                    Err(e) => fmt_fail(e),
+                    Ok(e) => return w_elems(e, o, p),
+                    Err(e) => met(e, p)?,
                 },
                 Ok(_) => {}
-                Err(e) => fmt_fail(e),
+                Err(e) => met(e, p)?,
             }
-            fmt_written(s, o);
+            w_written(s, o, p)
         }
+        // kept lazy only where it cannot be enumerated (FiniteSetsExt's kSubset, as TLC 1.7.4 runs the module's
+        // definition, a filter of SUBSET S, which TLC cannot enumerate there either)
         SetK::KSubset(k, _) if *k != 0 => {
-            // kept lazy only where it cannot be enumerated (FiniteSetsExt's kSubset, as TLC 1.7.4 runs the
-            // module's definition, a filter of SUBSET S, which TLC cannot enumerate there either)
-            fmt_fail(not_enumerable(s));
-            fmt_written(s, o);
+            met(not_enumerable(s), p)?;
+            w_written(s, o, p)
         }
-        _ => fmt_written(s, o),
+        _ => w_written(s, o, p),
     }
 }
 /// A set as it is written: what TLC prints for a lazy set it does not enumerate.
-fn fmt_written(s: &SetV, o: &mut String) {
+fn w_written(s: &SetV, o: &mut String, p: Pr) -> R<()> {
     match &s.k {
-        SetK::Enum(_) | SetK::Interval(..) => fmt_set_into(s, o),
+        SetK::Enum(_) | SetK::Interval(..) => return w_set(s, o, p),
         SetK::Subset(b) => {
             o.push_str("SUBSET ");
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
         }
         SetK::FcnSet(d, r) => {
             o.push('[');
-            fmt_set_into(d, o);
+            w_set(d, o, p)?;
             o.push_str(" -> ");
-            fmt_set_into(r, o);
+            w_set(r, o, p)?;
             o.push(']');
         }
         SetK::RecSet(names, sets) => {
@@ -1607,7 +1621,7 @@ fn fmt_written(s: &SetV, o: &mut String) {
                 }
                 o.push_str(&str_of(names[i]));
                 o.push_str(": ");
-                fmt_set_into(&sets[i], o);
+                w_set(&sets[i], o, p)?;
             }
             o.push(']');
         }
@@ -1617,13 +1631,13 @@ fn fmt_written(s: &SetV, o: &mut String) {
                 if i > 0 {
                     o.push_str(" \\X ");
                 }
-                fmt_set_into(x, o);
+                w_set(x, o, p)?;
             }
             o.push(')');
         }
         SetK::Seq(b) => {
             o.push_str("Seq(");
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
             o.push(')');
         }
         SetK::Inf(k) => o.push_str(match k {
@@ -1636,30 +1650,29 @@ fn fmt_written(s: &SetV, o: &mut String) {
         SetK::KSubset(0, _) => o.push_str("{{}}"),
         SetK::KSubset(k, b) => {
             o.push_str(&format!("kSubset({}, ", k));
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
             o.push(')');
         }
         _ => {
             // a union, intersection, difference, UNION or filter: its elements, as TLC prints it, or where TLC
-            // cannot enumerate it, a failure
-            if s.enumerable() {
-                match s.elems() {
-                    Ok(e) => {
-                        o.push('{');
-                        join(e, ", ", o);
-                        o.push('}');
-                        return;
+            // cannot enumerate it, a failure (a filter that failed before is not evaluated again)
+            let failed = matches!(&s.k, SetK::Filter(f) if f.failed.get());
+            if !(failed && p == Pr::Shown) {
+                if s.enumerable() {
+                    match s.elems() {
+                        Ok(e) => return w_elems(e, o, p),
+                        Err(e) => met(e, p)?,
                     }
-                    Err(e) => fmt_fail(e),
+                } else {
+                    met(not_enumerable(s), p)?;
                 }
-            } else {
-                fmt_fail(not_enumerable(s));
             }
             o.push_str(&s.desc());
         }
     }
+    Ok(())
 }
-pub fn fmt_into(v: &Value, o: &mut String) {
+fn w_value(v: &Value, o: &mut String, p: Pr) -> R<()> {
     match v {
         Value::Undef => o.push_str("<undefined>"),
         Value::Int(i) => o.push_str(&i.to_string()),
@@ -1668,7 +1681,7 @@ pub fn fmt_into(v: &Value, o: &mut String) {
         Value::Model(m) => o.push_str(&str_of(*m)),
         Value::Tuple(t) => {
             o.push_str("<<");
-            join(t, ", ", o);
+            w_join(t, ", ", o, p)?;
             o.push_str(">>");
         }
         Value::Record(r) => {
@@ -1686,7 +1699,7 @@ pub fn fmt_into(v: &Value, o: &mut String) {
                     fmt_str(n, o);
                 }
                 o.push_str(if rec { " |-> " } else { " :> " });
-                fmt_into(&r.vals[i], o);
+                w_value(&r.vals[i], o, p)?;
             }
             o.push(if rec { ']' } else { ')' });
         }
@@ -1696,16 +1709,17 @@ pub fn fmt_into(v: &Value, o: &mut String) {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                fmt_into(&f.dom[i], o);
+                w_value(&f.dom[i], o, p)?;
                 o.push_str(" :> ");
-                fmt_into(&f.vals[i], o);
+                w_value(&f.vals[i], o, p)?;
             }
             o.push(')');
         }
-        Value::Set(s) => fmt_set_into(s, o),
+        Value::Set(s) => w_set(s, o, p)?,
         Value::Closure(c) => o.push_str(&format!("<operator {}>", c.name)),
         Value::DefRef(d) => o.push_str(&format!("<operator {}>", d.def.name)),
         Value::LazyFcn(_) => o.push_str("<lazy function>"),
         Value::Thunk(_) => o.push_str("<operator>"),
     }
+    Ok(())
 }
