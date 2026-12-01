@@ -711,7 +711,21 @@ Gates, on E2B copies (8 vCPU), at f7aeae5/d4d4050:
   same set written out agree, as in TLC), 31 extend IOUtils (not in TLC 1.7.4), 11 TLC's verdict with other
   counts, 8 a level-reading filter in an action property, 2 refusals, 1 the level-reading definition race.
 - Step 3: test/replay.mjs, 110 cases in 1w, 3w, 1w-notrace and 3w-notrace, with the step cache as is, always
-  and off; npm test 0 (node 128 of 128); cargo test --release 6 of 6.
+  and off; npm test 0 (node 128 of 128); cargo test --release 6 of 6. release-minds.yml, dispatched on the
+  branch, builds and smoke-tests the four platforms.
+- The Minds corpus (3,428 rows at monorepo main f0ef76dea48, as phase 1 ran it: 20 E2B copies, 0.4.1, upstream
+  b0fe0ff and this branch at fad2d89 alternating per row, 600 s at 4 workers, 900 s at one, killed past 14 GB;
+  f7aeae5 changes only how a level-reading filter is fingerprinted by the workers, which no Minds row has):
+  no wrong verdict in any build. At 4 workers 0.4.1, upstream and this branch answer 3,277, 3,302 and 3,355
+  rows (the 53 more are connector-frames, which only this branch parses; out of memory 61, 38, 38; timeouts
+  37, 35, 35); at one worker 3,178, 3,196 and 3,248 of the rows each ran. Every passing row has the same
+  counts in all three; every violating row this branch's and upstream's (56 differ from 0.4.1: upstream's
+  temporal checks during the search). Time on the rows all three answer, sum of medians: at 4 workers
+  26,090 / 22,273 / 22,187 s (this branch 0.85x 0.4.1, 1.00x upstream; passing 0.90x and 1.00x, violating
+  0.54x and 0.99x); at one worker 12,332 / 10,671 / 10,587 s (0.86x, 0.99x). Peak RSS against upstream: median
+  1.00 at 4 workers (0.96 to 1.02) and at one (0.90 to 1.11). No row is slower than upstream by more than 10%
+  at 4 workers; at one worker one was in single runs (invite-nudge abandon_releases, 1.18x), and five runs
+  each put it at 1.03x (10.92 against 10.64 s, both with one run near 12.5 s).
 
 What upstream's own new paths do with effects (checked, pinned by LivenessPeriodicEffects and
 SafetyShapedEffects): the temporal checks during the search (-lncheck default, first at 65,536 expanded
