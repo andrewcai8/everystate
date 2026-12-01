@@ -42,8 +42,8 @@
 //
 // usage: node test/replay-fuzz.mjs --base <0.4.1 binary> [--bin <binary>] [--n 1000] [--seed 1]
 //          [--from I] [--jobs N] [--timeout SEC] [--keep DIR] [--print] [--tlc <command>] [--modes 1w,3w]
-//   --modes runs the modes named (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch); 1w,3w by default, the
-//   modes this build has. The version in the banner is not compared.
+//   --modes runs the modes named (1w, mb0, 3w, 3w-mb0, mb0-noarch, 3w-mb0-noarch); all six by default.
+//   The version in the banner is not compared.
 //   specification I of seed S is F<S * 1000003 + I>; --from starts at I (to run one again: --n 1)
 //   --print writes the specification of seed --seed (an index of 0) and stops.
 //   --families draws only from the families named (views, levelDef, stepCache, lazyOps, effects, disagree,
@@ -84,8 +84,7 @@ const ALL_MODES = {
   'mb0-noarch': ['-frontier-mb 0 with no archive', ['-frontier-mb', '0'], noArchive],
   '3w-mb0-noarch': ['3 workers -frontier-mb 0 with no archive', ['-workers', '3', '-frontier-mb', '0'], { ...par, ...noArchive }],
 };
-// --modes: the modes this build has (1w,3w until -frontier-mb and the archive come back)
-const MODES = opt('--modes', '1w,3w').split(',').map(m => ALL_MODES[m] ?? (() => { throw new Error(`unknown mode ${m}`); })());
+const MODES = opt('--modes', Object.keys(ALL_MODES).join(',')).split(',').map(m => ALL_MODES[m] ?? (() => { throw new Error(`unknown mode ${m}`); })());
 const TLC = opt('--tlc', '');
 
 function rng(seed) { // mulberry32
