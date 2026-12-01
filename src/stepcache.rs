@@ -596,6 +596,10 @@ pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option
                 if (m == IN) == *add {
                     continue;
                 }
+                if *add && len >= crate::value::SET_BOUND {
+                    // (as `set_one`: the union that builds it refuses a set past TLC's bound)
+                    return None;
+                }
                 let te = elem_term(*we);
                 if *add {
                     w = w.wrapping_sub(set_tag(len)).wrapping_add(set_tag(len + 1)).wrapping_add(te);
