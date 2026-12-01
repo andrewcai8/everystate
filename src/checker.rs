@@ -701,6 +701,9 @@ pub struct Checker<'a> {
     /// keep every state alive then, so the search runs on values, values are not interned, and the
     /// step cache, whose keys are ids of interned values, is off.
     pub(crate) ext: Option<Box<crate::store::Stored>>,
+    /// live heap bytes when the search started (feature `memstats`)
+    #[cfg(feature = "memstats")]
+    pub(crate) mem_base: usize,
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
@@ -807,7 +810,58 @@ impl<'a> Checker<'a> {
             live_hit: None,
             #[cfg(not(target_arch = "wasm32"))]
             par: None,
+            #[cfg(feature = "memstats")]
+            mem_base: 0,
         }
+    }
+
+    /// With EVERYSTATE_MEM_STATS (feature `memstats`): the live heap bytes, on standard error, split by
+    /// what holds them, in all and per state found.
+    #[cfg(feature = "memstats")]
+    pub(crate) fn mem_report(&self, tag: &str) {
+        if std::env::var_os("EVERYSTATE_MEM_STATS").is_none() {
+            return;
+        }
+        let mb = |b: usize| b as f64 / 1048576.0;
+        let n = self.states.len().max(1);
+        let fps = self.fps.capacity() * 12;
+        let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.level.capacity() + self.act.capacity() + self.inits.capacity() + self.outdeg.capacity()) * 4;
+        let rows = self.store.ids.capacity() * 4 + self.store.opaque.capacity() * 16;
+        let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
+        #[cfg(not(target_arch = "wasm32"))]
+        let serialized = self.par.as_ref().map_or(0, |p| p.bytes());
+        #[cfg(target_arch = "wasm32")]
+        let serialized = 0;
+        let (table_n, table) = (crate::hashcons::len(), crate::hashcons::bytes());
+        let cache = self.plans.as_ref().map_or(0, |p| p.cache_bytes());
+        let live = crate::memstats::live();
+        let rest = live as isize - self.mem_base as isize - (fps + vecs + rows + graph + serialized + table + cache) as isize;
+        eprintln!(
+            "mem {} lvl={} states={} queue={} live={:.1}MB peak={:.1}MB base={:.1}MB fps={:.1}MB vecs={:.1}MB rows={:.1}MB graph={:.1}MB serialized={:.1}MB table={:.1}MB ({} values) stepcache={:.1}MB rest={:.1}MB | per state: live={:.0}B fps={:.1}B vecs={:.1}B rows={:.1}B serialized={:.1}B table={:.1}B rest={:.0}B",
+            tag,
+            self.cur_level,
+            self.states.len(),
+            self.states.len() - self.head.min(self.states.len()),
+            mb(live),
+            mb(crate::memstats::peak()),
+            mb(self.mem_base),
+            mb(fps),
+            mb(vecs),
+            mb(rows),
+            mb(graph),
+            mb(serialized),
+            mb(table),
+            table_n,
+            mb(cache),
+            rest as f64 / 1048576.0,
+            (live - self.mem_base.min(live)) as f64 / n as f64,
+            fps as f64 / n as f64,
+            vecs as f64 / n as f64,
+            rows as f64 / n as f64,
+            serialized as f64 / n as f64,
+            table as f64 / n as f64,
+            rest as f64 / n as f64,
+        );
     }
 
     /// State `i`. The states found by the parallel search are kept serialized and rebuilt on demand.
@@ -1661,8 +1715,12 @@ impl<'a> Checker<'a> {
 
     pub fn run(&mut self, events: &mut dyn Events) -> CheckResult {
         let r = self.search(events);
+        #[cfg(feature = "memstats")]
+        self.mem_report("search-end");
         #[cfg(not(target_arch = "wasm32"))]
         crate::par::finish(self);
+        #[cfg(feature = "memstats")]
+        self.mem_report("after-finish");
         if let (Some(p), true) = (&self.plans, std::env::var_os("EVERYSTATE_EVAL_STATS").is_some()) {
             eprint!("{}", p.report());
         }
@@ -1672,6 +1730,10 @@ impl<'a> Checker<'a> {
     fn search(&mut self, events: &mut dyn Events) -> CheckResult {
         let m = self.model;
         self.t_start = self.ev.host.borrow().now_ms();
+        #[cfg(feature = "memstats")]
+        {
+            self.mem_base = crate::memstats::live();
+        }
         if let Some(r) = self.check_assumptions() {
             return r;
         }
@@ -1717,8 +1779,15 @@ impl<'a> Checker<'a> {
             r.print_summary = false;
             return r;
         }
+        #[cfg(feature = "memstats")]
+        let mut last_lvl = 0u32;
         while self.head < self.states.len() && !ev.stats.stop_requested.get() {
             let sid = self.head;
+            #[cfg(feature = "memstats")]
+            if self.level[sid] != last_lvl {
+                last_lvl = self.level[sid];
+                self.mem_report("level");
+            }
             if sid == self.live_next {
                 // a periodic liveness check is due before state `sid` is expanded (par.rs: the same
                 // test in the merge, so that the check sees the same graph with any number of workers)

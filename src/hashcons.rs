@@ -74,13 +74,30 @@ struct Table {
     /// open addressing over ids, 0 = empty
     slots: Vec<u32>,
     mask: usize,
+    /// what the nodes the table holds take, about (`node_bytes`), with their entries
+    bytes: usize,
+}
+
+/// About what a node the table holds takes on the heap: its allocation and the vector of its children
+/// (which are entries of their own), plus its entry in the table.
+fn node_bytes(v: &Value) -> usize {
+    use std::mem::size_of;
+    const ENTRY: usize = size_of::<Value>() + 8 + 4 + 8;
+    ENTRY
+        + match v {
+            Value::Tuple(t) => 16 + size_of::<TupleV>() + t.e.capacity() * size_of::<Value>(),
+            Value::Record(r) => 16 + size_of::<RecordV>() + r.vals.capacity() * size_of::<Value>(),
+            Value::Fcn(f) => 16 + size_of::<FcnV>() + f.vals.capacity() * size_of::<Value>(),
+            Value::Set(s) => 16 + size_of::<SetV>() + s.known_elems().map_or(0, |e| e.len() * size_of::<Value>()),
+            _ => 0,
+        }
 }
 
 impl Table {
     fn new() -> Table {
         let epoch = (NEXT_EPOCH.fetch_add(1, Ordering::Relaxed) as u64) << 32;
         EPOCH.with(|e| e.set(epoch));
-        Table { epoch, vals: vec![Value::Undef], words: vec![0], shapes: vec![0], slots: vec![0; 1 << 12], mask: (1 << 12) - 1 }
+        Table { epoch, vals: vec![Value::Undef], words: vec![0], shapes: vec![0], slots: vec![0; 1 << 12], mask: (1 << 12) - 1, bytes: 0 }
     }
 
     #[inline]
@@ -149,6 +166,7 @@ impl Table {
         let id = self.vals.len();
         assert!(id < IMMEDIATE as usize, "more than 2^30 distinct values");
         self.slots[slot] = id as u32;
+        self.bytes += node_bytes(&node);
         self.shapes.push(Shape::of(&node).pack());
         self.vals.push(node);
         self.words.push(w);
@@ -515,6 +533,14 @@ pub fn reset() {
 /// Number of values interned on this thread since the last `reset` (scalars included).
 pub fn len() -> usize {
     TABLE.with(|t| t.borrow().vals.len() - 1)
+}
+
+/// About the bytes this thread's table holds: its nodes (`node_bytes`) and its index.
+pub fn bytes() -> usize {
+    TABLE.with(|t| {
+        let t = t.borrow();
+        t.bytes + t.slots.len() * 4
+    })
 }
 
 #[cfg(test)]

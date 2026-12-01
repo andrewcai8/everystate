@@ -15,6 +15,8 @@ pub mod host;
 pub mod intern;
 pub mod lexer;
 pub mod liveness;
+#[cfg(feature = "memstats")]
+pub mod memstats;
 pub mod model;
 pub mod modules;
 #[cfg(not(target_arch = "wasm32"))]
