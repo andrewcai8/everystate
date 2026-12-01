@@ -354,5 +354,33 @@
  "Huge_tostring_cross": {
   "es": "tlc",
   "tlc": "ok 1"
+ },
+ "Huge_fcn40_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcn40_inv": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cross_1e10_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_rec_subset40_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_rec_subset40_inv": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcn40_in_setofsets": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_card_fcn30": {
+  "es": "tlc",
+  "tlc": "ok 1"
  }
 }
