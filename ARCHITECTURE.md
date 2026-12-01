@@ -296,7 +296,9 @@ Simulation and conformance use `Checker::successors` or `Evaluator::enumerate` d
 
 ## The state store
 
-By default every state the search finds stays in memory until the run ends. With a state store
+By default a state is held until it is expanded (`Checker::states` is a window over ids `base ..`, see
+MEMORY.md "Upstream sync, steps 4 to 6"), the frontier within `-frontier-mb` and spilled past it
+(`queue.rs`), and archived when it is released. With a state store
 (`-store sqlite:FILE`, or `store` in the JavaScript API) the states are kept in a SQLite database
 instead, and the result is the same: verdict, counts, depth, counterexample.
 
@@ -403,9 +405,10 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
   value computed whole; `EVERYSTATE_VERIFY_DELTAS=1` checks it during a run.
 - **The value representation**: `codec.rs` serialises every variant (`T_*` tags); `stepcache::vsize` sizes
   them; `checker::permute` maps model values through them.
-- **Where a new state is kept**: `compute_init` and the loop of `Checker::search` push it as a row of
-  ids (`idmode`), to the state store (`ext`) or to `states`; `state_at` reads all three (and the
-  parallel search's bytes).
+- **Where a new state is kept**: `compute_init` and the loop of `Checker::search` hold it as a row of
+  ids in the queue (`idmode`, `hold_row`), in the state store (`ext`), as a value or serialized past the
+  budget (`hold`), and the parallel merge serialized or numbered (`hold_queued`, `hold_numbered`);
+  `state_at` reads every form, and the archive takes each when it is released (`Checker::release`).
 - **The statements of the state store** (`store::sql`) are listed in `test/store.test.ts`, which fails
   on any other statement.
 
