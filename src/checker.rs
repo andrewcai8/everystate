@@ -1120,15 +1120,29 @@ impl<'a> Checker<'a> {
         self.shared.push_back(WHOLE);
         self.states.push_back(self.queued.clone());
     }
-    /// Holds a new state, which the parallel search found in id mode, as the numbers of its values.
+    /// Holds a new state, which the parallel search found in id mode, as the numbers of its values; which of
+    /// them are its parent's (held numbered too, as the level it expands is) is noted for the archive, by
+    /// number: equal numbers are equal encodings.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn hold_numbered(&mut self, nums: &[u32]) {
+    pub(crate) fn hold_numbered(&mut self, nums: &[u32], parent: usize) {
+        let mut shared = WHOLE;
+        if nums.len() < 64 && parent >= self.base && Rc::ptr_eq(&self.states[parent - self.base], &self.numbered) {
+            let mut m = 0u64;
+            self.queue.with(parent, |b| {
+                for (k, c) in b.chunks_exact(4).enumerate() {
+                    if u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == nums[k] {
+                        m |= 1 << k;
+                    }
+                }
+            });
+            shared = m;
+        }
         self.queue.push_with(self.count(), |out| {
             for x in nums {
                 out.extend_from_slice(&x.to_le_bytes());
             }
         });
-        self.shared.push_back(WHOLE);
+        self.shared.push_back(shared);
         self.states.push_back(self.numbered.clone());
     }
     /// The states held as numbers of values (`numbered`), serialized instead, so that the numbers can
@@ -1184,6 +1198,25 @@ impl<'a> Checker<'a> {
     /// states held take a sixteenth of the queue's memory budget (at most 256 MB), they are all kept too,
     /// so that a behaviour of a small search is printed from its states. A behaviour to a state that was
     /// forgotten is printed by a new search (`cli::exact_run`).
+    /// Archives numbered state `i` as the encodings of the values it does not share with its parent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn archive_numbered(&mut self, i: usize, shared: u64) {
+        let dict = self.dict.as_ref().expect("the numbers of values");
+        let (archive, nvars) = (&mut self.archive, self.nvars);
+        self.queue.with(i, |b| {
+            archive.push_delta(i, shared, nvars, |out| {
+                for (k, c) in b.chunks_exact(4).enumerate() {
+                    if shared >> k & 1 == 0 {
+                        dict.encode(u32::from_le_bytes([c[0], c[1], c[2], c[3]]), out);
+                    }
+                }
+            })
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn archive_numbered(&mut self, _i: usize, _shared: u64) {
+        unreachable!("WebAssembly has no workers to number states")
+    }
     pub(crate) fn release(&mut self) {
         if self.keep {
             return;
@@ -1224,6 +1257,8 @@ impl<'a> Checker<'a> {
                         WHOLE => self.archive.push_state(i, &t, self.nvars),
                         shared => self.archive.push_shared(i, &t, shared, self.nvars),
                     }
+                } else if Rc::ptr_eq(s, &self.numbered) && shared != WHOLE {
+                    self.archive_numbered(i, shared);
                 } else if Rc::ptr_eq(s, &self.numbered) || Rc::ptr_eq(s, &self.empty) {
                     match self.bytes_of_state(i) {
                         Some(b) => self.archive.push(i, &b),

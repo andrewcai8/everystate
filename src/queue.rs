@@ -530,6 +530,24 @@ impl Archive {
             self.flush();
         }
     }
+    /// Adds state `id`, the next one, as `push_shared` writes it, from the encodings (`codec::ser_var`) of the
+    /// variables it does not share with its parent, which `vars` appends in order.
+    pub fn push_delta(&mut self, id: usize, shared: u64, nvars: usize, vars: impl FnOnce(&mut Vec<u8>)) {
+        if self.frozen {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        open.bytes.push(DELTA);
+        for byte in 0..nvars.div_ceil(8) {
+            open.bytes.push((shared >> (8 * byte)) as u8);
+        }
+        vars(&mut open.bytes);
+        open.offs.push(open.bytes.len() as u32);
+        if open.bytes.len() >= ARCHIVE_CHUNK {
+            self.flush();
+        }
+    }
     /// Writes a `HELD` record for `s`, which it keeps as it is.
     fn keep(open: &mut Batch, kept: &mut Vec<StateRef>, s: &StateRef) {
         open.bytes.push(HELD);
