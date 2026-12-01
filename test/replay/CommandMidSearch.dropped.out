@@ -14,7 +14,7 @@ Error: Invariant Inv is violated.
 38 states generated, 38 distinct states found, 3 states left on queue.
 The depth of the complete state graph search is 10.
 Finished in at (T)
-everystate: the behavior is not printed: the search ran a command, wrote a file or read the clock, which a second search would do again.
+everystate: the behavior is not printed: the search ran a command, wrote a file, printed a line or read the clock, which a second search would do again.
 exit 12
 side.log:
 ran
