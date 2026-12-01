@@ -556,9 +556,13 @@ impl IdStore {
     }
     /// Appends the row of state `id`, a successor row of `rows`, to `out`, interning the values it holds
     /// as values (those that cannot be interned are kept here).
-    fn encode_row(&mut self, id: usize, row: &[crate::hashcons::Id], rows: &crate::stepcache::Rows, out: &mut Vec<u8>) {
+    /// Returns the variables the row shares with `parent`, the row its parent is held as (`Checker::shared`):
+    /// those of the same id (the same value, and the same node: the step left it untouched or made the very
+    /// value again), apart from the values kept here, each a value of its own.
+    fn encode_row(&mut self, id: usize, row: &[crate::hashcons::Id], rows: &crate::stepcache::Rows, parent: &[crate::hashcons::Id], out: &mut Vec<u8>) -> u64 {
         use crate::hashcons::NOT_INTERNED;
-        for &x in row {
+        let mut shared = 0u64;
+        for (k, &x) in row.iter().enumerate() {
             let y = if x >= NOT_INTERNED {
                 let v = rows.value(x);
                 match crate::hashcons::id(&v) {
@@ -568,11 +572,15 @@ impl IdStore {
             } else {
                 x
             };
+            if y < NOT_INTERNED && parent.get(k) == Some(&y) {
+                shared |= 1 << (k & 63);
+            }
             out.extend_from_slice(&y.to_le_bytes());
         }
+        if self.nv < 64 { shared } else { WHOLE }
     }
-    /// Appends the row of state `id`, whose variables are `vals`, to `out`.
-    fn encode_values(&mut self, id: usize, vals: &[Value], out: &mut Vec<u8>) {
+    /// Appends the row of state `id`, whose variables are `vals`, to `out` (an initial state: archived whole).
+    fn encode_values(&mut self, id: usize, vals: &[Value], out: &mut Vec<u8>) -> u64 {
         for v in &vals[..self.nv] {
             let y = match crate::hashcons::id(v) {
                 Some(x) => x,
@@ -580,6 +588,7 @@ impl IdStore {
             };
             out.extend_from_slice(&y.to_le_bytes());
         }
+        WHOLE
     }
     /// Forgets the values of the states before `base`.
     fn release(&mut self, base: usize) {
@@ -737,8 +746,15 @@ pub struct Checker<'a> {
     serialize: bool,
     /// about what a state held as a value costs, in bytes
     value_bytes: usize,
-    /// a buffer for serializing a state, and the row of the state being expanded in id mode
+    /// a buffer for serializing a state
     ser_buf: Vec<u8>,
+    /// Every state found, serialized, on disk once the states stop being all kept (see `release`): a
+    /// behaviour to a state no longer held is printed from it.
+    pub(crate) archive: crate::queue::Archive,
+    /// For each state held, the variables it shares with its parent (bit k: variable k is the parent's,
+    /// by identity of the values, or by id in id mode), or `WHOLE`: what the archive needs of it, which it
+    /// takes when the state is released.
+    shared: std::collections::VecDeque<u64>,
     /// The state store, when the states are not kept in memory (`CheckOptions::store`). `states` then
     /// holds the placeholder `empty` for every state, as in `idmode`: a new state goes to the store as
     /// bytes, and is read back to be expanded (`Stored::next`) or looked at (`state_at`). Nothing may
@@ -751,6 +767,10 @@ pub struct Checker<'a> {
 }
 
 pub const NO_PARENT: u32 = u32::MAX;
+
+/// A held state is archived whole (`Checker::shared`): it has no parent, it is held serialized, or the
+/// model has more variables than a mask has bits.
+const WHOLE: u64 = u64::MAX;
 
 /// Every state is kept, as everystate 0.4.1 kept them: set by the WebAssembly build, which cannot start
 /// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
@@ -869,6 +889,8 @@ impl<'a> Checker<'a> {
             serialize: false,
             value_bytes: 0,
             ser_buf: vec![],
+            archive: Default::default(),
+            shared: Default::default(),
             ext,
             level_end: usize::MAX,
             last_progress: 0.0,
@@ -1013,7 +1035,7 @@ impl<'a> Checker<'a> {
     /// Holds a new state until it is expanded: as a value, or serialized in the queue once the states held
     /// would take more than the queue's memory budget as values. What a value costs is estimated from the
     /// serialized size of one state in 1024.
-    fn hold(&mut self, t: &StateRef) {
+    fn hold(&mut self, t: &StateRef, parent: Option<&StateRef>) {
         let id = self.count();
         if self.serialize || id % 1024 == 0 {
             let mut buf = std::mem::take(&mut self.ser_buf);
@@ -1022,6 +1044,7 @@ impl<'a> Checker<'a> {
                 if self.serialize {
                     self.queue.push(id, &buf);
                     self.states.push_back(self.queued.clone());
+                    self.shared.push_back(WHOLE);
                     self.ser_buf = buf;
                     return;
                 }
@@ -1031,13 +1054,26 @@ impl<'a> Checker<'a> {
             }
             self.ser_buf = buf;
         }
+        let shared = match parent {
+            Some(p) if self.nvars < 64 => t.with(|tv| p.with(|pv| (0..self.nvars).filter(|&k| crate::codec::same_rc(&tv[k], &pv[k])).fold(0u64, |m, k| m | 1 << k))),
+            _ => WHOLE,
+        };
+        self.shared.push_back(shared);
         self.states.push_back(t.clone());
     }
-    /// Holds a new state as its row of ids (id mode), which `encode` appends to the queue's bytes.
-    fn hold_row(&mut self, encode: impl FnOnce(&mut IdStore, usize, &mut Vec<u8>)) {
+    /// Holds a new state as its row of ids (id mode), which `encode` appends to the queue's bytes and
+    /// returns the variables it shares with its parent of (`shared`).
+    fn hold_row(&mut self, encode: impl FnOnce(&mut IdStore, usize, &mut Vec<u8>) -> u64) {
         let id = self.count();
         let store = &mut self.store;
-        self.queue.push_with(id, |out| encode(store, id, out));
+        let mut shared = WHOLE;
+        self.queue.push_with(id, |out| shared = encode(store, id, out));
+        self.shared.push_back(shared);
+        self.states.push_back(self.empty.clone());
+    }
+    /// Holds a new state that is kept elsewhere: by the state store or the parallel search.
+    pub(crate) fn hold_elsewhere(&mut self) {
+        self.shared.push_back(WHOLE);
         self.states.push_back(self.empty.clone());
     }
 
@@ -1076,6 +1112,7 @@ impl<'a> Checker<'a> {
         }
         if crate::intern::order_dependent() {
             self.keep = true;
+            self.archive.freeze();
             return;
         }
         if self.cheap {
@@ -1084,13 +1121,47 @@ impl<'a> Checker<'a> {
                 return;
             }
             self.cheap = false;
+            // nothing was forgotten yet: the archive takes every state from 0 on as it is forgotten
+            debug_assert_eq!(self.base, 0);
+            if self.base == 0 {
+                self.archive.start();
+            }
         }
         if self.base >= self.head {
             return;
         }
-        let n = self.head - self.base;
-        self.states.drain(..n);
-        self.base = self.head;
+        let mut row = vec![];
+        while self.base < self.head {
+            if self.archive.on() {
+                let i = self.base;
+                let s = &self.states[0];
+                let shared = self.shared.front().copied().unwrap_or(WHOLE);
+                if Rc::ptr_eq(s, &self.queued) {
+                    let b = self.queue.bytes_of(i);
+                    self.archive.push(i, &b);
+                } else if Rc::ptr_eq(s, &self.empty) && self.idmode {
+                    self.queue.with(i, |b| decode_row(b, &mut row));
+                    let t = StateData::new(self.store.values(&row));
+                    match shared {
+                        WHOLE => self.archive.push_state(i, &t, self.nvars),
+                        shared => self.archive.push_shared(i, &t, shared, self.nvars),
+                    }
+                } else if Rc::ptr_eq(s, &self.empty) {
+                    match self.bytes_of_state(i) {
+                        Some(b) => self.archive.push(i, &b),
+                        None => self.archive.give_up(),
+                    }
+                } else {
+                    match shared {
+                        WHOLE => self.archive.push_state(i, s, self.nvars),
+                        shared => self.archive.push_shared(i, s, shared, self.nvars),
+                    }
+                }
+            }
+            self.states.pop_front();
+            self.shared.pop_front();
+            self.base += 1;
+        }
         self.queue.release(self.base);
         self.store.release(self.base);
     }
@@ -1406,13 +1477,32 @@ impl<'a> Checker<'a> {
         ids.reverse();
         let mut steps: Vec<TraceStep> = Vec::with_capacity(ids.len());
         for i in ids {
-            if i < self.base {
-                self.trace_lost.set(true);
-                return None;
-            }
-            steps.push(TraceStep { state: self.state_at(i), action: usize::try_from(self.act[i]).ok(), id: i as i64 });
+            let state = if i >= self.base {
+                self.state_at(i)
+            } else {
+                match self.archived(i, steps.last().map(|t| &t.state)) {
+                    Some(s) => s,
+                    None => {
+                        self.trace_lost.set(true);
+                        return None;
+                    }
+                }
+            };
+            steps.push(TraceStep { state, action: usize::try_from(self.act[i]).ok(), id: i as i64 });
         }
         Some(steps)
+    }
+    /// State `i`, no longer held, read back from the archive; `parent` is its parent, read back before it.
+    fn archived(&self, i: usize, parent: Option<&StateRef>) -> Option<StateRef> {
+        if !self.archive.holds(i) {
+            return None;
+        }
+        let b = self.archive.get(i)?;
+        match (b.first(), parent) {
+            (Some(&crate::queue::FULL), _) => Some(self.queue.decode(&b[1..], self.nvars)),
+            (Some(&crate::queue::DELTA), Some(p)) => Some(self.queue.decode_delta(&b[1..], p, self.nvars)),
+            _ => None,
+        }
     }
     fn trace_plus(&self, sid: usize, t: &StateRef, a: usize, id: i64) -> Option<Vec<TraceStep>> {
         let mut tr = self.trace_to(sid)?;
@@ -1700,9 +1790,9 @@ impl<'a> Checker<'a> {
                         s.with(|v| self.hold_row(|st, id, out| st.encode_values(id, v, out)));
                     } else if let Some(st) = &mut self.ext {
                         st.push(&s, NO_PARENT, -1).or_else(store_failed)?;
-                        self.states.push_back(self.empty.clone());
+                        self.hold_elsewhere();
                     } else {
-                        self.hold(&s);
+                        self.hold(&s, None);
                     }
                     self.parent.push(NO_PARENT);
                     self.act.push(-1);
@@ -2182,7 +2272,7 @@ impl<'a> Checker<'a> {
                             let nid = self.count();
                             self.fps.put(fp, nid as u32);
                             self.note_level(lvl + 1);
-                            self.hold_row(|st, id, out| st.encode_row(id, row, &r, out));
+                            self.hold_row(|st, id, out| st.encode_row(id, row, &r, &held_row, out));
                             self.parent.push(sid as u32);
                             self.act.push(ai as i32);
                             if lvl + 1 > self.depth {
@@ -2271,18 +2361,18 @@ impl<'a> Checker<'a> {
                                 if idmode {
                                     let r = idrows.borrow();
                                     let row = r.row(i, nv).unwrap_or(&recipe_row);
-                                    self.hold_row(|st, id, out| st.encode_row(id, row, &r, out));
+                                    self.hold_row(|st, id, out| st.encode_row(id, row, &r, &held_row, out));
                                 } else if let Some(st) = &mut self.ext {
                                     st.push(&t, sid as u32, ai as i32).or_else(store_failed)?;
-                                    self.states.push_back(self.empty.clone());
+                                    self.hold_elsewhere();
                                 } else if self.plans.as_ref().is_some_and(|p| p.caching_now()) {
                                     // a new state keeps canonical values (`hashcons`): shared with every
                                     // other state that has them, and found by id in the step cache
-                                    self.hold(&canon_state(&t, nv));
+                                    self.hold(&canon_state(&t, nv), Some(&s));
                                 } else {
                                     // (nothing would look its values up by id: interning them costs ~5%
                                     // of the search; the step cache interns a state it meets later)
-                                    self.hold(&t);
+                                    self.hold(&t, Some(&s));
                                 }
                                 self.parent.push(sid as u32);
                                 self.act.push(ai as i32);

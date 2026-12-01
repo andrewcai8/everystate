@@ -1207,7 +1207,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                 match put(e.fp, nid) {
                     None => {
                         ck.note_level(lvl + 1);
-                        ck.states.push_back(ck.empty.clone());
+                        ck.hold_elsewhere();
                         ck.parent.push(sid as u32);
                         ck.act.push(e.act as i32);
                         if record {
@@ -1582,7 +1582,7 @@ impl Par {
                 let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
                     ck.note_level(1);
-                    ck.states.push_back(ck.empty.clone());
+                    ck.hold_elsewhere();
                     ck.parent.push(NO_PARENT);
                     ck.act.push(-1);
                     ck.inits.push(nid);
@@ -1706,7 +1706,7 @@ impl Par {
                     let e = &c.ent[ei];
                     if win[ci][ei / 64] >> (ei % 64) & 1 == 1 {
                         ck.note_level(lvl + 1);
-                        ck.states.push_back(ck.empty.clone());
+                        ck.hold_elsewhere();
                         ck.parent.push(sid as u32);
                         ck.act.push(e.act as i32);
                         nums.extend_from_slice(&c.nums[ei * nv..(ei + 1) * nv]);
