@@ -405,7 +405,11 @@ pub fn check_stack() -> R<()> {
     Ok(())
 }
 
-/// `v` with every lazy filtered set in it enumerated; None when there is none.
+/// `v` with every lazy filtered set in it enumerated; None when there is none. Only the filters are: SUBSET, a
+/// product, a set of records or a set of functions around one is rebuilt around the filter's elements and
+/// stays as lazy as it was, since TLC and 0.4.1 enumerate it only where something reads it (a huge one held
+/// out of a VIEW is never). A union, intersection, difference or UNION with a filter in it is enumerated as a
+/// whole: a membership test of the filter, not its enumeration, may be what makes it one.
 fn settle_value(v: &Value) -> R<Option<Value>> {
     fn lazy(s: &SetV) -> bool {
         match &s.k {
@@ -425,13 +429,28 @@ fn settle_value(v: &Value) -> R<Option<Value>> {
         }
         Ok(out)
     }
+    /// The set with its filters settled (a part of an enumerable set is enumerable).
+    fn set(s: &Rc<SetV>) -> R<Rc<SetV>> {
+        let mk = |k| Rc::new(SetV::new(k));
+        let sets = |ss: &[Rc<SetV>]| ss.iter().map(set).collect::<R<Vec<_>>>();
+        Ok(match &s.k {
+            _ if !lazy(s) => s.clone(),
+            SetK::Subset(b) => mk(SetK::Subset(set(b)?)),
+            SetK::FcnSet(d, r) => mk(SetK::FcnSet(set(d)?, set(r)?)),
+            SetK::RecSet(names, ss) => mk(SetK::RecSet(names.clone(), sets(ss)?)),
+            SetK::Cross(ss) => mk(SetK::Cross(sets(ss)?)),
+            _ => {
+                let es = s.elems()?;
+                mk(SetK::Enum(all(es)?.unwrap_or_else(|| es.to_vec())))
+            }
+        })
+    }
     Ok(match v {
         Value::Set(s) if lazy(s) => {
             if !s.enumerable() {
                 return Ok(None);
             }
-            let es = s.elems()?;
-            Some(SetV::of(all(es)?.unwrap_or_else(|| es.to_vec())))
+            Some(Value::Set(set(s)?))
         }
         Value::Set(s) => match &s.k {
             SetK::Enum(es) => all(es)?.map(SetV::of),
