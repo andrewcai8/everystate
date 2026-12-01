@@ -464,6 +464,36 @@ impl De {
         };
         Rc::new(SetV::new(k))
     }
+    /// A state from its encoding `b`, sharing with `prev`, whose encoding is `pb`, every variable encoded
+    /// the same in both; with the bytes of the values it decoded (`stepcache::vsize`). Decoding evaluates
+    /// nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn state_sharing(&mut self, b: &[u8], pb: &[u8], prev: &StateRef, nvars: usize) -> (StateRef, usize) {
+        let (mut pos, mut ppos) = (0, 0);
+        let mut vals = Vec::with_capacity(nvars);
+        let mut decoded = 0;
+        prev.with(|pv| {
+            for v in &pv[..nvars] {
+                let start = pos;
+                let len = get_u(b, &mut pos) as usize;
+                let end = pos + len;
+                let pstart = ppos;
+                let plen = get_u(pb, &mut ppos) as usize;
+                let pend = ppos + plen;
+                if b[start..end] == pb[pstart..pend] {
+                    vals.push(v.clone());
+                    pos = end;
+                } else {
+                    let x = self.value(b, &mut pos);
+                    decoded += crate::stepcache::vsize(&x);
+                    vals.push(x);
+                }
+                ppos = pend;
+            }
+        });
+        debug_assert_eq!(pos, b.len());
+        (StateData::new(vals), decoded)
+    }
     pub(crate) fn state(&mut self, b: &[u8], nvars: usize) -> StateRef {
         let mut pos = 0;
         let mut vals = Vec::with_capacity(nvars);

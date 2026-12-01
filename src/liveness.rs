@@ -121,8 +121,24 @@ pub struct Liveness<'a, 'b> {
     /// 0 = not evaluated, 1 = false, 2 = true; an atom never evaluated has an empty table
     state_cache: Vec<Vec<u8>>,
     edge_cache: Vec<Vec<u8>>,
+    /// the states read (see `state`)
+    states: States,
     groups: Option<Vec<Group>>,
     pub tautology: bool,
+}
+
+/// The states a check reads, decoded (the search holds most of them serialized, see `Checker::state_at`):
+/// every state of the graph, each decoded once and sharing what its parent's encoding shares (`all`),
+/// while they fit in the queue's memory budget; past it, the states read last, by id modulo the table's
+/// length (`table`), sized by that budget. Kept from one check of a growing graph to the next.
+#[derive(Default)]
+struct States {
+    all: Vec<StateRef>,
+    /// the bytes `all` decoded, about
+    used: usize,
+    /// `all` was given up (the states do not fit, or some were dropped)
+    off: bool,
+    table: Vec<Option<(usize, StateRef)>>,
 }
 
 impl<'a, 'b> Liveness<'a, 'b> {
@@ -140,9 +156,99 @@ impl<'a, 'b> Liveness<'a, 'b> {
             e_state: None,
             state_cache: vec![],
             edge_cache: vec![],
+            states: States::default(),
             groups: None,
             tautology: false,
         }
+    }
+
+    /// State `i` of the graph (see `States`).
+    fn state(&mut self, i: usize) -> StateRef {
+        if let Some(s) = self.states.all.get(i) {
+            return s.clone();
+        }
+        let c = self.checker;
+        if self.states.table.is_empty() {
+            self.states.table = vec![None; state_table_len(c)];
+        }
+        let k = i & (self.states.table.len() - 1);
+        match &self.states.table[k] {
+            Some((j, s)) if *j == i => s.clone(),
+            _ => {
+                let s = c.state_at(i);
+                self.states.table[k] = Some((i, s.clone()));
+                s
+            }
+        }
+    }
+
+    /// Decodes the states up to `limit` that `States::all` does not hold yet, in id order, each sharing
+    /// with its parent (decoded before it) the variables encoded as the parent's: the variables a step
+    /// left untouched, which the search's own states share too. A state the search holds as a value is
+    /// taken as it is. Past the queue's memory budget `all` is given up, and states are decoded as they
+    /// are read. Decoding evaluates nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn extend_states(&mut self, limit: usize) {
+        let c = self.checker;
+        let st = &mut self.states;
+        if st.off {
+            return;
+        }
+        if c.base > 0 {
+            st.off = true;
+            st.all = vec![];
+            return;
+        }
+        let nvars = c.model.vars.len();
+        let budget = c.queue.budget();
+        if limit.saturating_mul(48 + 16 * nvars) > budget {
+            // (they cannot fit: give up before allocating for them)
+            st.off = true;
+            st.all = vec![];
+            return;
+        }
+        st.all.reserve(limit.saturating_sub(st.all.len()));
+        let mut parent_bytes: Option<(usize, Vec<u8>)> = None;
+        for i in st.all.len()..limit {
+            let s = if !c.held_serialized(i) {
+                c.state_at(i)
+            } else {
+                let Some(b) = c.bytes_of_state(i) else {
+                    st.off = true;
+                    st.all = vec![];
+                    return;
+                };
+                match c.parent[i] {
+                    NO_PARENT => {
+                        let s = c.queue.decode(&b, nvars);
+                        st.used = st.used.saturating_add(s.with(|vals| vals.iter().map(crate::stepcache::vsize).sum::<usize>()));
+                        s
+                    }
+                    p => {
+                        let p = p as usize;
+                        if parent_bytes.as_ref().is_none_or(|(q, _)| *q != p) {
+                            let Some(pb) = c.bytes_of_state(p) else {
+                                st.off = true;
+                                st.all = vec![];
+                                return;
+                            };
+                            parent_bytes = Some((p, pb));
+                        }
+                        let (s, decoded) = c.queue.decode_sharing(&b, &parent_bytes.as_ref().unwrap().1, &st.all[p], nvars);
+                        st.used = st.used.saturating_add(decoded);
+                        s
+                    }
+                }
+            };
+            st.used = st.used.saturating_add(48 + 16 * nvars);
+            if st.used > budget {
+                st.off = true;
+                st.all = vec![];
+                return;
+            }
+            st.all.push(s);
+        }
+        st.table = vec![];
     }
 
     fn mk_always(&self, a: L) -> L {
@@ -476,6 +582,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         if with_states {
             self.e_state = Some(e_state);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.extend_states(s_count);
         // what earlier checks evaluated stays valid: a state or an edge keeps its number
         let e_count = self.e_to.len();
         self.state_cache.resize(self.atoms.len(), vec![]);
@@ -535,7 +643,6 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 Ok(false)
             }
             LE::Atom { id, lvl } => {
-                let c = self.checker;
                 if *lvl <= 1 {
                     if self.state_cache[*id].is_empty() {
                         self.state_cache[*id] = vec![0; self.s];
@@ -544,7 +651,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
-                    let v = self.eval_atom(*id, &c.state_at(s), None)?;
+                    let st = self.state(s);
+                    let v = self.eval_atom(*id, &st, None)?;
                     self.state_cache[*id][s] = if v { 2 } else { 1 };
                     return Ok(v);
                 }
@@ -561,9 +669,10 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 }
                 let next = match self.e_state.as_ref().and_then(|es| es[e].clone()) {
                     Some(t) => t,
-                    None => c.state_at(self.e_to[e] as usize),
+                    None => self.state(self.e_to[e] as usize),
                 };
-                let v = self.eval_atom(*id, &c.state_at(s), Some(&next))?;
+                let st = self.state(s);
+                let v = self.eval_atom(*id, &st, Some(&next))?;
                 self.edge_cache[*id][e] = if v { 2 } else { 1 };
                 Ok(v)
             }
@@ -1670,6 +1779,7 @@ struct Kept {
     e_state: Option<Vec<Option<StateRef>>>,
     state_cache: Vec<Vec<u8>>,
     edge_cache: Vec<Vec<u8>>,
+    states: States,
 }
 
 impl PreparedLiveness {
@@ -1757,6 +1867,7 @@ impl PreparedLiveness {
         live.e_state = k.e_state;
         live.state_cache = k.state_cache;
         live.edge_cache = k.edge_cache;
+        live.states = k.states;
         live.build_graph(limit);
         let mut found = Ok(None);
         for g in &self.groups {
@@ -1770,8 +1881,34 @@ impl PreparedLiveness {
         }
         self.atoms = live.atoms;
         self.atom_ids = live.atom_ids;
-        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, e_state: live.e_state, state_cache: live.state_cache, edge_cache: live.edge_cache };
+        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, e_state: live.e_state, state_cache: live.state_cache, edge_cache: live.edge_cache, states: live.states };
         found
     }
 }
 
+/// The room for decoded states in `States::table`: a power of two, at least 4096, at most one slot per
+/// state, and no more states than take the queue's memory budget, by the size of a sample of them.
+fn state_table_len(c: &Checker) -> usize {
+    let n = c.count();
+    let all = n.max(1).next_power_of_two();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // no state to sample: the initial states or the constraints left none
+        if n == 0 || c.base >= n {
+            return all;
+        }
+        let k = (n - c.base).min(64);
+        let mut bytes = 0usize;
+        for j in 0..k {
+            let s = c.state_at(c.base + j * (n - c.base) / k);
+            bytes = s.with(|vals| vals.iter().map(crate::stepcache::vsize).fold(bytes.saturating_add(48 + 16 * vals.len()), usize::saturating_add));
+        }
+        let fit = c.queue.budget() / (bytes / k).max(1);
+        if fit >= n {
+            return all;
+        }
+        (1usize << fit.max(1).ilog2()).max(1 << 12).min(all)
+    }
+    #[cfg(target_arch = "wasm32")]
+    all.min(1 << 12)
+}
