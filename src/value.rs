@@ -1728,7 +1728,27 @@ fn not_enumerable(s: &SetV) -> Box<Fail> {
     };
     eval_fail(msg)
 }
+/// Whether a set filter in `s` failed when it was enumerated or tested (`FilterSet::failed`), so that printing
+/// `s` as TLC does, from its count and its elements, would evaluate that filter again. A behaviour or a message
+/// prints such a set as it is written, and evaluates nothing of it twice.
+fn holds_failed(s: &SetV) -> bool {
+    match &s.k {
+        // (counted from their parts' counts whatever is known of their elements)
+        SetK::Subset(b) | SetK::Seq(b) | SetK::KSubset(_, b) => holds_failed(b),
+        SetK::FcnSet(d, r) => holds_failed(d) || holds_failed(r),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => ss.iter().any(|x| holds_failed(x)),
+        // (counted and printed from their elements once these are known)
+        _ if s.known_elems().is_some() => false,
+        SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) => holds_failed(a) || holds_failed(b),
+        SetK::Union(ss) => ss.iter().any(|x| holds_failed(x)),
+        SetK::Filter(f) => f.failed.get() || holds_failed(&f.s),
+        SetK::Enum(_) | SetK::Interval(..) | SetK::Inf(_) | SetK::Any => false,
+    }
+}
 fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
+    if p == Pr::Shown && holds_failed(s) {
+        return w_written(s, o, p);
+    }
     match &s.k {
         SetK::Enum(e) => w_elems(e, o, p),
         // (TLC prints an empty interval as the empty set)
@@ -1848,9 +1868,8 @@ fn w_written(s: &SetV, o: &mut String, p: Pr) -> R<()> {
         }
         _ => {
             // a union, intersection, difference, UNION or filter: its elements, as TLC prints it, or where TLC
-            // cannot enumerate it, a failure (a filter that failed before is not evaluated again)
-            let failed = matches!(&s.k, SetK::Filter(f) if f.failed.get());
-            if !(failed && p == Pr::Shown) {
+            // cannot enumerate it, a failure (shown, one holding a filter that failed is not evaluated again)
+            if !(p == Pr::Shown && holds_failed(s)) {
                 if s.enumerable() {
                     match s.elems() {
                         Ok(e) => return w_elems(e, o, p),
