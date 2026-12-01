@@ -133,7 +133,7 @@ impl Dict {
         if crate::hashcons::is_immediate(x) {
             ser_var(&crate::hashcons::value(x), out, &mut vec![]);
         } else {
-            out.extend_from_slice(&self.bytes(x));
+            out.extend_from_slice(&self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().bytes[(x / DICT_SHARDS) as usize]);
         }
     }
     /// The value numbered `x`.
@@ -1657,7 +1657,7 @@ impl Par {
                     let e = &c.ent[ei];
                     if win[ci][ei / 64] >> (ei % 64) & 1 == 1 {
                         ck.note_level(lvl + 1);
-                        ck.hold_numbered(&c.nums[ei * nv..(ei + 1) * nv]);
+                        ck.hold_numbered(&c.nums[ei * nv..(ei + 1) * nv], sid);
                         ck.parent.push(sid as u32);
                         ck.act.push(e.act as i32);
                         ck.depth = ck.depth.max(lvl + 1);
