@@ -1172,16 +1172,13 @@ pub fn is_too_many(msg: &str) -> bool {
 }
 /// The elements of `s` where TLC turns it into an enumerated set (`toSetEnum`) to fingerprint it or compare
 /// it with another set: a set of functions, records or tuples of more than `SET_BOUND` elements by its count
-/// (taken from its parts, before anything is enumerated) is refused, as is a lazy union, intersection,
-/// difference, filter or k-subset that enumerates to more. SUBSET S, an interval, an infinite set and a set
-/// already enumerated are taken as they are (TLC fingerprints and compares them without building them).
+/// (taken from its parts before anything is enumerated, past an int too, as TLC meets its bound before any
+/// count overflows) is refused, as is a lazy union, intersection, difference, filter or k-subset that
+/// enumerates to more. SUBSET S, an interval, an infinite set and a set already enumerated are taken as they
+/// are (TLC fingerprints and compares them without building them).
 pub fn converted_elems(s: &SetV) -> R<&[Value]> {
-    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_)) {
-        if let Ok(n) = count(s) {
-            if n > SET_BOUND as i64 {
-                return too_many();
-            }
-        }
+    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_)) && s.size()? > SET_BOUND as i64 {
+        return too_many();
     }
     let e = s.elems()?;
     if e.len() > SET_BOUND && matches!(s.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_) | SetK::KSubset(..)) {
