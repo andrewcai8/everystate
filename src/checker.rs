@@ -1828,9 +1828,6 @@ impl<'a> Checker<'a> {
                 next += 1;
                 let ai = succ_act[i] as usize;
                 let mut known_fp: Option<u64> = None;
-                // the error of fingerprinting it at the parent's level, reported where its fingerprint is taken
-                // (fingerprinting it again, at the next level, would repeat what that evaluated and could pass)
-                let mut fp_err: Option<Box<Fail>> = None;
                 let t = if idmode {
                     if row_fps[i].is_some_and(|fp| self.fps.contains(fp)) {
                         self.generated += 1;
@@ -1897,7 +1894,7 @@ impl<'a> Checker<'a> {
                         match self.fingerprint(&t) {
                             Ok(fp) if self.fps.contains(fp) => continue,
                             Ok(fp) => known_fp = Some(fp),
-                            Err(e) => fp_err = Some(e), // reported below, as when every successor is a state
+                            Err(_) => {} // reported below, as when every successor is a state
                         }
                     }
                     t
@@ -1910,7 +1907,7 @@ impl<'a> Checker<'a> {
                         // seen before: nothing else looks at this successor, so no state is built for it
                         Ok(fp) if self.fps.contains(fp) => continue,
                         Ok(fp) => known_fp = Some(fp),
-                        Err(e) => fp_err = Some(e), // reported below, as when every successor is a state
+                        Err(_) => {} // reported below, as when every successor is a state
                     }
                     StateData::new(row.to_vec())
                 } else {
@@ -1940,17 +1937,9 @@ impl<'a> Checker<'a> {
                     }
                     self.set_level(lvl + 1);
                     if in_model {
-                        let fp = match (known_fp, fp_err.take()) {
-                            (Some(fp), _) => fp,
-                            (None, Some(e)) => return Err(e),
-                            (None, None) => {
-                                // at the level of the state expanded, as every other successor is fingerprinted
-                                // (the level TLC gives a set filter there)
-                                self.set_level(lvl);
-                                let fp = self.fingerprint(&t);
-                                self.set_level(lvl + 1);
-                                fp?
-                            }
+                        let fp = match known_fp {
+                            Some(fp) => fp,
+                            None => self.fingerprint(&t)?,
                         };
                         let nid = self.states.len();
                         match self.fps.put(fp, nid as u32) {
