@@ -1203,12 +1203,12 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
         at.byte += e.len as usize;
         let id = match e.kind {
             CAND => {
-                let nid = ck.states.len() as u32;
+                let nid = ck.count() as u32;
                 match put(e.fp, nid) {
                     None => {
-                        ck.states.push(ck.empty.clone());
+                        ck.note_level(lvl + 1);
+                        ck.states.push_back(ck.empty.clone());
                         ck.parent.push(sid as u32);
-                        ck.level.push(lvl + 1);
                         ck.act.push(e.act as i32);
                         if record {
                             ck.succ.push(vec![]);
@@ -1236,7 +1236,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
             }
         }
     }
-    ck.outdeg.push(fresh);
+    ck.note_outdegree(fresh);
 }
 /// `merge_chunk` into the checker's own fingerprint set.
 #[allow(clippy::too_many_arguments)]
@@ -1379,17 +1379,17 @@ impl Par {
     }
     /// Rebuilds the states from `from` on that exist in serialized form only.
     fn materialize(&mut self, ck: &mut Checker, from: usize) {
-        for i in from..ck.states.len() {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                ck.states[i] = self.load(i, ck.model.vars.len());
+        for i in from.max(ck.base)..ck.count() {
+            if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) {
+                ck.states[i - ck.base] = self.load(i, ck.model.vars.len());
             }
         }
     }
     /// Rebuilds the states before `upto` that exist in serialized form only.
     fn materialize_upto(&mut self, ck: &mut Checker, upto: usize) {
-        for i in 0..upto {
-            if Rc::ptr_eq(&ck.states[i], &ck.empty) {
-                ck.states[i] = self.load(i, ck.model.vars.len());
+        for i in ck.base..upto {
+            if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) {
+                ck.states[i - ck.base] = self.load(i, ck.model.vars.len());
             }
         }
     }
@@ -1439,7 +1439,7 @@ impl Par {
                     ck.depth = ck.depth.max(lvl + 1);
                 }
                 ck.sync_stats();
-                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if Rc::ptr_eq(&ck.states[i], &ck.empty) { self.load(i, nvars) } else { ck.states[i].clone() });
+                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) { self.load(i, nvars) } else { ck.states[i - ck.base].clone() });
                 std::mem::swap(&mut ck.fps, &mut fps);
                 if let Some(r) = hit {
                     ck.fps = fps;
@@ -1456,7 +1456,7 @@ impl Par {
     fn stop_at_violation(&mut self, ck: &mut Checker, r: crate::checker::CheckResult, found: &mut Batch, why: &str) {
         ck.live_hit = Some(r);
         if found.len() > 0 {
-            self.store.push(Arc::new(std::mem::replace(found, Batch::new(ck.states.len()))));
+            self.store.push(Arc::new(std::mem::replace(found, Batch::new(ck.count()))));
         }
         self.off = true;
         self.engine = None;
@@ -1552,7 +1552,7 @@ impl Par {
         self.times.1 += t2 - t1;
         let p = stop.min(n);
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(ck.states.len());
+        let mut found = Batch::new(ck.count());
         let mut pos = 0;
         let mut event: Option<Event> = None;
         for c in chunks {
@@ -1573,11 +1573,11 @@ impl Par {
                 }
                 let e = &c.ent[ei];
                 ei += 1;
-                let nid = ck.states.len() as u32;
+                let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
-                    ck.states.push(ck.empty.clone());
+                    ck.note_level(1);
+                    ck.states.push_back(ck.empty.clone());
                     ck.parent.push(NO_PARENT);
-                    ck.level.push(1);
                     ck.act.push(-1);
                     ck.inits.push(nid);
                     if record {
@@ -1682,12 +1682,10 @@ impl Par {
         std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
         // the new states, numbered in the order of the level
         let nv = ck.model.vars.len();
-        let mut found = Batch::numbered(ck.states.len(), nv);
+        let mut found = Batch::numbered(ck.count(), nv);
         ck.states.reserve(news);
         ck.parent.reserve(news);
-        ck.level.reserve(news);
         ck.act.reserve(news);
-        ck.outdeg.reserve(p);
         let nums = &mut found.nums.as_mut().unwrap().1;
         nums.reserve(news * nv);
         for (ci, c) in chunks.iter().enumerate() {
@@ -1701,19 +1699,19 @@ impl Par {
                 for _ in 0..entries {
                     let e = &c.ent[ei];
                     if win[ci][ei / 64] >> (ei % 64) & 1 == 1 {
-                        ck.states.push(ck.empty.clone());
+                        ck.note_level(lvl + 1);
+                        ck.states.push_back(ck.empty.clone());
                         ck.parent.push(sid as u32);
-                        ck.level.push(lvl + 1);
                         ck.act.push(e.act as i32);
                         nums.extend_from_slice(&c.nums[ei * nv..(ei + 1) * nv]);
                         fresh += 1;
                     }
                     ei += 1;
                 }
-                ck.outdeg.push(fresh);
+                ck.note_outdegree(fresh);
             }
         }
-        debug_assert!(NO_PARENT as usize > ck.states.len());
+        debug_assert!(NO_PARENT as usize > ck.count());
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
             let td = ck.ev.host.borrow().now_ms();
             eprintln!("par: level {}: {} states, {} candidates, {} new; expand {:.1} ms, prepare {:.1} ms, claim {:.1} ms, number {:.1} ms", lvl, p, cands, found.len(), t2 - t1, tb - t2, tc - tb, td - tc);
@@ -1727,7 +1725,7 @@ impl Par {
     }
 
     fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
-        let (a, b) = (ck.head, ck.states.len());
+        let (a, b) = (ck.head, ck.count());
         let n = b - a;
         let nvars = ck.model.vars.len();
         if !self.ready(ck, events, n) {
@@ -1741,7 +1739,7 @@ impl Par {
             _ => {
                 let mut f = Batch::new(a);
                 for i in a..b {
-                    if !ser_state(&ck.states[i], nvars, &mut f.bytes) {
+                    if !ser_state(&ck.state_at(i), nvars, &mut f.bytes) {
                         self.give_up(ck, events, UNSENDABLE);
                         return false;
                     }
@@ -1750,7 +1748,7 @@ impl Par {
                 Arc::new(f)
             }
         };
-        let lvl = ck.level[a];
+        let lvl = ck.level_of(a);
         let chunk = self.chunk(n);
         let t1 = ck.ev.host.borrow().now_ms();
         if self.stats.0 == 0 && self.times.0 == 0.0 {
@@ -1835,7 +1833,7 @@ impl Par {
             pos += upto;
         }
         assert_eq!(pos, p, "parallel search: a part of the level is missing");
-        debug_assert!(NO_PARENT as usize > ck.states.len());
+        debug_assert!(NO_PARENT as usize > ck.count());
         ck.head = a + p;
         ck.cur_level = lvl;
         self.stats.0 += 1;
@@ -1872,7 +1870,7 @@ impl Par {
         let now = ck.ev.host.borrow().now_ms();
         if now - ck.last_progress > 60000.0 {
             ck.last_progress = now;
-            events.progress(ck.depth, ck.generated, ck.states.len() as u64, (ck.states.len() - ck.head) as u64);
+            events.progress(ck.depth, ck.generated, ck.count() as u64, (ck.count() - ck.head) as u64);
         }
         true
     }
