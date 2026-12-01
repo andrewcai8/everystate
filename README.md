@@ -132,10 +132,22 @@ IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly t
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
 the WebAssembly build is single-threaded.
 
+## Memory
+
+A state is held only until it has been expanded. The states still to be expanded are held within a
+memory budget (`-frontier-mb N`, by default a quarter of the memory available) and spill to temporary
+files past it; each state expanded is written to an archive file, from which a counterexample is printed
+(as the very states the search found). What stays in memory for every state is its fingerprint, its
+parent and its action, about 30 to 50 bytes. The table of values the search on value ids interns is
+compacted at the start of a level past its own budget (`EVERYSTATE_TABLE_MB`, by default a quarter of
+the memory available). Temporal properties and `-dump` keep every state (as bytes, spilled past the
+budget), since they read the whole graph. Verdicts, counts, depth and counterexamples are those of a
+search that keeps every state.
+
 ## Keeping the states in SQLite
 
-By default every state found stays in memory until the check ends. A state store keeps the states in
-a SQLite database instead; verdict, counts, depth and counterexample are the same.
+A state store keeps the states in a SQLite database instead; verdict, counts, depth and counterexample
+are the same.
 
 ```sh
 cargo build --release --features sqlite      # the SQLite store is an optional cargo feature
@@ -270,6 +282,7 @@ everystate [options] SPEC[.tla]
   -dump dot,actionlabels FILE   write the state graph
   -workers N|auto  search with N threads
   -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
+  -frontier-mb N   memory for the states still to be expanded (default: a quarter of the available memory)
   -no-trace        a violation's verdict and counts, without its behaviour
 ```
 
