@@ -962,6 +962,26 @@ impl<'a> Checker<'a> {
         }
         s.clone()
     }
+    /// Whether state `i`, which must be held, is held as bytes that `state_at` decodes (not as a value).
+    pub(crate) fn held_serialized(&self, i: usize) -> bool {
+        self.ext.is_some() || Rc::ptr_eq(&self.states[i - self.base], &self.queued) || Rc::ptr_eq(&self.states[i - self.base], &self.empty)
+    }
+    /// The serialized form of state `i`, which must be held (`codec::ser_state`'s); None when it has none
+    /// (a value that cannot be serialized).
+    pub(crate) fn bytes_of_state(&self, i: usize) -> Option<Vec<u8>> {
+        let s = &self.states[i - self.base];
+        if Rc::ptr_eq(s, &self.queued) {
+            return Some(self.queue.bytes_of(i));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if Rc::ptr_eq(s, &self.empty) && !self.idmode && self.ext.is_none() {
+            if let Some(p) = &self.par {
+                return Some(p.bytes_of(i));
+            }
+        }
+        let mut b = vec![];
+        crate::codec::ser_state(&self.state_at(i), self.nvars, &mut b).then_some(b)
+    }
     /// The row of ids of state `i`, held in id mode.
     #[inline]
     fn row_of(&self, i: usize, out: &mut Vec<crate::hashcons::Id>) {
@@ -2021,9 +2041,8 @@ impl<'a> Checker<'a> {
                 // a periodic liveness check is due before state `sid` is expanded (par.rs: the same
                 // test in the merge, so that the check sees the same graph with any number of workers)
                 self.sync_stats();
-                // the check reads the expanded states, which the parallel search may hold as bytes only
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::par::materialize_upto(self, sid);
+                // (the check reads the expanded states through `state_at`, which decodes those held as
+                // bytes)
                 if let Some(r) = crate::liveness::periodic(self, events) {
                     return r;
                 }

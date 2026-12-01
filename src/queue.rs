@@ -145,6 +145,11 @@ impl Queue {
     pub fn decode(&self, bytes: &[u8], nvars: usize) -> StateRef {
         self.de.borrow_mut().state(bytes, nvars)
     }
+    /// A state from its serialized form, sharing with `prev` (whose serialized form is `pb`) the variables
+    /// serialized the same; with the bytes of the values it decoded.
+    pub fn decode_sharing(&self, bytes: &[u8], pb: &[u8], prev: &StateRef, nvars: usize) -> (StateRef, usize) {
+        self.de.borrow_mut().state_sharing(bytes, pb, prev, nvars)
+    }
     /// Bytes of serialized states it may hold in memory.
     pub fn budget(&self) -> usize {
         self.budget

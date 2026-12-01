@@ -1322,16 +1322,8 @@ pub fn level(ck: &mut Checker, events: &mut dyn Events) -> bool {
     r
 }
 
-/// Rebuilds the states before `upto` that exist in serialized form only (for a periodic liveness check).
-pub fn materialize_upto(ck: &mut Checker, upto: usize) {
-    if let Some(mut par) = ck.par.take() {
-        par.materialize_upto(ck, upto);
-        ck.par = Some(par);
-    }
-}
 
-/// Called when the search is over: the workers leave, and the states are rebuilt when the caller will
-/// read them all (`-dump`, liveness).
+/// Called when the search is over: the workers leave.
 pub fn finish(ck: &mut Checker) {
     if let Some(mut par) = ck.par.take() {
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
@@ -1351,10 +1343,9 @@ pub fn finish(ck: &mut Checker) {
         }
         par.engine = None;
         par.starting = None;
-        if ck.opts.record_graph {
-            par.materialize(ck, 0);
-            par.store = vec![];
-        }
+        // (what reads the states now, liveness and -dump, reads them through `Checker::state_at`, which
+        // decodes those the workers found from their bytes: rebuilding them all as values here took
+        // several times their bytes, up to running out of memory)
         ck.par = Some(par);
     }
 }
@@ -1364,6 +1355,21 @@ impl Par {
     #[cfg(feature = "memstats")]
     pub fn bytes(&self) -> usize {
         self.store.iter().map(|b| b.bytes.capacity() + b.offs.capacity() * 8 + b.nums.as_ref().map_or(0, |n| n.1.capacity() * 4)).sum::<usize>() + self.dict.held_bytes()
+    }
+    /// The serialized form of state `i`, which the parallel search found (`codec::ser_state`'s).
+    pub fn bytes_of(&self, i: usize) -> Vec<u8> {
+        let k = self.store.partition_point(|b| b.base <= i) - 1;
+        let b = &self.store[k];
+        match b.nums(i - b.base) {
+            Some(xs) => {
+                let mut out = vec![];
+                for &x in xs {
+                    self.dict.encode(x, &mut out);
+                }
+                out
+            }
+            None => b.get(i - b.base).to_vec(),
+        }
     }
     /// State `i`, which the parallel search found.
     pub fn load(&self, i: usize, nvars: usize) -> StateRef {
