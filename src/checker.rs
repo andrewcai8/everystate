@@ -742,6 +742,12 @@ pub struct Checker<'a> {
     /// values would pass the queue's memory budget (`hold`), the placeholder `queued` in `states`.
     pub(crate) queue: crate::queue::Queue,
     pub(crate) queued: StateRef,
+    /// The placeholder in `states` for a state the parallel search found in id mode and holds in the queue
+    /// as the numbers of its variables' values (`dict`), `nvars` little-endian u32.
+    pub(crate) numbered: StateRef,
+    /// the numbers of values of the parallel search (`par::Dict`)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) dict: Option<std::sync::Arc<crate::par::Dict>>,
     /// The sequential search holds the states it finds serialized, not as values (see `hold`).
     serialize: bool,
     /// about what a state held as a value costs, in bytes
@@ -778,7 +784,7 @@ pub static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// The bytes the table of values (`hashcons`) may hold before the search compacts it at the start of a
 /// level (`Checker::compact`): EVERYSTATE_TABLE_MB, else a quarter of the memory available.
-fn table_budget() -> usize {
+pub(crate) fn table_budget() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| match std::env::var("EVERYSTATE_TABLE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(mb) => mb.saturating_mul(1 << 20),
@@ -886,6 +892,9 @@ impl<'a> Checker<'a> {
             store: IdStore { nv: model.vars.len(), ..Default::default() },
             queue: crate::queue::Queue::new(),
             queued: StateData::blank(0),
+            numbered: StateData::blank(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            dict: None,
             serialize: false,
             value_bytes: 0,
             ser_buf: vec![],
@@ -971,22 +980,34 @@ impl<'a> Checker<'a> {
         if Rc::ptr_eq(s, &self.queued) {
             return self.queue.get(i, self.nvars);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if Rc::ptr_eq(s, &self.numbered) {
+            let dict = self.dict.as_ref().expect("the numbers of values");
+            let mut xs = vec![];
+            self.queue.with(i, |b| decode_row(b, &mut xs));
+            return StateData::new(self.queue.with_de(|de| xs.iter().map(|&x| dict.value(de, x)).collect()));
+        }
         if Rc::ptr_eq(s, &self.empty) {
             if self.idmode {
                 let mut row = vec![];
                 self.queue.with(i, |b| decode_row(b, &mut row));
                 return StateData::new(self.store.values(&row));
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(p) = &self.par {
-                return p.load(i, self.nvars);
-            }
         }
         s.clone()
     }
     /// Whether state `i`, which must be held, is held as bytes that `state_at` decodes (not as a value).
     pub(crate) fn held_serialized(&self, i: usize) -> bool {
-        self.ext.is_some() || Rc::ptr_eq(&self.states[i - self.base], &self.queued) || Rc::ptr_eq(&self.states[i - self.base], &self.empty)
+        let s = &self.states[i - self.base];
+        self.ext.is_some() || Rc::ptr_eq(s, &self.queued) || Rc::ptr_eq(s, &self.numbered) || Rc::ptr_eq(s, &self.empty)
+    }
+    /// Whether state `i`, which must be held, is held serialized in the queue (`queued`).
+    pub(crate) fn held_queued(&self, i: usize) -> bool {
+        Rc::ptr_eq(&self.states[i - self.base], &self.queued)
+    }
+    /// Whether state `i`, which must be held, is held as the numbers of its values (`numbered`).
+    pub(crate) fn held_numbered(&self, i: usize) -> bool {
+        Rc::ptr_eq(&self.states[i - self.base], &self.numbered)
     }
     /// The serialized form of state `i`, which must be held (`codec::ser_state`'s); None when it has none
     /// (a value that cannot be serialized).
@@ -996,10 +1017,15 @@ impl<'a> Checker<'a> {
             return Some(self.queue.bytes_of(i));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if Rc::ptr_eq(s, &self.empty) && !self.idmode && self.ext.is_none() {
-            if let Some(p) = &self.par {
-                return Some(p.bytes_of(i));
-            }
+        if Rc::ptr_eq(s, &self.numbered) {
+            let dict = self.dict.as_ref().expect("the numbers of values");
+            let mut out = vec![];
+            self.queue.with(i, |b| {
+                for c in b.chunks_exact(4) {
+                    dict.encode(u32::from_le_bytes([c[0], c[1], c[2], c[3]]), &mut out);
+                }
+            });
+            return Some(out);
         }
         let mut b = vec![];
         crate::codec::ser_state(&self.state_at(i), self.nvars, &mut b).then_some(b)
@@ -1071,10 +1097,50 @@ impl<'a> Checker<'a> {
         self.shared.push_back(shared);
         self.states.push_back(self.empty.clone());
     }
-    /// Holds a new state that is kept elsewhere: by the state store or the parallel search.
+    /// Holds a new state that is kept elsewhere: by the state store.
     pub(crate) fn hold_elsewhere(&mut self) {
         self.shared.push_back(WHOLE);
         self.states.push_back(self.empty.clone());
+    }
+    /// Holds a new state, which the parallel search found, as its serialized form `bytes`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn hold_queued(&mut self, bytes: &[u8]) {
+        self.queue.push(self.count(), bytes);
+        self.shared.push_back(WHOLE);
+        self.states.push_back(self.queued.clone());
+    }
+    /// Holds a new state, which the parallel search found in id mode, as the numbers of its values.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn hold_numbered(&mut self, nums: &[u32]) {
+        self.queue.push_with(self.count(), |out| {
+            for x in nums {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        });
+        self.shared.push_back(WHOLE);
+        self.states.push_back(self.numbered.clone());
+    }
+    /// The states held as numbers of values (`numbered`), serialized instead, so that the numbers can
+    /// start again (`par::Par::level`, past their budget): the queue is written again with their
+    /// encodings, and those of the states it held serialized. Decoding and encoding evaluate nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn renumber(&mut self) {
+        let mut q = crate::queue::Queue::with_budget(self.queue.budget());
+        for i in self.base..self.count() {
+            let s = &self.states[i - self.base];
+            if Rc::ptr_eq(s, &self.numbered) || Rc::ptr_eq(s, &self.queued) {
+                let b = self.bytes_of_state(i).expect("a state held as bytes has an encoding");
+                q.push(i, &b);
+                self.states[i - self.base] = self.queued.clone();
+            }
+        }
+        self.queue = q;
+    }
+    /// Empties the step cache (see `Plans::clear_cache`).
+    pub(crate) fn clear_step_cache(&self) {
+        if let Some(p) = &self.plans {
+            p.clear_cache();
+        }
     }
 
     /// At the start of a level, once the table of values holds more than its budget: a new epoch whose
@@ -1146,7 +1212,7 @@ impl<'a> Checker<'a> {
                         WHOLE => self.archive.push_state(i, &t, self.nvars),
                         shared => self.archive.push_shared(i, &t, shared, self.nvars),
                     }
-                } else if Rc::ptr_eq(s, &self.empty) {
+                } else if Rc::ptr_eq(s, &self.numbered) || Rc::ptr_eq(s, &self.empty) {
                     match self.bytes_of_state(i) {
                         Some(b) => self.archive.push(i, &b),
                         None => self.archive.give_up(),
@@ -2071,8 +2137,6 @@ impl<'a> Checker<'a> {
         #[cfg(target_arch = "wasm32")]
         let parallel = false;
         self.idmode = self.flat && !parallel && self.ext.is_none();
-        // (the parallel search keeps every state it finds, in its own bytes)
-        self.keep |= parallel;
         if let Some(r) = self.compute_init(events) {
             return r;
         }

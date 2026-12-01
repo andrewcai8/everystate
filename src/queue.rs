@@ -141,6 +141,10 @@ impl Queue {
         Queue { batches: VecDeque::new(), open: Batch::new(0), mem: 0, budget, chunk: (budget / 16).clamp(4 << 10, 16 << 20), segs: vec![], de: RefCell::new(De::bounded(16 << 20)), read_back: RefCell::default(), last: std::cell::Cell::new(usize::MAX), spilled: 0 }
     }
 
+    /// `f` with the decoder of serialized values.
+    pub fn with_de<T>(&self, f: impl FnOnce(&mut De) -> T) -> T {
+        f(&mut self.de.borrow_mut())
+    }
     /// A state from its serialized form.
     pub fn decode(&self, bytes: &[u8], nvars: usize) -> StateRef {
         self.de.borrow_mut().state(bytes, nvars)
@@ -153,6 +157,10 @@ impl Queue {
     /// A state from its encoding as a successor of `prev` (`Archive::push_shared`).
     pub fn decode_delta(&self, bytes: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
         self.de.borrow_mut().state_delta(bytes, prev, nvars)
+    }
+    /// A batch is closed once it holds this many bytes.
+    pub fn chunk(&self) -> usize {
+        self.chunk
     }
     /// Bytes of serialized states it may hold in memory.
     pub fn budget(&self) -> usize {
