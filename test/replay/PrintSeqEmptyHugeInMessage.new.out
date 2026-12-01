@@ -7,4 +7,4 @@ Computing initial states...
 Error: Evaluating assumption line 5, col 8 to line 5, col 69 of module PrintSeqEmptyHugeInMessage failed.
 Attempted to compute the number of elements in the overridden value Seq({}).
 Finished in at (T)
-exit 255
+exit 10
