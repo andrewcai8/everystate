@@ -130,9 +130,15 @@ pub struct FpSet {
     seg_len: usize,
 }
 /// The segments of a set of at least `SEGMENTED` slots (a smaller one has one segment: a segment of
-/// 1024 slots or more, at most half full, is far from full however its share of the fingerprints
-/// falls).
+/// 1024 slots or more, at most three quarters full, is far from full however its share of the
+/// fingerprints falls).
 pub const SEGMENTS: usize = 64;
+/// Whether `n` fingerprints in `cap` slots pass the set's load, three quarters, where it grows (release 1's:
+/// at half, a set of 36 million states takes twice the memory, and twice again while it grows).
+#[inline]
+pub(crate) fn past_load(n: usize, cap: usize) -> bool {
+    n * 4 >= cap * 3
+}
 const SEGMENTED: usize = SEGMENTS << 10;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtOrd};
 // (zeroed memory from the allocator, as `vec![0; n]` gets it: the pages are touched only when used)
@@ -188,7 +194,7 @@ impl FpSet {
     /// nobody reads; Err(()) when the set would have to grow first (see `room`).
     #[inline]
     pub fn put_owned(&self, fp: u64, id: u32) -> Result<Option<u32>, ()> {
-        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() {
+        if past_load(self.size.load(AtOrd::Relaxed), self.keys.len()) {
             return Err(());
         }
         Ok(self.insert(fp, id))
@@ -219,7 +225,7 @@ impl FpSet {
     /// Returns the existing id, or None after inserting `id`.
     #[inline]
     pub fn put(&mut self, fp: u64, id: u32) -> Option<u32> {
-        if *self.size.get_mut() * 2 >= self.keys.len() {
+        if past_load(*self.size.get_mut(), self.keys.len()) {
             self.grow();
         }
         let fp = Self::key(fp);
@@ -241,7 +247,7 @@ impl FpSet {
     /// `put` while other threads may be reading; Err(()) when the set would have to grow first.
     #[inline]
     pub fn put_shared(&self, fp: u64, id: u32) -> Result<Option<u32>, ()> {
-        if self.size.load(AtOrd::Relaxed) * 2 >= self.keys.len() {
+        if past_load(self.size.load(AtOrd::Relaxed), self.keys.len()) {
             return match self.get(fp) {
                 Some(x) => Ok(Some(x)),
                 None => Err(()),
@@ -344,7 +350,7 @@ impl FpSet {
     }
     /// Whether `more` insertions fit without growing.
     pub fn room(&self, more: usize) -> bool {
-        (self.len() + more) * 2 < self.keys.len()
+        !past_load(self.len() + more, self.keys.len())
     }
     pub fn capacity(&self) -> usize {
         self.keys.len()

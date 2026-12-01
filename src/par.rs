@@ -1159,7 +1159,7 @@ impl Engine {
             fps.grow();
         }
         let mut cap = fps.capacity();
-        while (fps.len() + more) * 2 >= cap {
+        while crate::checker::past_load(fps.len() + more, cap) {
             cap *= 2;
         }
         if cap == fps.capacity() {
