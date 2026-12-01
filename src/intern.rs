@@ -159,6 +159,10 @@ pub fn note_unrepeatable() {
 pub fn unrepeatable() -> bool {
     UNREPEATABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
+#[cfg(test)]
+pub fn clear_unrepeatable() {
+    UNREPEATABLE.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 /// The first reason recorded by `worker_impure` on this thread since the last call.
 pub fn take_impure() -> Option<&'static str> {
     IMPURE.with(|c| c.take())
