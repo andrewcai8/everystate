@@ -441,6 +441,13 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
+                // TLC's enumerator builds the domain, then the range: a side known to be empty answers without
+                // either built, where building the other side could neither fail nor evaluate the specification
+                match (empty_by_parts(dom), empty_by_parts(rng)) {
+                    (Some(true), _) if quiet(rng) => return Ok(vec![empty_tuple()]),
+                    (Some(false), Some(true)) if quiet(dom) => return Ok(Vec::new()),
+                    _ => {}
+                }
                 let d = dom.elems()?;
                 let r = rng.elems()?;
                 let n = d.len();
@@ -473,6 +480,9 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::RecSet(names, sets) => {
+                if empty_factor(sets) {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
                     es.push(s.elems()?);
@@ -502,6 +512,9 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::Cross(sets) => {
+                if empty_factor(sets) {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
                     es.push(s.elems()?);
@@ -603,6 +616,63 @@ impl SetV {
             _ => fmt_set(self),
         }
     }
+}
+
+/// Whether `s` is empty, where that is known from how it is written, without enumerating it or evaluating
+/// anything.
+fn empty_by_parts(s: &SetV) -> Option<bool> {
+    if let Some(e) = s.known_elems() {
+        return Some(e.is_empty());
+    }
+    match &s.k {
+        SetK::Interval(lo, hi) => Some(hi < lo),
+        SetK::Subset(_) | SetK::Seq(_) | SetK::Inf(_) | SetK::Any | SetK::KSubset(0, _) => Some(false),
+        // (the empty function, on an empty domain; a function for any domain into a range that is not empty)
+        SetK::FcnSet(d, r) => match (empty_by_parts(d), empty_by_parts(r)) {
+            (Some(true), _) | (_, Some(false)) => Some(false),
+            (Some(false), Some(true)) => Some(true),
+            _ => None,
+        },
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            let mut known = true;
+            for x in ss {
+                match empty_by_parts(x) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => known = false,
+                }
+            }
+            known.then_some(false)
+        }
+        _ => None,
+    }
+}
+/// Whether enumerating `s` can neither fail nor evaluate the specification, as far as TLC's enumerator of a
+/// product takes from it (the first element): an explicit set, an interval, or SUBSET, a product or a set of
+/// functions of such sets.
+fn quiet(s: &SetV) -> bool {
+    match &s.k {
+        _ if s.known_elems().is_some() => true,
+        SetK::Interval(..) => true,
+        SetK::Subset(b) => quiet(b),
+        SetK::FcnSet(d, r) => quiet(d) && quiet(r),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => ss.iter().all(|x| quiet(x)),
+        _ => false,
+    }
+}
+/// A product is empty, with none of its factors enumerated, when a factor known to be empty comes before any
+/// factor that is not quiet: TLC's enumerator takes the first element of each factor in turn and stops at one
+/// that has none.
+fn empty_factor(sets: &[Rc<SetV>]) -> bool {
+    for x in sets {
+        if empty_by_parts(x) == Some(true) {
+            return true;
+        }
+        if !quiet(x) {
+            return false;
+        }
+    }
+    false
 }
 
 // ---- kinds, comparison, equality ----
@@ -1516,43 +1586,112 @@ fn met(e: Box<Fail>, p: Pr) -> R<()> {
 /// SetOfTuplesValue.toString); a larger one as it is written.
 const PRINT_SUBSET_BASE: i64 = 7;
 const PRINT_ENUM_BOUND: i64 = 2000;
-/// The count TLC compares with its bound before printing `s` (for SUBSET S, that of S). Each part is counted
-/// in the order it is written, which is the order 0.4.1 printed the parts in, so a set filter among them is
-/// evaluated where printing it always was; what TLC cannot count (a part that is not enumerable) fails, worded
-/// as TLC's.
-fn print_count(s: &SetV) -> R<i64> {
-    match &s.k {
-        SetK::Subset(b) => count(b),
-        _ => count(s),
-    }
-}
+/// TLC counts in an int.
+const TLC_INT_MAX: i64 = i32::MAX as i64;
+/// The largest domain of the functions a print writes out. TLC builds the domain to print a set of functions
+/// as its elements, and runs out of memory there on SUBSET (1..25) (33,554,432 sets) with 2 GB; past this
+/// bound the set prints as written, and ToString, Print and PrintT fail.
+const PRINT_DOMAIN_BOUND: i64 = 1_000_000;
+/// How many elements TLC counts in `s` where a print counts it (its Value.size()): from its parts' counts, in
+/// the order they are written, never by enumerating SUBSET, a product or a set of functions (a union,
+/// intersection, difference, UNION or filter is enumerated, as TLC's is, so a filter among the parts is
+/// evaluated where printing it always was). An error where TLC's fails: a part it cannot count, worded as
+/// TLC's, or a count past an int (TLC's overflow).
 fn count(s: &SetV) -> R<i64> {
     match &s.k {
-        SetK::Subset(b) => Ok(match count(b)? {
-            n if n >= 62 => i64::MAX,
-            n => 1i64 << n,
-        }),
-        SetK::FcnSet(d, r) => {
-            let d = count(d)?;
-            let r = count(r)?;
-            Ok(r.checked_pow(d.min(u32::MAX as i64) as u32).unwrap_or(i64::MAX))
-        }
+        SetK::Enum(e) => Ok(e.len() as i64),
+        SetK::Interval(lo, hi) => Ok(if hi < lo { 0 } else { hi.saturating_sub(*lo).saturating_add(1) }),
+        SetK::Subset(b) => match count(b)? {
+            n if n >= 31 => Err(overflow(s)),
+            n => Ok(1 << n),
+        },
         SetK::RecSet(_, ss) | SetK::Cross(ss) => {
             let mut n: i64 = 1;
             for x in ss {
-                n = n.saturating_mul(count(x)?);
+                n *= count(x)?;
+                if n > TLC_INT_MAX {
+                    return Err(overflow(s));
+                }
             }
             Ok(n)
+        }
+        SetK::FcnSet(d, r) => {
+            let (d, r) = (count(d)?, count(r)?);
+            fcn_count(d, r).ok_or_else(|| overflow(s))
         }
         _ if s.enumerable() => s.size(),
         _ => Err(not_enumerable(s)),
     }
 }
+/// The number of functions from a domain of `d` elements into a range of `r`, if TLC can count it in an int.
+fn fcn_count(d: i64, r: i64) -> Option<i64> {
+    match (d, r) {
+        (0, _) => Some(1),
+        (_, 0) | (_, 1) => Some(r),
+        _ => r.checked_pow(u32::try_from(d).ok()?).filter(|n| *n <= TLC_INT_MAX),
+    }
+}
+/// What TLC compares with its bound before printing `s` as its elements (for SUBSET S, the count of S): None
+/// where the count of a product or a set of functions passes an int, which TLC prints as written (its toString
+/// stops multiplying there, so the factors after it are not counted).
+fn print_count(s: &SetV) -> R<Option<i64>> {
+    match &s.k {
+        SetK::Subset(b) => count(b).map(Some),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            let mut n: i64 = 1;
+            for x in ss {
+                n *= count(x)?;
+                if n > TLC_INT_MAX {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(n))
+        }
+        SetK::FcnSet(d, r) => {
+            let (d, r) = (count(d)?, count(r)?);
+            Ok(fcn_count(d, r))
+        }
+        _ => count(s).map(Some),
+    }
+}
+/// The count of the first domain past PRINT_DOMAIN_BOUND among the sets of functions that printing `s` as its
+/// elements builds.
+fn wide_domain(s: &SetV) -> R<Option<i64>> {
+    match &s.k {
+        SetK::Subset(b) => wide_domain(b),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            for x in ss {
+                if let Some(n) = wide_domain(x)? {
+                    return Ok(Some(n));
+                }
+            }
+            Ok(None)
+        }
+        SetK::FcnSet(d, r) => match count(d)? {
+            n if n > PRINT_DOMAIN_BOUND => Ok(Some(n)),
+            _ => Ok(wide_domain(d)?.or(wide_domain(r)?)),
+        },
+        _ => Ok(None),
+    }
+}
+/// The set as it is written, for a message about it.
+fn written(s: &SetV) -> String {
+    let mut o = String::new();
+    let _ = w_written(s, &mut o, Pr::Shown); // (a print that is shown fails nowhere)
+    o
+}
+fn eval_fail(msg: String) -> Box<Fail> {
+    Box::new(Fail::Tla(TlaError { msg, loc: None, module: None, kind: "eval" }))
+}
+/// TLC's error where it counts a set past an int.
+fn overflow(s: &SetV) -> Box<Fail> {
+    eval_fail(format!("Overflow when computing the number of elements in:\n{}", written(s)))
+}
 /// TLC's error where printing a set has to enumerate a part it cannot.
 fn not_enumerable(s: &SetV) -> Box<Fail> {
     let msg = match &s.k {
         SetK::Filter(f) => format!("Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable", fmt_set(&f.s)),
-        SetK::Cup(a, b) => format!("Attempted to enumerate S \\cup T when S:\n{}\nand T:\n{}", fmt_set(a), fmt_set(b)),
+        SetK::Cup(a, b) => format!("Attempted to enumerate S \\cup T when S:\n{}\nand T:\n{}\nare not both enumerable", fmt_set(a), fmt_set(b)),
         SetK::Cap(a, b) => format!("Attempted to enumerate S \\cap T when neither S:\n{}\nnor T:\n{}", fmt_set(a), fmt_set(b)),
         SetK::Diff(a, _) => format!("Attempted to enumerate S \\ T when S:\n{}\nis not enumerable.", fmt_set(a)),
         SetK::Union(ss) => match ss.iter().find(|x| !x.enumerable()) {
@@ -1563,7 +1702,7 @@ fn not_enumerable(s: &SetV) -> Box<Fail> {
         SetK::KSubset(_, b) => return not_enumerable(b),
         _ => format!("Attempted to compute the number of elements in the overridden value {}.", fmt_set(s)),
     };
-    Box::new(Fail::Tla(TlaError { msg, loc: None, module: None, kind: "eval" }))
+    eval_fail(msg)
 }
 fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
     match &s.k {
@@ -1580,10 +1719,7 @@ fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
         SetK::Subset(_) | SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) => {
             let bound = if matches!(s.k, SetK::Subset(_)) { PRINT_SUBSET_BASE } else { PRINT_ENUM_BOUND };
             match print_count(s) {
-                Ok(n) if n < bound => match s.elems() {
-                    Ok(e) => return w_elems(e, o, p),
-                    Err(e) => met(e, p)?,
-                },
+                Ok(Some(n)) if n < bound => return w_counted(s, n, o, p),
                 Ok(_) => {}
                 Err(e) => met(e, p)?,
             }
@@ -1596,6 +1732,39 @@ fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
             w_written(s, o, p)
         }
         _ => w_written(s, o, p),
+    }
+}
+/// A set TLC prints as its elements, of which its count is `n` (for SUBSET S, the count of S). What needs no
+/// enumeration is printed without one: an empty set, SUBSET of one, the functions on an empty domain.
+fn w_counted(s: &SetV, n: i64, o: &mut String, p: Pr) -> R<()> {
+    match &s.k {
+        SetK::Subset(_) if n == 0 => {
+            o.push_str("{{}}");
+            return Ok(());
+        }
+        _ if n == 0 => {
+            o.push_str("{}");
+            return Ok(());
+        }
+        SetK::FcnSet(d, _) if count(d)? == 0 => {
+            o.push('{');
+            w_value(&empty_tuple(), o, p)?;
+            o.push('}');
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some(d) = wide_domain(s)? {
+        let e = eval_fail(format!("Attempted to print {} as its elements, which have a domain of {} elements; this is too large.", written(s), d));
+        met(e, p)?;
+        return w_written(s, o, p);
+    }
+    match s.elems() {
+        Ok(e) => w_elems(e, o, p),
+        Err(e) => {
+            met(e, p)?;
+            w_written(s, o, p)
+        }
     }
 }
 /// A set as it is written: what TLC prints for a lazy set it does not enumerate.

@@ -1,0 +1,10 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrintSeqEmptyHugeInMessage.tla
+Semantic processing of module PrintSeqEmptyHugeInMessage
+Starting... (T)
+Computing initial states...
+Error: Evaluating assumption line 5, col 8 to line 5, col 69 of module PrintSeqEmptyHugeInMessage failed.
+Attempted to compute the number of elements in the overridden value Seq({}).
+Finished in at (T)
+exit 255
