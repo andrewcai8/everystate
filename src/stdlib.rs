@@ -159,21 +159,6 @@ fn bag_add(x: i64, y: i64) -> R<i64> {
     }
     Ok(r)
 }
-/// A product / function set / record set that an empty component makes empty although another one is infinite.
-fn empty_product(x: &SetV) -> bool {
-    fn empty(y: &SetV) -> bool {
-        match &y.k {
-            SetK::Interval(lo, hi) => hi < lo,
-            SetK::Enum(e) => e.is_empty(),
-            _ => empty_product(y),
-        }
-    }
-    match &x.k {
-        SetK::Cross(ss) | SetK::RecSet(_, ss) => ss.iter().any(|s| empty(s)),
-        SetK::FcnSet(d, r) => empty(r) && !empty(d),
-        _ => false,
-    }
-}
 /// A set known to be empty without enumerating it (components are asked in order, like TLC).
 fn known_empty(x: &SetV) -> R<bool> {
     Ok(match &x.k {
@@ -601,18 +586,20 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     let mut m = MB::new("FiniteSets", &[]);
     m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(set(&a[0], "IsFiniteSet", 0)?.enumerable())));
     m.op("Cardinality", 1, |_, a| {
+        // TLC's FiniteSets.Cardinality: the size() of an enumerable value, which counts a product, SUBSET or set
+        // of functions from its parts and fails on any part it cannot count or a count past an int, even beside
+        // an empty factor; an error comes back wrapped as one in an operator overridden by Java
         let s = set(&a[0], "Cardinality", 0)?;
-        if !s.enumerable() {
-            if empty_product(s) {
-                return Ok(Value::Int(0));
-            }
+        if matches!(s.k, SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..)) && !s.enumerable() {
             return fail(format!("Attempted to compute the cardinality of the infinite set {}", fmt_set(s)));
         }
-        let n = s.size()?;
-        if n > 2147483647 {
-            return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+        match tlc_size(s) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(e) => match *e {
+                Fail::Tla(TlaError { msg, .. }) => fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", msg)),
+                other => Err(Box::new(other)),
+            },
         }
-        Ok(Value::Int(n))
     });
     let finite_sets = m.done();
 

@@ -416,7 +416,7 @@ impl SetV {
             SetK::Subset(base) => {
                 // (TLC's SubsetValue.elementsNormalized: the base's count first, then its elements unless it has
                 // none, so SUBSET of an empty set of functions builds none of them)
-                if count(base)? == 0 {
+                if tlc_size(base)? == 0 {
                     return Ok(vec![Value::Set(empty_set())]);
                 }
                 let b = base.elems()?;
@@ -622,7 +622,7 @@ impl SetV {
             SetK::Interval(lo, hi) => Ok(lo <= hi),
             // the base's count, then its elements unless it has none; the first subset is {}
             SetK::Subset(b) => {
-                if count(b)? > 0 {
+                if tlc_size(b)? > 0 {
                     b.elems()?;
                 }
                 Ok(true)
@@ -1582,23 +1582,23 @@ const TLC_INT_MAX: i64 = i32::MAX as i64;
 /// as its elements, and runs out of memory there on SUBSET (1..25) (33,554,432 sets) with 2 GB; past this
 /// bound the set prints as written, and ToString, Print and PrintT fail.
 const PRINT_DOMAIN_BOUND: i64 = 1_000_000;
-/// How many elements TLC counts in `s` where a print counts it (its Value.size()): from its parts' counts, in
-/// the order they are written, never by enumerating SUBSET, a product or a set of functions (a union,
-/// intersection, difference, UNION or filter is enumerated, as TLC's is, so a filter among the parts is
-/// evaluated where printing it always was). An error where TLC's fails: a part it cannot count, worded as
-/// TLC's, or a count past an int (TLC's overflow).
-fn count(s: &SetV) -> R<i64> {
+/// How many elements TLC counts in `s` (its Value.size(), which a print, Cardinality and SUBSET's enumerator
+/// ask): from its parts' counts, in the order they are written, never by enumerating SUBSET, a product or a set
+/// of functions (a union, intersection, difference, UNION or filter is enumerated, as TLC's is, so a filter
+/// among the parts is evaluated where TLC evaluates it). An error where TLC's fails: a part it cannot count,
+/// worded as TLC's, or a count past an int (TLC's overflow).
+pub fn tlc_size(s: &SetV) -> R<i64> {
     match &s.k {
         SetK::Enum(e) => Ok(e.len() as i64),
         SetK::Interval(lo, hi) => Ok(if hi < lo { 0 } else { hi.saturating_sub(*lo).saturating_add(1) }),
-        SetK::Subset(b) => match count(b)? {
+        SetK::Subset(b) => match tlc_size(b)? {
             n if n >= 31 => Err(overflow(s)),
             n => Ok(1 << n),
         },
         SetK::RecSet(_, ss) | SetK::Cross(ss) => {
             let mut n: i64 = 1;
             for x in ss {
-                n *= count(x)?;
+                n *= tlc_size(x)?;
                 if n > TLC_INT_MAX {
                     return Err(overflow(s));
                 }
@@ -1606,7 +1606,7 @@ fn count(s: &SetV) -> R<i64> {
             Ok(n)
         }
         SetK::FcnSet(d, r) => {
-            let (d, r) = (count(d)?, count(r)?);
+            let (d, r) = (tlc_size(d)?, tlc_size(r)?);
             fcn_count(d, r).ok_or_else(|| overflow(s))
         }
         _ if s.enumerable() => s.size(),
@@ -1626,11 +1626,11 @@ fn fcn_count(d: i64, r: i64) -> Option<i64> {
 /// stops multiplying there, so the factors after it are not counted).
 fn print_count(s: &SetV) -> R<Option<i64>> {
     match &s.k {
-        SetK::Subset(b) => count(b).map(Some),
+        SetK::Subset(b) => tlc_size(b).map(Some),
         SetK::RecSet(_, ss) | SetK::Cross(ss) => {
             let mut n: i64 = 1;
             for x in ss {
-                n *= count(x)?;
+                n *= tlc_size(x)?;
                 if n > TLC_INT_MAX {
                     return Ok(None);
                 }
@@ -1638,10 +1638,10 @@ fn print_count(s: &SetV) -> R<Option<i64>> {
             Ok(Some(n))
         }
         SetK::FcnSet(d, r) => {
-            let (d, r) = (count(d)?, count(r)?);
+            let (d, r) = (tlc_size(d)?, tlc_size(r)?);
             Ok(fcn_count(d, r))
         }
-        _ => count(s).map(Some),
+        _ => tlc_size(s).map(Some),
     }
 }
 /// The count of the first domain past PRINT_DOMAIN_BOUND among the sets of functions that printing `s` as its
@@ -1657,7 +1657,7 @@ fn wide_domain(s: &SetV) -> R<Option<i64>> {
             }
             Ok(None)
         }
-        SetK::FcnSet(d, r) => match count(d)? {
+        SetK::FcnSet(d, r) => match tlc_size(d)? {
             n if n > PRINT_DOMAIN_BOUND => Ok(Some(n)),
             _ => Ok(wide_domain(d)?.or(wide_domain(r)?)),
         },
@@ -1736,7 +1736,7 @@ fn w_counted(s: &SetV, n: i64, o: &mut String, p: Pr) -> R<()> {
             o.push_str("{}");
             return Ok(());
         }
-        SetK::FcnSet(d, _) if count(d)? == 0 => {
+        SetK::FcnSet(d, _) if tlc_size(d)? == 0 => {
             o.push('{');
             w_value(&empty_tuple(), o, p)?;
             o.push('}');
