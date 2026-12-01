@@ -9,5 +9,6 @@ Attempted to enumerate S \cup T when S:
 {1}
 and T:
 Nat
+are not both enumerable
 Finished in at (T)
 exit 255

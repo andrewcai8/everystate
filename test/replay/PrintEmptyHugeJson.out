@@ -1,0 +1,2 @@
+{"status":"invariant","name":"Inv","generated":2,"distinct":2,"queue":0,"depth":2,"trace":[{"action":null,"state":{"x":"0","y":"(SUBSET 1..25 \\X {})"}},{"action":"Next","state":{"x":"1","y":"(SUBSET 1..25 \\X {})"}}]}
+exit 12
