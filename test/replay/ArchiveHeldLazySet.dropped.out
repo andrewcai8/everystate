@@ -1,0 +1,14 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/ArchiveHeldLazySet.tla
+Semantic processing of module ArchiveHeldLazySet
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+"p"
+Error: Invariant Inv is violated.
+6 states generated, 4 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in at (T)
+everystate: the behavior is not printed: the search ran a command, wrote a file, printed a line or read the clock, which a second search would do again.
+exit 12

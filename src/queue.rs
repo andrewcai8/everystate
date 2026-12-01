@@ -404,16 +404,20 @@ fn archive_budget() -> u64 {
 const ARCHIVE_CHUNK: usize = 1 << 20;
 /// The first byte of an archived state: its whole encoding follows (`codec::ser_state`) ...
 pub const FULL: u8 = 0;
-/// ... or only the variables it does not share with its parent (`Archive::push_shared`).
+/// ... or only the variables it does not share with its parent (`Archive::push_shared`) ...
 pub const DELTA: u8 = 1;
+/// ... or, where it cannot be serialized (it holds a lazy set with a predicate), its number among the states
+/// the archive keeps as they are (`Archive::kept`).
+pub const HELD: u8 = 2;
 
 /// Every state found from id 0 on, serialized, in a temporary file, so that a behaviour to a state the
 /// search no longer holds is printed from the state the search found (`Checker::trace_to`) rather than
 /// by a new search. A batch of consecutive states is written as its count (u32), the end of each state
 /// in it (u32 each, from 0), then their bytes; in memory each batch costs its first id and where it
-/// starts. Past its budget (`EVERYSTATE_ARCHIVE_MB`, by default a quarter of the memory available,
-/// since the file is in memory where TMPDIR is a tmpfs), or when a state cannot be serialized or the
-/// file not written, the archive is given up and its file deleted.
+/// starts. A state that cannot be serialized is kept as it is, in memory (`HELD`). Past its budget
+/// (`EVERYSTATE_ARCHIVE_MB`, by default a quarter of the memory available, since the file is in memory
+/// where TMPDIR is a tmpfs), or when the file cannot be written, the archive is given up and its file
+/// deleted.
 #[derive(Default)]
 pub struct Archive {
     file: Option<File>,
@@ -428,6 +432,8 @@ pub struct Archive {
     off: bool,
     /// it takes no more states (every state from here on is kept), but holds those it took
     frozen: bool,
+    /// the states it took that cannot be serialized, as they are (`HELD`)
+    kept: Vec<StateRef>,
 }
 
 impl Archive {
@@ -466,6 +472,7 @@ impl Archive {
         self.open = None;
         self.file = None;
         self.index = Vec::new();
+        self.kept = Vec::new();
     }
     /// Adds state `id`, the next one, in serialized form.
     pub fn push(&mut self, id: usize, bytes: &[u8]) {
@@ -480,16 +487,18 @@ impl Archive {
             self.flush();
         }
     }
-    /// Adds state `id`, the next one, as a value; gives up if it cannot be serialized.
+    /// Adds state `id`, the next one, as a value; kept as it is if it cannot be serialized.
     pub fn push_state(&mut self, id: usize, s: &StateRef, nvars: usize) {
         if self.frozen {
             return;
         }
         let Some(open) = &mut self.open else { return };
         debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        let at = open.bytes.len();
         open.bytes.push(FULL);
         if !crate::codec::ser_state(s, nvars, &mut open.bytes) {
-            return self.give_up();
+            open.bytes.truncate(at);
+            Self::keep(open, &mut self.kept, s);
         }
         open.offs.push(open.bytes.len() as u32);
         if open.bytes.len() >= ARCHIVE_CHUNK {
@@ -498,13 +507,14 @@ impl Archive {
     }
     /// Adds state `id`, the next one, a successor of the state before it on its behaviour: `shared` has bit
     /// k set when variable k is its parent's (by identity: the step left it untouched, `codec::same_rc`), and
-    /// only the other variables are serialized; gives up if one cannot be.
+    /// only the other variables are serialized; kept as it is if one cannot be.
     pub fn push_shared(&mut self, id: usize, t: &StateRef, shared: u64, nvars: usize) {
         if self.frozen {
             return;
         }
         let Some(open) = &mut self.open else { return };
         debug_assert_eq!(open.end(), id, "the archive takes the states in order");
+        let at = open.bytes.len();
         open.bytes.push(DELTA);
         for byte in 0..nvars.div_ceil(8) {
             open.bytes.push((shared >> (8 * byte)) as u8);
@@ -512,12 +522,24 @@ impl Archive {
         let mut tmp = vec![];
         let ok = t.with(|tv| (0..nvars).all(|k| shared >> k & 1 == 1 || crate::codec::ser_var(&tv[k], &mut open.bytes, &mut tmp)));
         if !ok {
-            return self.give_up();
+            open.bytes.truncate(at);
+            Self::keep(open, &mut self.kept, t);
         }
         open.offs.push(open.bytes.len() as u32);
         if open.bytes.len() >= ARCHIVE_CHUNK {
             self.flush();
         }
+    }
+    /// Writes a `HELD` record for `s`, which it keeps as it is.
+    fn keep(open: &mut Batch, kept: &mut Vec<StateRef>, s: &StateRef) {
+        open.bytes.push(HELD);
+        open.bytes.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+        kept.push(s.clone());
+    }
+    /// The state a `HELD` record (less its kind) names.
+    pub fn kept(&self, rec: &[u8]) -> Option<StateRef> {
+        let k = u32::from_le_bytes(rec.get(..4)?.try_into().ok()?);
+        self.kept.get(k as usize).cloned()
     }
     /// Writes the open batch.
     fn flush(&mut self) {

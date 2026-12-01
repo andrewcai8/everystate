@@ -1580,6 +1580,7 @@ impl<'a> Checker<'a> {
         match (b.first(), parent) {
             (Some(&crate::queue::FULL), _) => Some(self.queue.decode(&b[1..], self.nvars)),
             (Some(&crate::queue::DELTA), Some(p)) => Some(self.queue.decode_delta(&b[1..], p, self.nvars)),
+            (Some(&crate::queue::HELD), _) => self.archive.kept(&b[1..]),
             _ => None,
         }
     }
