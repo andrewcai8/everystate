@@ -467,6 +467,10 @@ impl SetV {
                     return Ok(vec![]);
                 }
                 let total = (r.len() as f64).powi(n as i32);
+                // (upstream's bound on what is built: TLC iterates such a set without building it)
+                if total > 5e7 {
+                    return eval_err(format!("Attempted to enumerate a set of functions with {} elements; this is too large.", total));
+                }
                 let mut out = Vec::with_capacity(total as usize);
                 let mut idx = vec![0usize; n];
                 let shape = dom.fcn_shape()?;
