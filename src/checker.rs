@@ -928,16 +928,18 @@ impl<'a> Checker<'a> {
         let vecs = self.states.capacity() * 8 + (self.parent.capacity() + self.act.capacity() + self.inits.capacity()) * 4 + self.level_start.capacity() * 8 + self.outdeg.capacity() * 8;
         let rows = self.queue.bytes() + self.store.opaque.capacity() * 24;
         let graph = (self.succ.capacity() + self.succ_act.capacity()) * 24 + self.succ.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_act.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.succ_state.as_ref().map_or(0, |ss| ss.capacity() * 24 + ss.iter().map(|v| v.capacity() * 8).sum::<usize>());
+        // (the numbers of values of the parallel search, and the archive's file)
         #[cfg(not(target_arch = "wasm32"))]
-        let serialized = self.par.as_ref().map_or(0, |p| p.bytes());
+        let serialized = self.dict.as_ref().map_or(0, |d| d.held_bytes());
         #[cfg(target_arch = "wasm32")]
         let serialized = 0;
+        let archived = self.archive.written() as usize;
         let (table_n, table) = (crate::hashcons::len(), crate::hashcons::bytes());
         let cache = self.plans.as_ref().map_or(0, |p| p.cache_bytes());
         let live = crate::memstats::live();
         let rest = live as isize - self.mem_base as isize - (fps + vecs + rows + graph + serialized + table + cache) as isize;
         eprintln!(
-            "mem {} lvl={} states={} queue={} live={:.1}MB peak={:.1}MB base={:.1}MB fps={:.1}MB vecs={:.1}MB held={:.1}MB graph={:.1}MB serialized={:.1}MB table={:.1}MB ({} values) stepcache={:.1}MB rest={:.1}MB | per state: live={:.0}B fps={:.1}B vecs={:.1}B rows={:.1}B serialized={:.1}B table={:.1}B rest={:.0}B",
+            "mem {} lvl={} states={} queue={} live={:.1}MB peak={:.1}MB base={:.1}MB fps={:.1}MB vecs={:.1}MB held={:.1}MB graph={:.1}MB dict={:.1}MB table={:.1}MB ({} values) stepcache={:.1}MB rest={:.1}MB archive={:.1}MB on disk | per state: live={:.0}B fps={:.1}B vecs={:.1}B rows={:.1}B serialized={:.1}B table={:.1}B rest={:.0}B",
             tag,
             self.cur_level,
             self.count(),
@@ -954,6 +956,7 @@ impl<'a> Checker<'a> {
             table_n,
             mb(cache),
             rest as f64 / 1048576.0,
+            mb(archived),
             (live - self.mem_base.min(live)) as f64 / n as f64,
             fps as f64 / n as f64,
             vecs as f64 / n as f64,
