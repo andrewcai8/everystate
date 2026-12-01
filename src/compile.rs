@@ -86,8 +86,10 @@ enum Skel {
 }
 /// Where an existential quantifier of a skeleton takes its values from.
 enum Dom {
-    /// a set that does not depend on the state or on any bound variable: evaluated once
-    Const { set: Rc<CE>, ids: OnceCell<Option<Box<[crate::hashcons::Id]>>> },
+    /// a set that does not depend on the state or on any bound variable: evaluated once (`vals`), and its
+    /// elements' ids taken again in each epoch of the table of values (`hashcons::epoch`), whose ids a
+    /// level boundary may renumber (`Checker::compact`)
+    Const { set: Rc<CE>, vals: OnceCell<Option<Rc<[Value]>>>, ids: RefCell<(u64, Option<Rc<[crate::hashcons::Id]>>)> },
     /// `DOMAIN v`, `v` a variable
     Domain(usize),
 }
@@ -182,14 +184,22 @@ fn skel_run<'s>(sk: &'s Skel, cx: &Cx, path: &mut Path<'s>, bids: &mut SmallIds,
                         return Ok(());
                     }
                 }
-                Dom::Const { set, ids } => {
-                    let got = ids.get_or_init(|| {
+                Dom::Const { set, vals, ids } => {
+                    let got = vals.get_or_init(|| {
                         on_values(cx, path);
                         let s = as_set(set(cx).ok()?).ok()?;
                         if let SetK::Interval(lo, hi) = &s.k {
-                            return (*lo..=*hi).map(|i| hc::id(&Value::Int(i))).collect();
+                            return Some((*lo..=*hi).map(Value::Int).collect());
                         }
-                        s.elems().ok()?.iter().map(hc::id).collect()
+                        Some(s.elems().ok()?.iter().cloned().collect())
+                    });
+                    let got = got.as_ref().and_then(|vs| {
+                        let mut c = ids.borrow_mut();
+                        let epoch = hc::epoch();
+                        if c.0 != epoch {
+                            *c = (epoch, vs.iter().map(hc::id).collect::<Option<Vec<_>>>().map(Rc::from));
+                        }
+                        c.1.clone()
                     });
                     if let Some(xs) = got {
                         for &x in xs.iter() {
@@ -2357,7 +2367,7 @@ impl Comp {
                 if let (true, Some(b)) = (desc, body_skel) {
                     let dom = match &set_n.e {
                         E::Op(K::Domain, a) if a.len() == 1 && var_of(&a[0]).is_some() => Some(Dom::Domain(var_of(&a[0]).unwrap())),
-                        _ if closed_const(set_n) => Some(Dom::Const { set: set2, ids: OnceCell::new() }),
+                        _ if closed_const(set_n) => Some(Dom::Const { set: set2, vals: OnceCell::new(), ids: RefCell::new((0, None)) }),
                         _ => None,
                     };
                     self.skel_out = dom.map(|dom| Skel::Exists { slot, dom, body: Box::new(b), run: run.clone() });
@@ -3212,6 +3222,14 @@ impl Plans {
     #[inline]
     pub fn caching(&self) -> bool {
         self.cache.is_some()
+    }
+    /// Empties the step cache: its entries hold ids of the table of values, which a level boundary may
+    /// renumber (`Checker::compact`).
+    pub fn clear_cache(&self) {
+        if let Some(c) = &self.cache {
+            let budget = c.borrow().budget;
+            *c.borrow_mut() = Table::new(budget);
+        }
     }
     /// The bytes the step cache charges for its entries (0 when it is off).
     pub fn cache_bytes(&self) -> usize {
