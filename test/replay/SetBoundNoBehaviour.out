@@ -1,0 +1,33 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/SetBoundNoBehaviour.tla
+Semantic processing of module SetBoundNoBehaviour
+Starting... (T)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: The first argument of < should be an integer, but instead it is:
+{0, 1}
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+x = 0
+
+State 2: <Next line 7, col 7 to line 7, col 25 of module SetBoundNoBehaviour>
+x = 1
+
+State 3: <Next line 7, col 7 to line 7, col 25 of module SetBoundNoBehaviour>
+x = 2
+
+State 4: <Next line 7, col 7 to line 7, col 25 of module SetBoundNoBehaviour>
+x = 3
+
+State 5: <Next line 8, col 7 to line 8, col 46 of module SetBoundNoBehaviour>
+x = {0, 1}
+
+5 states generated, 5 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in at (T)
+exit 255

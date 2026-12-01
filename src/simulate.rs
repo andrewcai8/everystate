@@ -179,6 +179,9 @@ impl<'a, 'o> Sim<'a, 'o> {
     fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
         self.fix(self.ck.error(message, trace))
     }
+    fn check_error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
+        self.fix(self.ck.check_error(message, trace))
+    }
     fn outcome(&self, mut result: CheckResult, summary: bool, final_progress: bool) -> SimOutcome {
         let mut stats = self.stats.clone();
         // the behaviour that ends in the error counts towards the longest one
@@ -303,7 +306,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 for inv in &m.invariants {
                     match self.ck.eval_pred(inv, t, None) {
                         Err(e) => {
-                            let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.ck.describe_err(&e, false)), with(self));
+                            let mut r = self.check_error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.ck.describe_err(&e, false)), with(self));
                             r.code = Some(2111);
                             return Err(self.outcome(r, true, true));
                         }
@@ -321,7 +324,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 for p in &m.implied_actions {
                     match self.ck.eval_pred(p, &s, Some(t)) {
                         Err(e) => {
-                            let mut r = self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.ck.describe_err(&e, false)), with(self));
+                            let mut r = self.check_error(format!("Evaluating action property {} failed.\n{}", p.name, self.ck.describe_err(&e, false)), with(self));
                             r.code = Some(2113);
                             return Err(self.outcome(r, true, true));
                         }
@@ -554,7 +557,7 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
         for inv in &model.invariants {
             match sim.ck.eval_pred(inv, &s, None) {
                 Err(e) => {
-                    let mut r = sim.error(format!("Evaluating invariant {} failed.\n{}", inv.name, sim.ck.describe_err(&e, true)), one(0));
+                    let mut r = sim.check_error(format!("Evaluating invariant {} failed.\n{}", inv.name, sim.ck.describe_err(&e, true)), one(0));
                     r.code = Some(2111);
                     return sim.outcome(r, true, false);
                 }
@@ -571,7 +574,7 @@ fn run(sim: &mut Sim, events: &mut dyn SimEvents) -> SimOutcome {
         // that no property of the configuration is silently skipped
         for p in &model.implied_inits {
             match sim.ck.eval_pred(p, &s, None) {
-                Err(e) => return sim.outcome(sim.error(format!("Evaluating property {} failed.\n{}", p.name, sim.ck.describe_err(&e, true)), one(-1)), true, false),
+                Err(e) => return sim.outcome(sim.check_error(format!("Evaluating property {} failed.\n{}", p.name, sim.ck.describe_err(&e, true)), one(-1)), true, false),
                 Ok(false) => {
                     let mut r = sim.result("implied-init");
                     r.name = Some(p.name.clone());

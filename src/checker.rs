@@ -1551,12 +1551,22 @@ impl<'a> Checker<'a> {
         }
     }
     pub fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
-        // TLC reports a set built past its bound (`value::SET_BOUND`, an exception it does not expect) with
-        // no behaviour, only the initial state it was working on
+        // TLC reports a set built past its bound (`value::SET_BOUND`) where it computes a state or its successors as an
+        // exception it does not expect, with no behaviour, only the initial state it was working on (where it checks an
+        // invariant or a property it prints the behaviour: `check_error`)
         let trace = match trace {
-            Some(t) if crate::value::is_too_many(&message) && !(t.len() == 1 && t[0].id == -1 && t[0].action.is_none()) => None,
+            Some(t) if !crate::value::is_too_many(&message) || (t.len() == 1 && t[0].id == -1 && t[0].action.is_none()) => Some(t),
+            _ if crate::value::is_too_many(&message) => {
+                // (no behaviour is printed, so none was lost reading it back)
+                self.trace_lost.set(false);
+                None
+            }
             t => t,
         };
+        self.check_error(message, trace)
+    }
+    /// An error evaluating an invariant or a property, which TLC reports with the behaviour whatever failed.
+    pub fn check_error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
         let mut r = self.result("error");
         r.message = Some(message);
         r.trace = trace;
@@ -1940,7 +1950,7 @@ impl<'a> Checker<'a> {
             for inv in &m.invariants {
                 match self.eval_pred(inv, &s, None) {
                     Err(e) => {
-                        let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
+                        let mut r = self.check_error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, true)), one(-1));
                         r.code = Some(2111);
                         return Some(r);
                     }
@@ -1957,7 +1967,7 @@ impl<'a> Checker<'a> {
             for p in &m.implied_inits {
                 match self.eval_pred(p, &s, None) {
                     Err(e) => {
-                        return Some(self.error(format!("Evaluating property {} failed.\n{}", p.name, self.describe_err(&e, true)), one(-1)));
+                        return Some(self.check_error(format!("Evaluating property {} failed.\n{}", p.name, self.describe_err(&e, true)), one(-1)));
                     }
                     Ok(false) => {
                         let mut r = self.result("implied-init");
@@ -2528,7 +2538,7 @@ impl<'a> Checker<'a> {
                     for (ii, inv) in m.invariants.iter().enumerate() {
                         match self.eval_invariant(ii, &t) {
                             Err(e) => {
-                                let mut r = self.error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), self.trace_plus(sid, &t, ai, id));
+                                let mut r = self.check_error(format!("Evaluating invariant {} failed.\n{}", inv.name, self.describe_err(&e, false)), self.trace_plus(sid, &t, ai, id));
                                 r.code = Some(2111);
                                 if !in_model {
                                     r.call_stack = Some(self.nested_expressions(inv, &t, None));
@@ -2555,7 +2565,7 @@ impl<'a> Checker<'a> {
                 for p in &m.implied_actions {
                     match self.eval_pred(p, &s, Some(&t)) {
                         Err(e) => {
-                            return self.error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), self.trace_plus(sid, &t, ai, id));
+                            return self.check_error(format!("Evaluating action property {} failed.\n{}", p.name, self.describe_err(&e, true)), self.trace_plus(sid, &t, ai, id));
                         }
                         Ok(false) => {
                             let mut r = self.result("action-property");
