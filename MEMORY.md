@@ -753,3 +753,100 @@ Known differences from TLC 1.7.4 left as they were (in 0.4.1, release 1 and upst
 - a set filter reading TLCGet("level") is evaluated at the level where it is enumerated; TLC's reads the level
   of the state that made it (an action property, a VIEW), and a constant definition holding one is cached per
   thread at the level where the thread first evaluates it (TLC evaluates constants once at the start).
+
+## Upstream sync, review round 1
+
+The review of the sync at ef6e0d8 (fork PR #2) proved three faults, one of them upstream's (93212bf), and
+two gaps that 0.4.1 and upstream have too. Each fix is a commit of its own, so the steps stacked on this
+branch rebase onto them one at a time.
+
+- A print's errors (0b34eb8). 08e2500 noted a print's first error in a thread-local flag, which a ToString
+  or PrintT that a set filter ran during the print cleared, so the print answered where TLC, 0.4.1 and
+  upstream fail; after a failed count it fell back to the written form by evaluating the parts again (a
+  filter's PrintT or IOExec ran twice), and went on past a fatal error. The formatter returns a Result:
+  ToString, Print and PrintT fail at the first error and evaluate nothing after it; a behaviour, -json, an
+  ALIAS, a dot graph or a message print the set as written, and a filter whose enumeration or membership
+  test failed (`FilterSet::failed`) is printed as written there, not evaluated again.
+- A print's counts (aae5313). 08e2500 counted products with saturating arithmetic: (SUBSET (1..25)) \X {}
+  came to 0 and [SUBSET (1..25) -> {1}] to 1, and the print enumerated them through elems(), which built the
+  huge factor before it met the empty one. A print now counts a set as TLC's Value.size() does, from its
+  parts in the order written, never by enumerating SUBSET, a product or a set of functions: SUBSET of 31
+  elements or more, and a product or set of functions inside another whose count passes an int, are TLC's
+  overflow error; at the top of the print, a product whose running count passes an int prints as written
+  (TLC's toString stops multiplying there: (1..100000 \X 1..100000 \X {}), where 08e2500 printed {}). A
+  set counted empty prints as {} (SUBSET of one as {{}}, the functions on an empty domain as the empty
+  function) with nothing enumerated. Printing a set of functions as its elements builds its domain: past
+  1,000,000 elements it prints as written in a behaviour and fails ToString, where TLC 1.7.4 runs out of 2 GB
+  of heap (it then prints no behaviour at all). And elems() of a product, a record set or a set of functions
+  answers from a factor known to be empty without enumerating the others, where every factor before it is
+  quiet (enumerating it can neither fail nor evaluate the specification), as TLC's enumerator stops at the
+  first factor with no element. Probed with TLC 1.7.4 on 90 shapes (empty, singleton, huge and overflowing
+  factors, before and after each other, with filters and Nat): each as TLC prints it, but for the empty
+  function (TLC's << >>) and the sets of functions on 2^25 sets or more, where TLC runs out of memory.
+- Settle (b17eafc). Upstream's settle enumerated SUBSET, a product, a record set or a set of functions
+  whenever a filter was a part of it, which hung or failed as too large under a VIEW that leaves the variable
+  out (TLC and 0.4.1 pass). Only the filters are enumerated now, and the set around them is rebuilt around
+  their elements; a union, intersection, difference or UNION with a filter in it is still enumerated whole,
+  and a set that cannot be enumerated is left as it is, as upstream does. Settle still evaluates a filter's
+  predicate when the value is assigned, where TLC waits until something reads it (upstream's design, kept).
+- The step cache's memberships (a13f35a). `e \in var` and BagIn(e, var) recorded the same location and
+  member_of answered it for a set, a function, a tuple or a record alike, so 1 \in {1, 2} cached answered
+  for x = <<10, 20>>, whose \in fails. A location is now In or BagIn, found only in a value of its
+  operation's kind, by the test the operation itself makes.
+- Prints are effects (18ba4ce): `Watched::print` notes Print, PrintT and AssertEq on the main thread as
+  order-dependent and unrepeatable, as a command is, for step 4's second search.
+- Follow-ups taken: a step the step cache records as a change settles what it puts in, and settle reaches a
+  function's keys, a bag's elements (8c525c4; with the cache on, a filter put in by EXCEPT, \cup or (+) read
+  a blank next state); a successor whose fingerprint at the parent's level fails is reported, not
+  fingerprinted again at the next level (where a level-reading filter could pass and every effect ran
+  twice), and a search that is not flat (a CONSTRAINT, an action constraint or property, a VIEW, a SYMMETRY)
+  fingerprints its successors at the parent's level too, as the flat search, the workers and TLC do
+  (1a84482; a VIEW reading a level-reading filter now finds TLC's distinct states).
+- Left: upstream's temporal checks during the search evaluate a passing safety-shaped property's predicates
+  there and again in the final check (each as often as TLC's tableau pairs them, but a third time for an
+  effect); BagIn of a function whose values are not counts answers where TLC fails; settle evaluates a
+  filter when it is assigned.
+
+Tests: 41 replay cases (PrintError*, PrintEmptyHuge*, PrintSingletonHuge*, PrintCountOverflow*,
+PrintSeqEmptyHugeInMessage, EnumerateEmptyHugeProduct, Settle*, StepCache*, FingerprintError*,
+ConstraintFingerprintLevel), each failing on ef6e0d8 (but SettleFilterInProduct, which pins upstream's #3
+for a factor; the StepCacheMember* cases with the cache on or always) and passing in 1w, 3w, 1w-notrace and 3w-notrace with
+the step cache as is, always and off, and each TLC's verdict, counts and printed lines by
+test/replay-tlc.mjs where TLC 1.7.4 can run it; a step cache test (always against off and the tree-walker);
+the host's unit test. test/replay-fuzz.mjs has four new families (printEmpty, printError, settleView,
+memberKind) with two oracles beside 0.4.1 (a difference in the printing families is TLC's only where what
+the specification printed is TLC's too; memberKind must give one output with the step cache as is, off and
+always), and three causes the last rounds sorted by hand are rules: 0.4.1's output but for printed values,
+the precedence conflict SANY reports in a specification TLC cannot run, a level-reading filter.
+
+Gates, on E2B copies (8 vCPU), at f5cd252:
+- npm test's suites with EVERYSTATE_STEP_CACHE as is, always and off: node 129 of 129, community 21 of 21,
+  workers 27 of 27, replay 151 of 151, membership 2,832 of 2,832; cargo test 6 of 6 (here).
+- The grids against TLC 1.7.4's recorded verdicts, in each of the three cache settings: values 18,915 same
+  and 1,119 refusals, except-key-type 14,377 and 935, precedence 2,159 of 2,159, grouping 7 of 7, whole
+  models 11 and 7, PrecUnion passes, membership 2,826 and 6; 0 different and 0 unsound everywhere.
+- replay-fuzz --tlc, seeds 601 and 602, 5,000 each, 1 and 3 workers, against 0.4.1: 0 different (601: 2,937
+  identical, 1,705 TLC's verdict and counts where 0.4.1 differs, 92 an error where TLC fails, 138 with
+  workers as 0.4.1's workers, 3 the level-reading definitions' race, 80 0.4.1's but for printed values, 43
+  the precedence conflict SANY reports, 1 a level-reading filter, 1 that 0.4.1 timed out on; 602: 2,897,
+  1,733, 84, 157, 4, 77, 48). At cbb2c05, before the three rules, the same seeds gave 130 and 127
+  differences: 124 extend IOUtils and are 0.4.1's but for printed values, 91 are that precedence
+  conflict (SANY 1.7.4 reports it on each, read with its commands as constants), 29 set TLCSet("exit",
+  TRUE) and are 0.4.1's but for printed values, 9 have a level-reading filter, and 4 are 0.4.1's verdict
+  and counts, TLC's verdict and distinct states with more generated states in TLC's count (3), or a
+  refusal where everystate, as 0.4.1, sorts a union of sets and tuples TLC only enumerates (1). The old
+  rules had counted many of the IOUtils ones as errors where TLC fails, from TLC's own parse error.
+- The new families alone, seed 501, 80 specifications: ef6e0d8 differs on 25 (settleView 10, printEmpty 6,
+  printError 5, memberKind 4 by the cache oracle), this branch on none. Seed 603, 2,000 of
+  them at 1 and 3 workers with --tlc: ef6e0d8 differs on 560 (settleView 293, memberKind 183 by the cache
+  oracle, printEmpty 47, printError 37), this branch on none (1,022 as 0.4.1, 918 TLC's verdict and counts,
+  60 an error where TLC fails).
+- The Minds corpus (the 3,428 rows at monorepo main f0ef76dea48, as before; 20 E2B copies, one run each of
+  0.4.1 and this branch at 4 workers, 600 s, killed past 14 GB): no wrong verdict in either. This branch
+  answers 3,356 rows and 0.4.1 3,275 (53 more are connector-frames, which only the sync parses; 28 more 0.4.1
+  ran out of memory or time on); every row both answer has the same verdict, with 0.4.1's counts on all but
+  56 violating rows (upstream's temporal checks during the search, as at ef6e0d8). Against ef6e0d8, from a
+  run of 0.4.1, ef6e0d8 and cbb2c05 in 19 other copies (3,257 rows): the same verdict and counts on all 3,190
+  rows both answer; person-join/same_split passed here in 484 s and timed out at 600 s for both of those in
+  their copy. Time was not compared: no search path changed but a scan of a product's factors when one is
+  enumerated and a level set around one fingerprint.
