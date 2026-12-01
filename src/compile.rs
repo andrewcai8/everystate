@@ -1641,7 +1641,7 @@ impl Comp {
                     let b = cx.cur.get(idx);
                     let r = cx.ev.call_builtin(bi, &[x.clone(), b])?;
                     if cx.rec_on.get() {
-                        cx.rec.borrow_mut().reads.push((Loc::Member(idx as u32, x), r.clone()));
+                        cx.rec.borrow_mut().reads.push((Loc::BagIn(idx as u32, x), r.clone()));
                     }
                     Ok(r)
                 });
@@ -1861,7 +1861,7 @@ impl Comp {
                         let x = x(cx)?;
                         let r = as_set(cx.cur.get(idx))?.contains(&x)?;
                         if cx.rec_on.get() {
-                            cx.rec.borrow_mut().reads.push((Loc::Member(idx as u32, x), Value::Bool(r)));
+                            cx.rec.borrow_mut().reads.push((Loc::In(idx as u32, x), Value::Bool(r)));
                         }
                         Ok(Value::Bool(r == want))
                     });

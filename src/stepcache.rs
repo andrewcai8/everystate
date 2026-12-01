@@ -43,8 +43,10 @@ pub enum Loc {
     Whole(u32),
     /// `var[key]`
     Elem(u32, Value),
-    /// whether the value is an element of the set (or in the domain of the bag) `var`
-    Member(u32, Value),
+    /// `key \in var`: whether the value is an element of the set `var`
+    In(u32, Value),
+    /// `BagIn(key, var)`: whether the value is in the domain of the bag `var`
+    BagIn(u32, Value),
 }
 #[derive(Clone)]
 pub enum DOp {
@@ -61,7 +63,10 @@ pub enum Write {
 
 // ---------- what is stored (ids) ----------
 
-/// A location of a state: a whole variable, `var[key]`, or whether `key` is in the set or bag `var`.
+/// A location of a state: a whole variable, `var[key]`, or whether `key` is in the set or bag `var`. A
+/// membership is that of the operation that read it, of the kind of value that operation takes: `\in` of a
+/// set and BagIn of a bag answer for other kinds too (a function's domain, a set's elements) where the
+/// evaluation fails, so neither may stand for the other or be told of another kind of value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LocId {
     pub var: u32,
@@ -73,7 +78,8 @@ pub struct LocId {
 pub enum LocKind {
     Whole,
     Elem,
-    Member,
+    In,
+    BagIn,
 }
 /// What `locate` finds when the key is not in the domain, and whether a value is a member: outside the
 /// range of ids.
@@ -453,7 +459,7 @@ impl Table {
         }
         self.locate_in(c, loc.kind, loc.key)
     }
-    /// What is at `key` (`Elem`: the element, or `ABSENT`; `Member`: `IN` or `OUT`) in the value `c`.
+    /// What is at `key` (`Elem`: the element, or `ABSENT`; `In`, `BagIn`: `IN` or `OUT`) in the value `c`.
     #[inline(always)]
     pub fn locate_in(&self, c: Id, kind: LocKind, key: Id) -> Option<Id> {
         let k = (((c as u64) << 32) | key as u64) + 1;
@@ -585,7 +591,7 @@ pub fn delta_word(t: &Table, ids: hc::Local, parent: Id, ops: &[IdOp]) -> Option
                 }
                 let m = match done[..nd].iter().rev().find(|d| d.0 == *e) {
                     Some(d) => d.1,
-                    None => t.locate_in(parent, LocKind::Member, *e)?,
+                    None => t.locate_in(parent, LocKind::In, *e)?,
                 };
                 if (m == IN) == *add {
                     continue;
@@ -666,7 +672,7 @@ fn locate_slow(c: Id, loc: LocId) -> Option<Id> {
             Some(x) => hc::id(&x),
             None => Some(ABSENT),
         },
-        LocKind::Member => member_of(&v, &k).map(|b| if b { IN } else { OUT }),
+        LocKind::In | LocKind::BagIn => member_of(loc.kind, &v, &k).map(|b| if b { IN } else { OUT }),
         LocKind::Whole => unreachable!(),
     }
 }
@@ -738,19 +744,13 @@ pub fn elem_at(f: &Value, k: &Value) -> Option<Value> {
         _ => None,
     }
 }
-/// Whether `e` is in the set `v`, or in the domain of the function (bag) `v`. None when that cannot be told.
-pub fn member_of(v: &Value, e: &Value) -> Option<bool> {
-    match v {
-        Value::Set(s) => s.contains(e).ok(),
-        Value::Fcn(f) => bsearch(&f.dom, e).ok().map(|x| x.is_some()),
-        Value::Tuple(t) => match e {
-            Value::Int(i) => Some(*i >= 1 && *i as usize <= t.len()),
-            _ => None,
-        },
-        Value::Record(r) => match e {
-            Value::Str(s) => Some(r.get(*s).is_some()),
-            _ => None,
-        },
+/// What the operation that read the membership answers: `e \in v` for a set `v` (`In`), BagIn(e, v) for a
+/// bag `v` (`BagIn`, whether `e` is in its domain, found as BagIn finds it). None where the operation fails or
+/// is not given a value of its kind (another kind fails it, where it does not answer otherwise).
+pub fn member_of(kind: LocKind, v: &Value, e: &Value) -> Option<bool> {
+    match (kind, v) {
+        (LocKind::In, Value::Set(s)) => s.contains(e).ok(),
+        (LocKind::BagIn, _) if is_fcn(v) => bsearch(&domain_elems(v).ok()?, e).ok().map(|x| x.is_some()),
         _ => None,
     }
 }
@@ -760,7 +760,8 @@ fn loc_id(l: &Loc) -> Option<LocId> {
     Some(match l {
         Loc::Whole(i) => LocId { var: *i, kind: LocKind::Whole, key: 0 },
         Loc::Elem(i, k) => LocId { var: *i, kind: LocKind::Elem, key: hc::id(k)? },
-        Loc::Member(i, k) => LocId { var: *i, kind: LocKind::Member, key: hc::id(k)? },
+        Loc::In(i, k) => LocId { var: *i, kind: LocKind::In, key: hc::id(k)? },
+        Loc::BagIn(i, k) => LocId { var: *i, kind: LocKind::BagIn, key: hc::id(k)? },
     })
 }
 
