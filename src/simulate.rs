@@ -420,7 +420,7 @@ impl<'a, 'o> Sim<'a, 'o> {
                 Some(&i) => i,
                 None => {
                     let i = self.ck.states.len() as u32;
-                    self.ck.states.push(t.state.clone());
+                    self.ck.states.push_back(t.state.clone());
                     self.ck.succ.push(vec![]);
                     self.ck.succ_act.push(vec![]);
                     bucket.push(i);
