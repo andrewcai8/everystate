@@ -414,6 +414,11 @@ impl SetV {
             SetK::Enum(_) => unreachable!(),
             SetK::Interval(lo, hi) => Ok((*lo..=*hi).map(Value::Int).collect()),
             SetK::Subset(base) => {
+                // (TLC's SubsetValue.elementsNormalized: the base's count first, then its elements unless it has
+                // none, so SUBSET of an empty set of functions builds none of them)
+                if count(base)? == 0 {
+                    return Ok(vec![Value::Set(empty_set())]);
+                }
                 let b = base.elems()?;
                 let n = b.len();
                 if n > 26 {
@@ -441,11 +446,17 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
+                // (TLC's SetOfFcnsValue enumerator: the domain first, then, for each of its elements, the range;
+                // on an empty domain the range is only required to be enumerable)
                 let d = dom.elems()?;
+                if d.is_empty() {
+                    range_enumerable(rng)?;
+                    return Ok(vec![empty_tuple()]);
+                }
                 let r = rng.elems()?;
                 let n = d.len();
                 if r.is_empty() {
-                    return Ok(if n == 0 { vec![empty_tuple()] } else { vec![] });
+                    return Ok(vec![]);
                 }
                 let total = (r.len() as f64).powi(n as i32);
                 if total > 5e7 {
@@ -473,6 +484,11 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::RecSet(names, sets) => {
+                // (TLC's enumerator of a product takes each factor's first element in turn and stops at one that
+                // has none, before it enumerates the rest)
+                if !self.has_first()? {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
                     es.push(s.elems()?);
@@ -502,6 +518,11 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::Cross(sets) => {
+                // (TLC's enumerator of a product takes each factor's first element in turn and stops at one that
+                // has none, before it enumerates the rest)
+                if !self.has_first()? {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
                     es.push(s.elems()?);
@@ -590,6 +611,36 @@ impl SetV {
             }
         }
     }
+    /// Whether the set has an element, found as TLC's enumerator finds its first one (`elements().nextElement()`):
+    /// what TLC evaluates there is evaluated, in its order. A set whose first element TLC finds otherwise is
+    /// enumerated whole, which evaluates all TLC does there and more.
+    fn has_first(&self) -> R<bool> {
+        if let Some(e) = self.known_elems() {
+            return Ok(!e.is_empty());
+        }
+        match &self.k {
+            SetK::Interval(lo, hi) => Ok(lo <= hi),
+            // the base's count, then its elements unless it has none; the first subset is {}
+            SetK::Subset(b) => {
+                if count(b)? > 0 {
+                    b.elems()?;
+                }
+                Ok(true)
+            }
+            SetK::Cross(ss) | SetK::RecSet(_, ss) => {
+                for x in ss {
+                    if !x.has_first()? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // the domain's elements, then the range's first element if the domain has one
+            SetK::FcnSet(d, r) if d.elems()?.is_empty() => range_enumerable(r).map(|_| true),
+            SetK::FcnSet(_, r) => r.has_first(),
+            _ => Ok(!self.elems()?.is_empty()),
+        }
+    }
     fn not_enum<X>(&self) -> R<X> {
         eval_err(format!("Attempted to enumerate a non-enumerable set ({}).", self.desc()))
     }
@@ -602,6 +653,15 @@ impl SetV {
             SetK::Union(_) => "UNION ...".to_string(),
             _ => fmt_set(self),
         }
+    }
+}
+
+/// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, but that it is
+/// enumerable.
+fn range_enumerable(r: &SetV) -> R<()> {
+    match r.enumerable() {
+        true => Ok(()),
+        false => eval_err(format!("Attempted to enumerate a set of the form [D -> R], but the range R:\n{}\ncannot be enumerated.", fmt_set(r))),
     }
 }
 
