@@ -1645,22 +1645,37 @@ fn print_count(s: &SetV) -> R<Option<i64>> {
     }
 }
 /// The count of the first domain past PRINT_DOMAIN_BOUND among the sets of functions that printing `s` as its
-/// elements builds.
+/// elements builds, in the order its enumeration builds them (TLC's, `SetV::compute`): SUBSET of an empty set
+/// builds nothing of it, a product stops at its first empty factor, and a set of functions builds its domain,
+/// then its range only if the domain has an element.
 fn wide_domain(s: &SetV) -> R<Option<i64>> {
     match &s.k {
+        SetK::Subset(b) if tlc_size(b)? == 0 => Ok(None),
         SetK::Subset(b) => wide_domain(b),
         SetK::RecSet(_, ss) | SetK::Cross(ss) => {
             for x in ss {
                 if let Some(n) = wide_domain(x)? {
                     return Ok(Some(n));
                 }
+                if tlc_size(x)? == 0 {
+                    return Ok(None);
+                }
             }
             Ok(None)
         }
-        SetK::FcnSet(d, r) => match tlc_size(d)? {
-            n if n > PRINT_DOMAIN_BOUND => Ok(Some(n)),
-            _ => Ok(wide_domain(d)?.or(wide_domain(r)?)),
-        },
+        SetK::FcnSet(d, r) => {
+            let n = tlc_size(d)?;
+            if n > PRINT_DOMAIN_BOUND {
+                return Ok(Some(n));
+            }
+            if let Some(w) = wide_domain(d)? {
+                return Ok(Some(w));
+            }
+            match n {
+                0 => Ok(None),
+                _ => wide_domain(r),
+            }
+        }
         _ => Ok(None),
     }
 }

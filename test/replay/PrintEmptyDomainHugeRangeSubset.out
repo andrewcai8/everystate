@@ -1,0 +1,17 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/PrintEmptyDomainHugeRangeSubset.tla
+Semantic processing of module PrintEmptyDomainHugeRangeSubset
+Starting... (T)
+"VAL=SUBSET [{} -> [SUBSET 1..25 -> {1}]]"
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at T.
+Model checking completed. No error has been found.
+  Estimates of the probability that TLC did not check all reachable states
+  because two distinct states had the same fingerprint:
+  calculated (optimistic):  val = 5.4E-20
+2 states generated, 1 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 1.
+The average outdegree of the complete state graph is 0 (minimum is 0, the maximum 0 and the 95th percentile is 0).
+Finished in at (T)
+exit 0
