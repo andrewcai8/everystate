@@ -28,11 +28,10 @@
 // the behaviour's lines (`noTrace`), with nothing on standard error; a case whose behaviour has effects of
 // its own (an ALIAS that runs a command) has the output it expects in <Case>.notrace.out.
 //
-// The modes run are those of --modes (slugs, comma-separated; by default the modes this build has: 1w, 3w,
-// 1w-notrace, 3w-notrace).
+// The modes run are those of --modes (slugs, comma-separated; by default all ten).
 // The version in the banner is read as 0.4.1's.
 //
-// usage: node test/replay.mjs [--bin path/to/everystate] [--modes 1w,3w,1w-notrace,3w-notrace] [--update] [--case Name]...
+// usage: node test/replay.mjs [--bin path/to/everystate] [--modes 1w,mb0,3w,...] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
 //   --update --mode M --ext E writes <Case>.E from a run in mode M instead.
 //   --case runs (or writes) only the cases named.
@@ -49,8 +48,7 @@ const cases = path.join(here, 'replay');
 const only = args.flatMap((a, i) => (a === '--case' ? [args[i + 1]] : []));
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
 const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
-// The modes this build has: -frontier-mb and the archive come with the steps that add them (`ALL` holds
-// every mode, by its slug).
+// every mode, by its slug
 const ALL = [
   ['1 worker', '1w', [], {}],
   ['-frontier-mb 0', 'mb0', ['-frontier-mb', '0'], {}],
@@ -63,7 +61,7 @@ const ALL = [
   ['3 workers -no-trace', '3w-notrace', ['-no-trace', '-workers', '3'], par],
   ['3 workers -frontier-mb 0 -no-trace', '3w-mb0-notrace', ['-no-trace', '-workers', '3', '-frontier-mb', '0'], par],
 ];
-const MODES = opt('--modes', '1w,3w,1w-notrace,3w-notrace').split(',');
+const MODES = opt('--modes', ALL.map(r => r[1]).join(',')).split(',');
 const runs = MODES.map(m => ALL.find(r => r[1] === m) ?? (() => { throw new Error(`unknown mode ${m}`); })());
 // -no-trace: an output less its behaviour, from `The behavior up to this point is:` or a temporal
 // property's counter-example to the end of its last state, `trace` and `loopTo` in -json, and the line

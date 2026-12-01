@@ -85,7 +85,12 @@ impl Batch {
 /// it (`Nums`). Booleans and small integers are their own numbers (the immediate ids of `hashcons`).
 pub struct Dict {
     shards: Box<[std::sync::Mutex<DictShard>]>,
+    /// about the bytes its encodings and their index take
+    bytes: AtomicUsize,
+    /// which numbering this is (a worker that met another one forgets the numbers it knows, `Nums`)
+    gen: u64,
 }
+static DICT_GEN: AtomicUsize = AtomicUsize::new(1);
 #[derive(Default)]
 struct DictShard {
     by_bytes: HashMap<Arc<[u8]>, u32, FxBuild>,
@@ -94,7 +99,11 @@ struct DictShard {
 const DICT_SHARDS: u32 = 64;
 impl Dict {
     fn new() -> Dict {
-        Dict { shards: (0..DICT_SHARDS).map(|_| Default::default()).collect() }
+        Dict { shards: (0..DICT_SHARDS).map(|_| Default::default()).collect(), bytes: AtomicUsize::new(0), gen: DICT_GEN.fetch_add(1, Ordering::Relaxed) as u64 }
+    }
+    /// About the bytes its encodings and their index take.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
     }
     /// The number of the value encoded as `b` (`ser_var`).
     fn number(&self, b: &[u8]) -> u32 {
@@ -109,21 +118,18 @@ impl Dict {
         assert!(i < 1 << 24, "parallel search: more than 2^30 distinct values of variables");
         let x = i * DICT_SHARDS + k;
         let a: Arc<[u8]> = b.into();
+        // (the encoding behind its count, its two references and a slot of the index)
+        self.bytes.fetch_add(b.len() + 16 + 40, Ordering::Relaxed);
         sh.bytes.push(a.clone());
         sh.by_bytes.insert(a, x);
         x
-    }
-    /// About the bytes the encodings take, with their index.
-    #[cfg(feature = "memstats")]
-    fn held_bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().unwrap().bytes.iter().map(|b| b.len() + 16 + 40).sum::<usize>()).sum()
     }
     /// The encoding of the value numbered `x`.
     fn bytes(&self, x: u32) -> Arc<[u8]> {
         self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().bytes[(x / DICT_SHARDS) as usize].clone()
     }
     /// Appends the encoding of the value numbered `x` (`ser_var`).
-    fn encode(&self, x: u32, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, x: u32, out: &mut Vec<u8>) {
         if crate::hashcons::is_immediate(x) {
             ser_var(&crate::hashcons::value(x), out, &mut vec![]);
         } else {
@@ -131,7 +137,7 @@ impl Dict {
         }
     }
     /// The value numbered `x`.
-    fn value(&self, de: &mut De, x: u32) -> Value {
+    pub(crate) fn value(&self, de: &mut De, x: u32) -> Value {
         if crate::hashcons::is_immediate(x) {
             return crate::hashcons::value(x);
         }
@@ -457,6 +463,8 @@ pub fn model_factory(root_name: String, cfg_text: String, sources: Vec<(String, 
 
 /// A level this large goes to the workers however long the search has run.
 const BIG_LEVEL: usize = 512;
+/// The workers take a level at least this many bytes of it at a time (see `Par::slice`).
+const SLICE: usize = 1 << 20;
 const STACK: usize = 1 << 30;
 const UNSENDABLE: &str = "a state holds a value that cannot be passed between workers (a set defined by a predicate, or an operator)";
 
@@ -502,6 +510,10 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
     let mut sbuf: Vec<u8> = vec![];
     let nvars = model.vars.len();
     let idmode = ck.is_flat() && !flags.record && ck.caching();
+    // what this thread's table of values, with what it knows of its values' encodings, may hold (its
+    // share of `checker::table_budget`), and the numbering of values it knows numbers of
+    let budget = crate::checker::table_budget() / crate::eval::WORKERS.load(Ordering::Relaxed).max(1);
+    let mut dict_gen = 0u64;
     loop {
         let job = match rx.recv() {
             Ok(ToWorker::Level(job)) => job,
@@ -524,6 +536,21 @@ fn worker_main(factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flags: Flags, r
             _ => break,
         };
         ck.adopt(&job.verdicts);
+        // Between two jobs nothing this thread holds refers to an id but its caches: past its budget the
+        // table of values starts a new epoch and they start empty (as the sequential search compacts its
+        // own, `Checker::compact`); and the numbers of another numbering mean other values.
+        if crate::hashcons::bytes() + scratch.enc.bytes() > budget {
+            crate::hashcons::reset();
+            scratch.enc = Enc::default();
+            scratch.nums = Nums::default();
+            ck.clear_step_cache();
+        }
+        if let Some(d) = &job.dict {
+            if d.gen != dict_gen {
+                scratch.nums = Nums::default();
+                dict_gen = d.gen;
+            }
+        }
         // fingerprints this worker has met in this level
         let mut local = FpSet::with_capacity(1 << 10);
         let t_job = std::time::Instant::now();
@@ -936,6 +963,10 @@ struct Enc {
     by_bytes: HashMap<Box<[u8]>, crate::hashcons::Id, FxBuild>,
 }
 impl Enc {
+    /// About the bytes it holds.
+    fn bytes(&self) -> usize {
+        self.arena.len() + self.by_id.len() * 8 + self.by_bytes.len() * 48
+    }
     fn note(&mut self, x: crate::hashcons::Id, bytes: &[u8]) {
         if crate::hashcons::is_immediate(x) {
             return;
@@ -1175,10 +1206,10 @@ impl Drop for Engine {
 /// Merges the first `upto` states of a chunk of the level starting at state `a`: new states get ids (in
 /// order), their encodings go to `found`. `put` and `get` are the fingerprint set.
 #[allow(clippy::too_many_arguments)]
-fn merge_chunk(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
+fn merge_chunk(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
     let mut at = At::default();
     for k in 0..upto {
-        merge_state(ck, de, c, k, &mut at, a, lvl, record, found, put, get);
+        merge_state(ck, de, c, k, &mut at, a, lvl, record, put, get);
     }
 }
 /// Where the successors of the next state of a chunk start: in its entries, and in its encodings.
@@ -1190,7 +1221,7 @@ struct At {
 /// `merge_chunk` for state `k` of the chunk alone, whose successors start `at` (which moves past them).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &mut At, a: usize, lvl: u32, record: bool, found: &mut Batch, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
+fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &mut At, a: usize, lvl: u32, record: bool, put: &mut dyn FnMut(u64, u32) -> Option<u32>, get: &dyn Fn(u64) -> Option<u32>) {
     let nvars = ck.model.vars.len();
     let sid = a + c.start + k;
     let (generated, entries) = c.src[k];
@@ -1207,7 +1238,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                 match put(e.fp, nid) {
                     None => {
                         ck.note_level(lvl + 1);
-                        ck.hold_elsewhere();
+                        ck.hold_queued(bytes);
                         ck.parent.push(sid as u32);
                         ck.act.push(e.act as i32);
                         if record {
@@ -1217,8 +1248,7 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
                                 ss.push(vec![]);
                             }
                         }
-                        found.bytes.extend_from_slice(bytes);
-                        found.offs.push(found.bytes.len());
+                        ck.depth = ck.depth.max(lvl + 1);
                         fresh += 1;
                         nid
                     }
@@ -1240,11 +1270,11 @@ fn merge_state(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, k: usize, at: &
 }
 /// `merge_chunk` into the checker's own fingerprint set.
 #[allow(clippy::too_many_arguments)]
-fn merge_chunk_seq(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) {
+fn merge_chunk_seq(ck: &mut Checker, de: &RefCell<De>, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool) {
     let mut fps = std::mem::replace(&mut ck.fps, FpSet::with_capacity(2));
     {
         let cell = RefCell::new(&mut fps);
-        merge_chunk(ck, de, c, upto, a, lvl, record, found, &mut |fp, id| cell.borrow_mut().put(fp, id), &|fp| cell.borrow().get(fp));
+        merge_chunk(ck, de, c, upto, a, lvl, record, &mut |fp, id| cell.borrow_mut().put(fp, id), &|fp| cell.borrow().get(fp));
     }
     ck.fps = fps;
 }
@@ -1255,13 +1285,7 @@ pub struct Par {
     engine: Option<Engine>,
     /// workers started at the beginning of the search, not yet known to be ready
     starting: Option<Engine>,
-    /// the states found by parallel levels, by ascending first id
-    store: Vec<Arc<Batch>>,
-    /// the states the last parallel level found: the next level, already serialized
-    next: Option<Arc<Batch>>,
     de: RefCell<De>,
-    /// the numbers of values for numbered levels (see `Dict`); it outlives the workers, as the levels do
-    dict: Arc<Dict>,
     t0: f64,
     off: bool,
     /// how often a level went back to the sequential search because of an order-dependent operator
@@ -1285,7 +1309,9 @@ pub fn prepare(ck: &mut Checker) {
             // (the workers load the specification while the first levels are searched sequentially)
             let busy: Vec<Arc<Busy>> = (0..cfg.workers).map(|_| Arc::default()).collect();
             let starting = Engine::spawn(&cfg, flags_of(ck), &busy).ok();
-            ck.par = Some(Box::new(Par { cfg, engine: None, starting, store: vec![], next: None, de: RefCell::new(De::default()), dict: Arc::new(Dict::new()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
+            ck.par = Some(Box::new(Par { cfg, engine: None, starting, de: RefCell::new(De::default()), t0, off: false, strikes: 0, stats: (0, 0, None), times: (0.0, 0.0, 0.0), busy }));
+            // (the numbers of values outlive the workers, as the states held by them do)
+            ck.dict = Some(Arc::new(Dict::new()));
             ck.level_end = ck.head;
         }
     }
@@ -1351,61 +1377,12 @@ pub fn finish(ck: &mut Checker) {
 }
 
 impl Par {
-    /// The bytes of the states it holds, serialized or numbered, and of the numbers' encodings (`Dict`).
-    #[cfg(feature = "memstats")]
-    pub fn bytes(&self) -> usize {
-        self.store.iter().map(|b| b.bytes.capacity() + b.offs.capacity() * 8 + b.nums.as_ref().map_or(0, |n| n.1.capacity() * 4)).sum::<usize>() + self.dict.held_bytes()
-    }
-    /// The serialized form of state `i`, which the parallel search found (`codec::ser_state`'s).
-    pub fn bytes_of(&self, i: usize) -> Vec<u8> {
-        let k = self.store.partition_point(|b| b.base <= i) - 1;
-        let b = &self.store[k];
-        match b.nums(i - b.base) {
-            Some(xs) => {
-                let mut out = vec![];
-                for &x in xs {
-                    self.dict.encode(x, &mut out);
-                }
-                out
-            }
-            None => b.get(i - b.base).to_vec(),
-        }
-    }
-    /// State `i`, which the parallel search found.
-    pub fn load(&self, i: usize, nvars: usize) -> StateRef {
-        let k = self.store.partition_point(|b| b.base <= i) - 1;
-        let b = &self.store[k];
-        match b.nums(i - b.base) {
-            Some(xs) => {
-                let mut de = self.de.borrow_mut();
-                StateData::new(xs.iter().map(|&x| self.dict.value(&mut de, x)).collect())
-            }
-            None => self.de.borrow_mut().state(b.get(i - b.base), nvars),
-        }
-    }
-    /// Rebuilds the states from `from` on that exist in serialized form only.
-    fn materialize(&mut self, ck: &mut Checker, from: usize) {
-        for i in from.max(ck.base)..ck.count() {
-            if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) {
-                ck.states[i - ck.base] = self.load(i, ck.model.vars.len());
-            }
-        }
-    }
-    /// Rebuilds the states before `upto` that exist in serialized form only.
-    fn materialize_upto(&mut self, ck: &mut Checker, upto: usize) {
-        for i in ck.base..upto {
-            if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) {
-                ck.states[i - ck.base] = self.load(i, ck.model.vars.len());
-            }
-        }
-    }
     /// `merge_chunk_seq`, one state at a time, with the checks of temporal properties that
     /// `Checker::search` makes between two states, on the checker as the one-thread search has it at
     /// that point. True when one of them ends the search: its result is in `ck.live_hit`, and the rest
     /// of the level is dropped.
     #[allow(clippy::too_many_arguments)]
-    fn merge_checked(&mut self, ck: &mut Checker, events: &mut dyn Events, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) -> bool {
-        let nvars = ck.model.vars.len();
+    fn merge_checked(&mut self, ck: &mut Checker, events: &mut dyn Events, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool) -> bool {
         // the fingerprint set is out of the checker while a state is merged (as in `merge_chunk_seq`),
         // and back in it while a check runs
         let mut fps = std::mem::replace(&mut ck.fps, FpSet::with_capacity(2));
@@ -1418,38 +1395,31 @@ impl Par {
                 std::mem::swap(&mut ck.fps, &mut fps);
                 ck.head = sid;
                 ck.cur_level = if sid > a { lvl } else { ck.cur_level };
-                if found.len() > 0 {
-                    ck.depth = ck.depth.max(lvl + 1);
-                }
-                self.materialize_upto(ck, sid);
                 ck.sync_stats();
                 let hit = crate::liveness::periodic(ck, events);
                 std::mem::swap(&mut ck.fps, &mut fps);
                 if let Some(r) = hit {
                     ck.fps = fps;
-                    self.stop_at_violation(ck, r, found, "liveness violation in a periodic check");
+                    self.stop_at_violation(ck, r, "liveness violation in a periodic check");
                     return true;
                 }
             }
             {
                 let cell = RefCell::new(&mut fps);
-                merge_state(ck, &self.de, c, k, &mut at, a, lvl, record, found, &mut |fp, id| cell.borrow_mut().put(fp, id), &|fp| cell.borrow().get(fp));
+                merge_state(ck, &self.de, c, k, &mut at, a, lvl, record, &mut |fp, id| cell.borrow_mut().put(fp, id), &|fp| cell.borrow().get(fp));
             }
             if ck.onfly.is_some() {
                 // State `sid` is expanded: does it complete a counterexample to a safety-shaped temporal
-                // property? The check reads expanded states only, which are in the store or rebuilt.
+                // property? The check reads expanded states only, through `state_at`.
                 std::mem::swap(&mut ck.fps, &mut fps);
                 ck.head = sid + 1;
                 ck.cur_level = lvl;
-                if found.len() > 0 {
-                    ck.depth = ck.depth.max(lvl + 1);
-                }
                 ck.sync_stats();
-                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| if Rc::ptr_eq(&ck.states[i - ck.base], &ck.empty) { self.load(i, nvars) } else { ck.states[i - ck.base].clone() });
+                let hit = crate::liveness::expanded(ck, sid, &mut |ck, i| ck.state_at(i));
                 std::mem::swap(&mut ck.fps, &mut fps);
                 if let Some(r) = hit {
                     ck.fps = fps;
-                    self.stop_at_violation(ck, r, found, "violation of a temporal property during the search");
+                    self.stop_at_violation(ck, r, "violation of a temporal property during the search");
                     return true;
                 }
             }
@@ -1459,23 +1429,18 @@ impl Par {
     }
     /// A temporal property checked during the search is violated, and the search ends with `r`. The
     /// states found so far are kept: the counterexample may lead through them.
-    fn stop_at_violation(&mut self, ck: &mut Checker, r: crate::checker::CheckResult, found: &mut Batch, why: &str) {
+    fn stop_at_violation(&mut self, ck: &mut Checker, r: crate::checker::CheckResult, why: &str) {
         ck.live_hit = Some(r);
-        if found.len() > 0 {
-            self.store.push(Arc::new(std::mem::replace(found, Batch::new(ck.count()))));
-        }
         self.off = true;
         self.engine = None;
-        self.next = None;
         self.stats.2 = Some(why.into());
     }
-    /// From here on the search is sequential.
-    fn give_up(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
+    /// From here on the search is sequential (it reads the states the workers found through
+    /// `Checker::state_at`).
+    fn give_up(&mut self, events: &mut dyn Events, why: &str) {
         self.off = true;
         self.engine = None;
         self.starting = None;
-        self.next = None;
-        self.materialize(ck, ck.head);
         self.stats.2 = Some(why.to_string());
         events.note(&format!("The search continues with 1 worker instead of {}: {}.", self.cfg.workers, why));
     }
@@ -1485,21 +1450,19 @@ impl Par {
     /// this level from that state on, which keeps every such effect in its sequential order; the next
     /// level goes to the workers again. They are replaced, because the abandoned evaluation may have left
     /// something behind in their evaluators. The third time is the last.
-    fn strike(&mut self, ck: &mut Checker, events: &mut dyn Events, why: &str) {
+    fn strike(&mut self, events: &mut dyn Events, why: &str) {
         self.strikes += 1;
         if self.strikes >= 3 {
-            return self.give_up(ck, events, why);
+            return self.give_up(events, why);
         }
         self.engine = None;
-        self.next = None;
-        self.materialize(ck, ck.head);
     }
 
     /// Whether `n` states are worth handing to the workers; starts them when they are. (Starting them
     /// takes a few milliseconds; a level of `BIG_LEVEL` states takes longer than that on one thread.)
     fn ready(&mut self, ck: &mut Checker, events: &mut dyn Events, n: usize) -> bool {
         if !self.off && crate::eval::WORKERS.load(Ordering::Relaxed) < 2 {
-            self.give_up(ck, events, "the specification reads TLCGet(\"config\")");
+            self.give_up(events, "the specification reads TLCGet(\"config\")");
         }
         if self.off || n < self.cfg.min_frontier || !(self.cfg.eager || n >= BIG_LEVEL || ck.ev.host.borrow().now_ms() - self.t0 >= 50.0) {
             return false;
@@ -1517,7 +1480,7 @@ impl Par {
             match started {
                 Ok(e) => self.engine = Some(e),
                 Err(why) => {
-                    self.give_up(ck, events, &why);
+                    self.give_up(events, &why);
                     return false;
                 }
             }
@@ -1538,7 +1501,7 @@ impl Par {
         let mut f = Batch::new(0);
         for s in cands {
             if !ser_state(s, nvars, &mut f.bytes) {
-                self.give_up(ck, events, UNSENDABLE);
+                self.give_up(events, UNSENDABLE);
                 return 0;
             }
             f.offs.push(f.bytes.len());
@@ -1558,7 +1521,6 @@ impl Par {
         self.times.1 += t2 - t1;
         let p = stop.min(n);
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(ck.count());
         let mut pos = 0;
         let mut event: Option<Event> = None;
         for c in chunks {
@@ -1582,7 +1544,7 @@ impl Par {
                 let nid = ck.count() as u32;
                 if ck.fps.put(e.fp, nid).is_none() {
                     ck.note_level(1);
-                    ck.hold_elsewhere();
+                    ck.hold_queued(frontier.get(c.start + k));
                     ck.parent.push(NO_PARENT);
                     ck.act.push(-1);
                     ck.inits.push(nid);
@@ -1595,8 +1557,6 @@ impl Par {
                     }
                     ck.depth = ck.depth.max(1);
                     ck.init_distinct += 1;
-                    found.bytes.extend_from_slice(frontier.get(c.start + k));
-                    found.offs.push(found.bytes.len());
                 }
             }
             pos += upto;
@@ -1604,21 +1564,12 @@ impl Par {
         assert_eq!(pos, p, "parallel search: a part of the initial states is missing");
         self.stats.1 += p as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
-        if found.len() > 0 {
-            let found = Arc::new(found);
-            self.store.push(found.clone());
-            if p == n {
-                self.next = Some(found);
-            }
-        }
         if p < n {
             match event {
-                Some(Event::Fallback(why)) => self.strike(ck, events, &why),
+                Some(Event::Fallback(why)) => self.strike(events, &why),
                 _ => {
                     self.off = true;
                     self.engine = None;
-                    self.next = None;
-                    self.materialize(ck, 0);
                     self.stats.2 = Some("violation or error".into());
                 }
             }
@@ -1633,13 +1584,16 @@ impl Par {
     /// of a fingerprint is the one the sequential search meets first. The main thread only numbers the
     /// new states in that order. (The ids kept in the set are not those of the states: nothing reads
     /// them without the state graph.)
-    fn level_ids(&mut self, ck: &mut Checker, events: &mut dyn Events, frontier: Arc<Batch>, lvl: u32, chunk: usize, t1: f64) -> bool {
+    /// A slice of the level, `frontier`; returns how many of its states the workers expanded, and what
+    /// stopped them if they did not expand them all.
+    fn level_ids(&mut self, ck: &mut Checker, frontier: Arc<Batch>, lvl: u32, chunk: usize, t1: f64) -> (usize, Option<Event>) {
         let (a, n) = (frontier.base, frontier.len());
+        let dict = ck.dict.clone().expect("the numbers of values");
         let eng = self.engine.as_mut().unwrap();
         std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
         // (room for a few new fingerprints per state; more than that only makes candidates)
         let firsts = Firsts::new((4 * n).next_power_of_two().max(1 << 12));
-        let (chunks, stop) = eng.run_with(false, frontier, lvl, chunk, Some(firsts), Some(self.dict.clone()));
+        let (chunks, stop) = eng.run_with(false, frontier, lvl, chunk, Some(firsts), Some(dict));
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
         // the level ends at the first state a worker stopped at
@@ -1686,14 +1640,11 @@ impl Par {
         }
         drop(shared);
         std::mem::swap(&mut ck.fps, Arc::get_mut(&mut eng.fps).expect("parallel search: the fingerprint set is still shared"));
-        // the new states, numbered in the order of the level
+        // the new states, numbered in the order of the level, held as the numbers of their variables' values
         let nv = ck.model.vars.len();
-        let mut found = Batch::numbered(ck.count(), nv);
         ck.states.reserve(news);
         ck.parent.reserve(news);
         ck.act.reserve(news);
-        let nums = &mut found.nums.as_mut().unwrap().1;
-        nums.reserve(news * nv);
         for (ci, c) in chunks.iter().enumerate() {
             debug_assert!(c.bytes.is_empty(), "a numbered level has no encodings");
             let mut ei = 0;
@@ -1706,10 +1657,10 @@ impl Par {
                     let e = &c.ent[ei];
                     if win[ci][ei / 64] >> (ei % 64) & 1 == 1 {
                         ck.note_level(lvl + 1);
-                        ck.hold_elsewhere();
+                        ck.hold_numbered(&c.nums[ei * nv..(ei + 1) * nv]);
                         ck.parent.push(sid as u32);
                         ck.act.push(e.act as i32);
-                        nums.extend_from_slice(&c.nums[ei * nv..(ei + 1) * nv]);
+                        ck.depth = ck.depth.max(lvl + 1);
                         fresh += 1;
                     }
                     ei += 1;
@@ -1720,51 +1671,139 @@ impl Par {
         debug_assert!(NO_PARENT as usize > ck.count());
         if std::env::var_os("EVERYSTATE_PAR_DEBUG").is_some() {
             let td = ck.ev.host.borrow().now_ms();
-            eprintln!("par: level {}: {} states, {} candidates, {} new; expand {:.1} ms, prepare {:.1} ms, claim {:.1} ms, number {:.1} ms", lvl, p, cands, found.len(), t2 - t1, tb - t2, tc - tb, td - tc);
+            eprintln!("par: level {} from {}: {} states, {} candidates, {} new; expand {:.1} ms, prepare {:.1} ms, claim {:.1} ms, number {:.1} ms", lvl, a, p, cands, news, t2 - t1, tb - t2, tc - tb, td - tc);
         }
-        ck.head = a + p;
-        ck.cur_level = lvl;
-        self.stats.0 += 1;
-        self.stats.1 += p as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
-        self.end_level(ck, events, found, p == n, event)
+        (p, event)
     }
 
+    /// Called at the first state of a level. The level is searched a slice at a time (`slice`), so that
+    /// only that much of the frontier has to be in memory: the states the workers find go to the queue as
+    /// they are merged, and the states they expanded are released (archived, forgotten) after each slice.
     fn level(&mut self, ck: &mut Checker, events: &mut dyn Events) -> bool {
         let (a, b) = (ck.head, ck.count());
         let n = b - a;
-        let nvars = ck.model.vars.len();
         if !self.ready(ck, events, n) {
-            // this level is searched sequentially
-            self.next = None;
-            self.materialize(ck, a);
+            // this level is searched sequentially (it reads the states through `Checker::state_at`)
             return false;
         }
-        let frontier = match self.next.take() {
-            Some(f) if f.base == a && f.len() == n => f,
-            _ => {
-                let mut f = Batch::new(a);
-                for i in a..b {
-                    if !ser_state(&ck.state_at(i), nvars, &mut f.bytes) {
-                        self.give_up(ck, events, UNSENDABLE);
-                        return false;
-                    }
-                    f.offs.push(f.bytes.len());
-                }
-                Arc::new(f)
-            }
-        };
+        // (at a level boundary: the numbers of values start again past their budget)
+        if ck.dict.as_ref().is_some_and(|d| d.held_bytes() > crate::checker::table_budget()) {
+            ck.renumber();
+            ck.dict = Some(Arc::new(Dict::new()));
+        }
         let lvl = ck.level_of(a);
         let chunk = self.chunk(n);
-        let t1 = ck.ev.host.borrow().now_ms();
-        if self.stats.0 == 0 && self.times.0 == 0.0 {
-            self.times.0 = t1 - self.t0;
+        // (the workers find successors as ids: see `level_ids`, which records no graph and checks nothing
+        // between two states; temporal properties record the graph anyway)
+        let ids = ck.is_flat() && !ck.opts.record_graph && ck.caching() && !ck.checks_during_search();
+        let mut first = true;
+        while ck.head < b {
+            let at = ck.head;
+            let frontier = match Self::slice(ck, at, b, ids) {
+                Some(f) => f,
+                None => {
+                    self.give_up(events, UNSENDABLE);
+                    return !first;
+                }
+            };
+            let m = frontier.len();
+            let t1 = ck.ev.host.borrow().now_ms();
+            if self.stats.0 == 0 && self.times.0 == 0.0 {
+                self.times.0 = t1 - self.t0;
+            }
+            let (p, event) = if ids {
+                self.level_ids(ck, frontier, lvl, chunk, t1)
+            } else {
+                match self.level_values(ck, events, frontier, lvl, chunk, t1) {
+                    Some(r) => r,
+                    // a temporal property checked during the merge is violated: `ck.live_hit`
+                    None => return true,
+                }
+            };
+            ck.head = at + p;
+            ck.cur_level = lvl;
+            self.stats.0 += first as u64;
+            self.stats.1 += p as u64;
+            first = false;
+            ck.release();
+            if p < m {
+                match event {
+                    Some(Event::Fallback(why)) => self.strike(events, &why),
+                    _ => {
+                        // the sequential search re-expands state `head` and reports what the worker met
+                        self.off = true;
+                        self.engine = None;
+                        self.stats.2 = Some("violation or error".into());
+                    }
+                }
+                return true;
+            }
         }
-        if ck.is_flat() && !ck.opts.record_graph && ck.caching() && !ck.checks_during_search() {
-            // (the workers find successors as ids: see `level_ids`, which records no graph and checks
-            // nothing between two states; temporal properties record the graph anyway)
-            return self.level_ids(ck, events, frontier, lvl, chunk, t1);
+        let now = ck.ev.host.borrow().now_ms();
+        if now - ck.last_progress > 60000.0 {
+            ck.last_progress = now;
+            events.progress(ck.depth, ck.generated, ck.count() as u64, (ck.count() - ck.head) as u64);
         }
+        true
+    }
+
+    /// The states `at ..` of the level, up to `b`, for the workers: consecutive states of at least
+    /// `SLICE` bytes or a batch of the queue, whichever is larger, either all numbered (`ids`: the states a
+    /// level searched by `level_ids` found, as the numbers of their values) or all serialized. None when a
+    /// state cannot be serialized.
+    fn slice(ck: &mut Checker, at: usize, b: usize, ids: bool) -> Option<Arc<Batch>> {
+        let nvars = ck.model.vars.len();
+        let want = ck.queue.chunk().max(SLICE);
+        let numbered = ids && ck.held_numbered(at);
+        let mut f = if numbered { Batch::numbered(at, nvars) } else { Batch::new(at) };
+        let mut size = 0;
+        let mut i = at;
+        while i < b && size < want {
+            let s = ck.held_numbered(i);
+            if s != numbered {
+                break;
+            }
+            if s || ck.held_queued(i) {
+                // the run of states held as bytes of the same kind in the queue's batch that holds `i`,
+                // copied at once
+                let (q, lo, hi) = ck.queue.slice(i, b);
+                let mut j = lo + 1;
+                while j < hi && (if s { ck.held_numbered(q.base + j) } else { ck.held_queued(q.base + j) }) && size + ((q.offs[j] - q.offs[lo]) as usize) < want {
+                    j += 1;
+                }
+                let bytes = &q.bytes[q.offs[lo] as usize..q.offs[j] as usize];
+                if s {
+                    let nums = &mut f.nums.as_mut().unwrap().1;
+                    nums.reserve_exact(bytes.len() / 4);
+                    nums.extend(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                } else {
+                    f.bytes.reserve_exact(bytes.len());
+                    f.offs.reserve_exact(j - lo);
+                    let (at0, from) = (f.bytes.len(), q.offs[lo]);
+                    f.bytes.extend_from_slice(bytes);
+                    f.offs.extend(q.offs[lo + 1..=j].iter().map(|&x| at0 + (x - from) as usize));
+                }
+                size += bytes.len();
+                i = q.base + j;
+            } else {
+                // a state held as a value (found by the sequential search)
+                if !ser_state(&ck.state_at(i), nvars, &mut f.bytes) {
+                    return None;
+                }
+                size += f.bytes.len() - f.offs[f.offs.len() - 1];
+                f.offs.push(f.bytes.len());
+                i += 1;
+            }
+        }
+        Some(Arc::new(f))
+    }
+
+    /// A slice of the level, `frontier`, searched on values (the model is not flat, records the state
+    /// graph or checks temporal properties during the search). As `level_ids` returns; None when a
+    /// temporal property checked between two states of the merge is violated (`ck.live_hit`).
+    fn level_values(&mut self, ck: &mut Checker, events: &mut dyn Events, frontier: Arc<Batch>, lvl: u32, chunk: usize, t1: f64) -> Option<(usize, Option<Event>)> {
+        let (a, n) = (frontier.base, frontier.len());
         let eng = self.engine.as_mut().unwrap();
         // The workers read the fingerprint set while they run, and the chunks they finish are merged
         // meanwhile, in state order, into the same set (which has room for them; see `FpSet`). A chunk
@@ -1775,7 +1814,6 @@ impl Par {
         std::mem::swap(&mut ck.fps, fps_now);
         let job = eng.start_job(false, frontier, lvl, chunk);
         let record = ck.opts.record_graph;
-        let mut found = Batch::new(b);
         let mut pos = 0;
         let mut pending: std::collections::BTreeMap<usize, ChunkOut> = Default::default();
         // Temporal properties checked during the search are checked between two states of the merge,
@@ -1805,7 +1843,7 @@ impl Par {
                     break;
                 }
                 let tm = ck.ev.host.borrow().now_ms();
-                merge_chunk(ck, &self.de, &c, c.done, a, lvl, record, &mut found, &mut |fp, id| job.fps.put_shared(fp, id).expect("parallel search: no room in the fingerprint set"), &|fp| job.fps.get(fp));
+                merge_chunk(ck, &self.de, &c, c.done, a, lvl, record, &mut |fp, id| job.fps.put_shared(fp, id).expect("parallel search: no room in the fingerprint set"), &|fp| job.fps.get(fp));
                 merge_ms += ck.ev.host.borrow().now_ms() - tm;
                 pos += c.done;
             }
@@ -1832,52 +1870,15 @@ impl Par {
             assert_eq!(c.start, pos, "parallel search: a part of the level is missing");
             let upto = c.done.min(p - c.start);
             if !checked {
-                merge_chunk_seq(ck, &self.de, &c, upto, a, lvl, record, &mut found);
-            } else if self.merge_checked(ck, events, &c, upto, a, lvl, record, &mut found) {
-                return true;
+                merge_chunk_seq(ck, &self.de, &c, upto, a, lvl, record);
+            } else if self.merge_checked(ck, events, &c, upto, a, lvl, record) {
+                return None;
             }
             pos += upto;
         }
         assert_eq!(pos, p, "parallel search: a part of the level is missing");
         debug_assert!(NO_PARENT as usize > ck.count());
-        ck.head = a + p;
-        ck.cur_level = lvl;
-        self.stats.0 += 1;
-        self.stats.1 += p as u64;
         self.times.2 += ck.ev.host.borrow().now_ms() - t2;
-        self.end_level(ck, events, found, p == n, event)
-    }
-    /// After a level: `found` is the next one (`complete`: the workers expanded the whole level), else
-    /// the sequential search takes over at `ck.head` because of `event`.
-    fn end_level(&mut self, ck: &mut Checker, events: &mut dyn Events, found: Batch, complete: bool, event: Option<Event>) -> bool {
-        let lvl = ck.cur_level;
-        if found.len() > 0 {
-            ck.depth = ck.depth.max(lvl + 1);
-            let found = Arc::new(found);
-            self.store.push(found.clone());
-            if complete {
-                self.next = Some(found);
-            }
-        }
-        if !complete {
-            match event {
-                Some(Event::Fallback(why)) => self.strike(ck, events, &why),
-                _ => {
-                    // the sequential search re-expands state `head` and reports what the worker met
-                    self.off = true;
-                    self.engine = None;
-                    self.next = None;
-                    self.materialize(ck, ck.head);
-                    self.stats.2 = Some("violation or error".into());
-                }
-            }
-            return true;
-        }
-        let now = ck.ev.host.borrow().now_ms();
-        if now - ck.last_progress > 60000.0 {
-            ck.last_progress = now;
-            events.progress(ck.depth, ck.generated, ck.count() as u64, (ck.count() - ck.head) as u64);
-        }
-        true
+        Some((p, event))
     }
 }
