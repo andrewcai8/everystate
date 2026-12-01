@@ -494,6 +494,24 @@ impl De {
         debug_assert_eq!(pos, b.len());
         (StateData::new(vals), decoded)
     }
+    /// A state from its encoding as a successor of `prev` (`queue::Archive::push_shared`): a bitmap of the
+    /// variables that are `prev`'s, which it shares, then the others in `state`'s encoding.
+    pub(crate) fn state_delta(&mut self, b: &[u8], prev: &StateRef, nvars: usize) -> StateRef {
+        let mut pos = nvars.div_ceil(8);
+        let mut vals = Vec::with_capacity(nvars);
+        prev.with(|pv| {
+            for (k, v) in pv[..nvars].iter().enumerate() {
+                if b[k / 8] >> (k % 8) & 1 == 1 {
+                    vals.push(v.clone());
+                } else {
+                    let _len = get_u(b, &mut pos);
+                    vals.push(self.value(b, &mut pos));
+                }
+            }
+        });
+        debug_assert_eq!(pos, b.len());
+        StateData::new(vals)
+    }
     pub(crate) fn state(&mut self, b: &[u8], nvars: usize) -> StateRef {
         let mut pos = 0;
         let mut vals = Vec::with_capacity(nvars);

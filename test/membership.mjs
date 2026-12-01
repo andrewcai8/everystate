@@ -3,8 +3,8 @@
 // functions, sequences, SUBSET, intervals, filters, differences, intersections, unions and UNION of
 // them), written inline, held in a state, and held in one of 1101 initial states so that the search
 // writes it to disk and reads it back. Each cell must give TLC's verdict, which test/membership.tsv
-// records (TRUE, FALSE, or ERR when TLC fails), held cells also with 3 workers, which serialize the states
-// and read them back.
+// records (TRUE, FALSE, or ERR when TLC fails), held cells also with every state spilled (-frontier-mb 0)
+// and with 3 workers, both of which serialize the states and read them back.
 // A cell whose `expect` column differs from its `tlc` column is a known difference, and its note says why.
 //
 // usage: node test/membership.mjs [--bin path/to/everystate] [--jobs N] [--only regex]
@@ -95,7 +95,7 @@ await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < cells.length) {
     const k = next++, c = cells[k], want = recorded.get(c.id).expect;
     const got = [await run(c, k, [])];
-    if (c.mode !== 'inline') got.push(await run(c, k, ['-workers', '3'], par));
+    if (c.mode !== 'inline') got.push(await run(c, k, ['-frontier-mb', '0']), await run(c, k, ['-workers', '3'], par));
     if (got.some(g => g !== want)) failed.push(`${c.id}: ${c.vt} \\in ${c.st} (${c.mode}) gives ${got.join(' / ')}, TLC ${recorded.get(c.id).tlc}${want !== recorded.get(c.id).tlc ? `, expected ${want}` : ''}`);
   }
 }));
