@@ -950,6 +950,9 @@ Steps 4 to 6 of UPSTREAM-1-PLAN on top of steps 1 to 3, the whole stack rebased 
 written on upstream's search on value ids; every state the search found is still printable from the states
 themselves, never from a replay.
 
+The heads measured before each rebuild, which the sections below cite (6ad469e, 1e82892, 67a3f3d, 16739cd), are
+kept on the fork as `archive/sync-upstream-2-g1` and `archive/sync-upstream-2-g4`.
+
 ### The catch-up (e019e61)
 
 Upstream added since b0fe0ff: 0adb04e (filters whose predicate reads the state through a LET, an argument or an
@@ -965,22 +968,39 @@ WorkersInitLevelDefinition, whose workers now report the initial state one worke
 0adb04e checks initial states as they are found when a check reads the level; its 3-worker outputs went.
 Nothing else in replay, membership, the grids or the fuzzer moved.
 
-### PR #2's review fixes (f5cd252)
+Upstream `main` moved on after this rebuild, to d29a5f4 (0.4.6): release archives with an executable binary
+(894fd5a), SANY's precedence conflicts reported (afd0b10), a wasm rebuild, and 47446a9 (#79), which releases a
+state once it is expanded and finds a counterexample's states again by taking its steps. That is step 4 done
+another way, against this fork's rule that a behaviour comes from the states the search found; this branch's
+archive does what #79's replay does. Taking it is a merge of two designs of the same code (checker.rs, par.rs,
+compile.rs), left as the next step rather than folded in after every gate here had run.
 
-sync/upstream gained ten commits from PR #2's review (0b34eb8 to f5cd252: a print error stops the print, a
-printed set counted as TLC counts it, settled filters, the step cache's membership locations, an effect noted
-for a line printed on the main thread, a successor whose fingerprint fails reported at its parent's level).
-The stack was rebuilt on them: the nine code and test commits on top of steps 1 to 3 (the wasm commit rebuilt
-at the end), then steps 4 to 6. One conflict, in `SetV::compute`: the fix's check that a side of a product
-is known to be empty runs first, since it builds nothing, then upstream's 50,000,000-element bound. Four
-things met on the new base:
+### PR #2's review fixes (f5cd252, then a829dbc)
+
+sync/upstream gained ten commits from PR #2's first review round (0b34eb8 to f5cd252: a print error stops the
+print, a printed set counted as TLC counts it, settled filters, the step cache's membership locations, an
+effect noted for a line printed on the main thread, a successor whose fingerprint fails reported) and fifteen
+from its second (ff01563 to a829dbc: a product, SUBSET and a set of functions enumerated in TLC's order and
+from nothing but evaluation, Cardinality as TLC's size(), a failed filter printed as written, the
+fingerprint-level part of 1a84482 reverted). The stack was rebuilt on each in turn: their code and test
+commits on top of steps 1 to 3 (their wasm commits rebuilt at the end), then steps 4 to 6. What met on the
+new base:
+
+- Round 2 enumerates a product's factors one first element at a time and a set of functions' domain first,
+  where upstream 0.4.5 sized every part before building (`enum_size`), evaluating parts TLC never reaches
+  (`{} \X Nat` failed). The rebuild takes round 2's order and keeps upstream's guard against building more
+  than 50,000,000 elements, from the parts already enumerated (fb5bd24 restores it for a set of functions,
+  dropped outside the conflict: `\E f \in [1..40 -> BOOLEAN] : TRUE` otherwise asked for 17.6 TB).
+- Cardinality: round 2's count through `tlc_size` (TLC's size()), not upstream's shortcut for an empty
+  product, which answers where TLC fails.
 
 - aae5313 made `count` fail with TLC's overflow error once a product passes an int, and the set bound read
   it, so [1..40 -> BOOLEAN] or (1..100000) \X (1..100000) held in a state slipped past the bound (to
   upstream's 50,000,000-element error, or a hang). TLC 1.7.4 refuses them as too many elements (probed); the
   bound now reads `SetV::size()`, which saturates.
-- 17 of the review's replay cases fail to evaluate an assumption. b0fe0ff exits 255 there; upstream 0.4.5
-  exits 10, as TLC 1.7.4 does, so their outputs carry exit 10 here and differ from PR #2's in that line only.
+- 38 of the review's replay cases (17 of round 1, 21 of round 2) fail to evaluate an assumption. b0fe0ff
+  exits 255 there; upstream 0.4.5 exits 10, as TLC 1.7.4 does, so their outputs carry exit 10 here and differ
+  from PR #2's in that line only.
 - 18ba4ce notes a line printed on the main thread as an effect: order-dependent, which keeps every state
   (`release`), and unrepeatable, which refuses the new search. ChangedJson's `ASSUME PrintT` now keeps every
   state, so its behaviour is printed from them with no archive too (its dropped output went). No Minds
@@ -1093,57 +1113,62 @@ BOOLEAN] : TRUE` answers in TLC, which iterates without building, and fails here
 (upstream's 50,000,000-element bound, or memory): a follow-up. Seven of the twelve are whole-model cells
 (Huge_fcn40_*, Huge_cross_1e10_state, Huge_rec_subset40_*, Huge_card_fcn30).
 
-### Gates (E2B copies, 8 vCPU; the binary of 16739cd, the final code; later commits are documentation)
+### Gates (E2B copies, 8 vCPU; the binary of ed7719d, the final code; later commits are documentation)
 
 - npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27
-  of 27, replay 154 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
+  of 27, replay 195 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
   test/store.test.ts with `--features sqlite`: 7 of 7 (upstream's store keeps every state, `hold_elsewhere`).
 - Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type
   14,377 and 935, precedence 2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0
-  unsound in each. Replay 154 of 154 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
+  unsound in each. Replay 195 of 195 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
   epoch, numbering and worker tables at every level).
-- test/replay-tlc.mjs: 99 cases as TLC; f5cd252 (sync/upstream with PR #2's review fixes), run the same way on its
-  own cases, 96. The only differences are this branch's three new cases, each as TLC.
-- test/replay-fuzz.mjs --tlc, six modes, seeds 301 to 304, 5,000 each (the generator as PR #2's review left it):
-  11,027 identical in all six modes, 6,822 with TLC's verdict and counts where 0.4.1 differs, 197 errors where TLC
-  fails too, 296 differing only in printed values, 159 precedence conflicts SANY reports, 653 effects with no
-  archive (each effect once), 322 worker cases as its rules allow, and 523 outside them, each classified with TLC
-  run on it: 479 have 0.4.1's verdict and counts in every mode (a lazy set, an interval or a set of functions
-  printed as TLC prints it 326, a level-reading definition 108, TLCSet("exit") 44, an ALIAS's TLCGet("level") 1),
-  4 have TLC's in every mode and differ in printing, and 40 give another verdict in some mode. Of those 40, 38 are
-  level-reading definitions and TLCSet("exit") whose verdict with workers varies from run to run; 0.4.1 and f5cd252
-  give each outcome this build gives (2 to 100 runs each with 3 workers; the same seeds on 67a3f3d gave the same
-  picture). F301002476 gives f5cd252's verdict and counts in every mode,
-  and F301005687 passes under f5cd252 and here where TLC reports `Invariant Inv is violated` and 0.4.1 a
-  deadlock: a zero-argument definition holding a filter that reads the level (TLC evaluates it once at the
-  start); a follow-up for the parity layer. The same seeds on 1e82892 (before the archive kept what it cannot
-  serialize) left 20 behaviours unprinted at -frontier-mb 0; here none is.
-- release-minds.yml dispatched on the branch (67a3f3d and 16739cd): the four platforms build and pass the smoke test.
+- test/replay-tlc.mjs: 124 cases as TLC; a829dbc (sync/upstream after PR #2's second review round), run the same
+  way on its own cases, 121. The only differences are this branch's three new cases, each as TLC.
+- test/replay-fuzz.mjs --tlc, six modes, seeds 301 to 304, 5,000 each (the generator as round 2 left it; on
+  56d2dd6, whose code differs from ed7719d only in Cardinality of a kSubset, which neither the fuzzer nor the grids
+  write): 11,341 identical in all six modes, 6,189 with TLC's verdict and counts where 0.4.1 differs, 152 errors
+  where TLC fails too, 224 differing only in printed values, 806 printing only with each effect of a failed filter
+  once, 114 precedence conflicts SANY reports, 46 refusals where TLC answers, 466 effects with no archive (each
+  effect once), 228 worker cases as its rules allow, 45 timed out under 0.4.1, and 389 outside its rules, each
+  classified with TLC run on it: 345 have 0.4.1's verdict and counts in every mode (a lazy set or an interval
+  printed as TLC prints it 237, a level-reading definition 72, TLCSet("exit") 35, an ALIAS's TLCGet("level") 1),
+  4 have TLC's in every mode, and 40 give another verdict in some mode: 39 level-reading definitions and
+  TLCSet("exit") whose verdict with workers varies from run to run, each outcome one 0.4.1 or a829dbc gives too,
+  and F301005687, which passes under f5cd252, a829dbc and here where TLC reports `Invariant Inv is violated` and
+  0.4.1 a deadlock (a zero-argument definition holding a filter that reads the level, which TLC evaluates once):
+  a follow-up for the parity layer. No behaviour is lost with an archive (on 1e82892, before the archive kept what
+  it cannot serialize, 20 were), and the one-worker modes agree on every specification.
+- The set bound's probes rerun on the final binary (73 of the first 75, and the 12 past an int): 82 of 85 as
+  TLC 1.7.4; TLC finishes 2 of the others in no 90 s, and `\E` over 2^40 functions is the follow-up above.
+- release-minds.yml dispatched on the branch (67a3f3d, 16739cd, ed7719d): the four platforms build and pass the
+  smoke test.
 
 ### The Minds corpus
 
 E2B copies, 8 vCPU, 14 GB, 600 s at 4 workers and 900 s at one, phase 1's harness, builds alternating per row; 3,428
 rows. Corpus 1 ran 0.4.1, upstream e019e61, release 1, release 2 (85a89b2), sync/upstream ef6e0d8 and 6ad469e (this
-branch before the rebase onto PR #2's review fixes); corpus 2 ran f5cd252, 67a3f3d and 6ad469e again, which ties the
-two runs together (67a3f3d against 6ad469e in the same copies: 0.99 of the time and of the median RSS).
+branch before its rebuilds); corpus 3 ran a829dbc (sync/upstream after PR #2's second review round) and 56d2dd6,
+whose code differs from the head only in Cardinality of a kSubset, which no Minds specification uses. Between them,
+corpus 2 (f5cd252, 67a3f3d, 6ad469e) and a speed run of the 297 rows of 10 s or more (f5cd252, 67a3f3d, 16739cd)
+measured the fingerprint set's load and the archive's deltas.
 
-- **Verdicts and counts.** No build gives a wrong verdict. This branch and every other build agree on every verdict
-  and on the counts of every passing row; violating rows stop at other counts than 0.4.1 and release 1 and 2 (56 to 72
-  rows) and at the same as upstream and both sync/upstream (upstream checks an initial state as it is found). At 4
-  workers this branch answers 3,380 rows, release 2 3,368, release 1 and f5cd252 3,356, upstream 3,302, 0.4.1 3,275.
-- **Time.** At 4 workers 67a3f3d took 1.03 of f5cd252's time (passing 1.03, violating 0.94), 0.68 of release 1's and
-  0.89 of release 2's; at one worker 1.02, 0.88 and 0.94. The 3% at 4 workers was the archive: on the rows of 10 s or
-  more (94% of the time) the final head, which archives numbered states as deltas, takes 1.025 of f5cd252's time
-  at 4 workers (67a3f3d 1.038; per row, median 1.008 and 90th percentile 1.077) and 1.023 at one, at 0.38 of its median RSS at 4 workers; what is left is the window and the queue.
-- **Peak RSS.** At 4 workers, median 0.45 of f5cd252 and upstream, 0.60 of release 1 (16 of 370 rows over 1.2), 0.98
-  of release 2.
+- **Verdicts and counts.** No build gives a wrong verdict. This branch and a829dbc agree on every verdict and on the
+  counts of every row both answer (3,356 at 4 workers, 3,261 at one); violating rows stop at other counts than 0.4.1
+  and release 1 and 2 (55 to 71 rows), as under upstream and both sync/upstream (upstream checks an initial state as
+  it is found). At 4 workers this branch answers 3,380 rows, release 2 3,368, release 1 and a829dbc 3,356, upstream
+  3,302, 0.4.1 3,275; its 2 rows out of memory run out under every build.
+- **Time** (rows every build answered, sums of medians). At 4 workers 1.02 of a829dbc's (passing 1.02, violating
+  0.92), 0.68 of release 1's, 0.89 of release 2's; at one worker 1.01, 0.89 and 0.95. What is over sync/upstream is
+  the window, the queue and the archive: with -no-trace a long passing row runs at 1.00 to 1.025 of it.
+- **Peak RSS.** At 4 workers, median 0.46 of a829dbc (no row over 1.2), 0.60 of release 1 (16 of 370 rows over 1.2),
+  0.98 of release 2; at one worker 0.97 and 0.67.
 - **The memory gate.** Of the 63 rows that 0.4.1, upstream or sync/upstream run out of memory on at 4 workers, release
   1 answers 30, release 2 38 and this branch 48: all of release 1's and 18 where release 1 times out or runs out of
   memory. 18 of the 30 finish within release 1's peak RSS. The other 12 are temporal-property rows at 1.08 to 1.39
-  of release 1's RSS in 0.40 to 0.97 of its time: liveness decodes every state once and keeps it while the states fit
+  of release 1's RSS in 0.42 to 1.00 of its time: liveness decodes every state once and keeps it while the states fit
   the frontier budget, as release 2 does. `-frontier-mb` trades that away (latch_born 287 s 6,278 MiB by default,
   305 s 2,755 MiB at 1024, release 1 307 s 4,504 MiB; v4_sweep_one_live 189 s 9,325 MiB, 456 s 3,452 MiB, release
-  1 267 s 8,199 MiB); no setting beats release 1 on both.
-- **-frontier-mb 0 on the largest rows** (36 to 45 million states, 4 workers): 1,483 to 1,724 MiB, against release
-  2's 1,458 to 1,593 and release 1's 1,449 on the one it finishes within 1,200 s, at release 2's speed; on the mid
-  rows at one worker 114 to 134 MiB against release 1's 107 to 121.
+  1 267 s 8,199 MiB); no setting beats release 1 on both, so the default stays release 2's.
+- **-frontier-mb 0 on the largest rows** (67a3f3d, 36 to 45 million states, 4 workers): 1,483 to 1,724 MiB, against
+  release 2's 1,458 to 1,593 and release 1's 1,449 on the one it finishes within 1,200 s, at release 2's speed; on
+  the mid rows at one worker 114 to 134 MiB against release 1's 107 to 121.
