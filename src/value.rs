@@ -1000,6 +1000,47 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
     if let (SetK::Subset(x), SetK::Subset(y)) = (&a.k, &b.k) {
         return set_eq(x, y);
     }
+    // Two sets of the same kind, as TLC 1.7.4 compares them, building neither:
+    //   SetOfTuplesValue.equals: `boolean isEmpty1 = this.isEmpty(); if (isEmpty1) return tvs.isEmpty();
+    //     if (tvs.isEmpty()) return isEmpty1; if (this.sets.length != tvs.sets.length) return false;` then
+    //     `if (!this.sets[i].equals(tvs.sets[i])) return false;` for each factor in turn;
+    //   SetOfRcdsValue.equals: the same, then `if (!this.names[i].equals(rcds.names[i]) ||
+    //     !this.values[i].equals(rcds.values[i])) return false;` for each field in turn;
+    //   SetOfFcnsValue.equals: `return (this.domain.equals(fcns.domain) && this.range.equals(fcns.range));`,
+    //     with no emptiness test, so [{} -> {1}] # [{} -> {2}] in TLC.
+    // (`isEmpty` is `elements().nextElement() == null`: each factor's first element in turn, `has_first`.)
+    match (&a.k, &b.k) {
+        (SetK::Cross(p), SetK::Cross(q)) => {
+            if !a.has_first()? {
+                return Ok(!b.has_first()?);
+            }
+            if !b.has_first()? || p.len() != q.len() {
+                return Ok(false);
+            }
+            for (x, y) in p.iter().zip(q.iter()) {
+                if !set_eq(x, y)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        (SetK::RecSet(n1, p), SetK::RecSet(n2, q)) => {
+            if !a.has_first()? {
+                return Ok(!b.has_first()?);
+            }
+            if !b.has_first()? || n1.len() != n2.len() {
+                return Ok(false);
+            }
+            for i in 0..n1.len() {
+                if n1[i] != n2[i] || !set_eq(&p[i], &q[i])? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        (SetK::FcnSet(d1, r1), SetK::FcnSet(d2, r2)) => return Ok(set_eq(d1, d2)? && set_eq(r1, r2)?),
+        _ => {}
+    }
     let (ea, eb) = (a.enumerable(), b.enumerable());
     if !ea || !eb {
         if let (SetK::Inf(x), SetK::Inf(y)) = (&a.k, &b.k) {
@@ -1014,52 +1055,14 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
                 return Ok(k1 == k2 && set_eq(b1, b2)?);
             }
         }
-        // sets of records over the same fields with equal component sets
-        if let (SetK::RecSet(n1, s1), SetK::RecSet(n2, s2)) = (&a.k, &b.k) {
-            if n1 == n2 {
-                let mut all = true;
-                for (x, y) in s1.iter().zip(s2.iter()) {
-                    if !set_eq(x, y)? {
-                        all = false;
-                        break;
-                    }
-                }
-                if all {
-                    return Ok(true);
-                }
-            }
-        }
         if ea != eb {
             // TLC enumerates both sides, so `{1} = Nat` fails
             return eval_err(format!("Attempted to check equality of the finite set {} with the non-enumerable set {}", fmt_set(if ea { a } else { b }), fmt_set(if ea { b } else { a })));
         }
         return eval_err("Attempted to check equality of two non-enumerable sets.".into());
     }
-    // TLC (SetOfTuplesValue, SetOfFcnsValue, SetOfRcdsValue .equals): two sets of the same kind with equal
-    // parts are equal without being built
-    let parts = match (&a.k, &b.k) {
-        (SetK::Cross(p), SetK::Cross(q)) if p.len() == q.len() => Some((&p[..], &q[..])),
-        (SetK::RecSet(n1, p), SetK::RecSet(n2, q)) if n1 == n2 => Some((&p[..], &q[..])),
-        (SetK::FcnSet(d1, r1), SetK::FcnSet(d2, r2)) => {
-            if set_eq(d1, d2)? && set_eq(r1, r2)? {
-                return Ok(true);
-            }
-            None
-        }
-        _ => None,
-    };
-    if let Some((p, q)) = parts {
-        let mut all = true;
-        for (x, y) in p.iter().zip(q.iter()) {
-            if !set_eq(x, y)? {
-                all = false;
-                break;
-            }
-        }
-        if all {
-            return Ok(true);
-        }
-    }
+    // otherwise TLC builds the left side (`convertAndCache`), then the right (SetEnumValue.equals:
+    // `((Value)obj).toSetEnum()`)
     let (x, y) = (converted_elems(a)?, converted_elems(b)?);
     if x.len() != y.len() {
         return Ok(false);
