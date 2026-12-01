@@ -603,3 +603,57 @@ impl SeekIo for File {
         f.read_exact(b)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(i: usize) -> Vec<u8> {
+        (0..4 + i % 5).map(|k| (i * 7 + k) as u8).collect()
+    }
+
+    #[test]
+    fn batches_past_the_budget_spill_and_come_back_in_order_and_out_of_order() {
+        let mut q = Queue::with_budget(0);
+        for i in 0..5000 {
+            q.push(i, &state(i));
+        }
+        assert!(q.spilled > 0, "nothing spilled at a budget of 0");
+        for i in 0..5000 {
+            assert_eq!(q.bytes_of(i), state(i));
+        }
+        for i in (0..5000).rev().step_by(37) {
+            assert_eq!(q.with(i, |b| b.to_vec()), state(i));
+        }
+        // a rewrite changes every state held, spilled or not, in place
+        q.rewrite(|b| b.iter_mut().for_each(|x| *x = x.wrapping_add(1)));
+        for i in 0..5000 {
+            assert_eq!(q.bytes_of(i), state(i).iter().map(|x| x.wrapping_add(1)).collect::<Vec<_>>());
+        }
+        q.release(4000);
+        for i in 4000..5000 {
+            assert_eq!(q.bytes_of(i)[0], state(i)[0].wrapping_add(1));
+        }
+        q.release(5000);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn the_archive_holds_every_state_pushed_whole_or_as_its_bytes() {
+        let mut a = Archive::default();
+        if !a.start() {
+            return; // EVERYSTATE_ARCHIVE_MB=0 or -no-trace in this process
+        }
+        for i in 0..3000 {
+            a.push(i, &state(i));
+        }
+        for i in (0..3000).step_by(13) {
+            let b = a.get(i).unwrap();
+            assert_eq!(b[0], FULL);
+            assert_eq!(&b[1..], &state(i)[..]);
+        }
+        assert!(a.holds(2999) && !a.holds(3000));
+        a.give_up();
+        assert!(!a.holds(0));
+    }
+}
