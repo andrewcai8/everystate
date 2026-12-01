@@ -975,7 +975,7 @@ another way, against this fork's rule that a behaviour comes from the states the
 archive does what #79's replay does. Taking it is a merge of two designs of the same code (checker.rs, par.rs,
 compile.rs), left as the next step rather than folded in after every gate here had run.
 
-### PR #2's review fixes (f5cd252, then a829dbc)
+### PR #2's review fixes (f5cd252, a829dbc, then 88d658d)
 
 sync/upstream gained ten commits from PR #2's first review round (0b34eb8 to f5cd252: a print error stops the
 print, a printed set counted as TLC counts it, settled filters, the step cache's membership locations, an
@@ -983,8 +983,9 @@ effect noted for a line printed on the main thread, a successor whose fingerprin
 from its second (ff01563 to a829dbc: a product, SUBSET and a set of functions enumerated in TLC's order and
 from nothing but evaluation, Cardinality as TLC's size(), a failed filter printed as written, the
 fingerprint-level part of 1a84482 reverted). The stack was rebuilt on each in turn: their code and test
-commits on top of steps 1 to 3 (their wasm commits rebuilt at the end), then steps 4 to 6. What met on the
-new base:
+commits on top of steps 1 to 3 (their wasm commits rebuilt at the end), then steps 4 to 6. The third round's
+first fix (88d658d: an interval past an int fails to count, as TLC's IntervalValue.size() does) came after the
+gates had run and is applied on top, with its gates run again. What met on the new base:
 
 - Round 2 enumerates a product's factors one first element at a time and a set of functions' domain first,
   where upstream 0.4.5 sized every part before building (`enum_size`), evaluating parts TLC never reaches
@@ -1113,20 +1114,20 @@ BOOLEAN] : TRUE` answers in TLC, which iterates without building, and fails here
 (upstream's 50,000,000-element bound, or memory): a follow-up. Seven of the twelve are whole-model cells
 (Huge_fcn40_*, Huge_cross_1e10_state, Huge_rec_subset40_*, Huge_card_fcn30).
 
-### Gates (E2B copies, 8 vCPU; the binary of ed7719d, the final code; later commits are documentation)
+### Gates (E2B copies, 8 vCPU; the binary of 6d6422e, the final code; later commits are documentation)
 
 - npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27
-  of 27, replay 195 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
+  of 27, replay 200 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
   test/store.test.ts with `--features sqlite`: 7 of 7 (upstream's store keeps every state, `hold_elsewhere`).
 - Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type
   14,377 and 935, precedence 2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0
-  unsound in each. Replay 195 of 195 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
+  unsound in each. Replay 200 of 200 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
   epoch, numbering and worker tables at every level).
-- test/replay-tlc.mjs: 124 cases as TLC; a829dbc (sync/upstream after PR #2's second review round), run the same
-  way on its own cases, 121. The only differences are this branch's three new cases, each as TLC.
+- test/replay-tlc.mjs: 129 cases as TLC; e176b1f (sync/upstream with 88d658d), run the same way on its own cases,
+  126. The only differences are this branch's three new cases, each as TLC.
 - test/replay-fuzz.mjs --tlc, six modes, seeds 301 to 304, 5,000 each (the generator as round 2 left it; on
-  56d2dd6, whose code differs from ed7719d only in Cardinality of a kSubset, which neither the fuzzer nor the grids
-  write): 11,341 identical in all six modes, 6,189 with TLC's verdict and counts where 0.4.1 differs, 152 errors
+  56d2dd6, whose code differs from 6d6422e only in Cardinality of a kSubset and the count of an interval past an
+  int, which neither the fuzzer nor the grids write): 11,341 identical in all six modes, 6,189 with TLC's verdict and counts where 0.4.1 differs, 152 errors
   where TLC fails too, 224 differing only in printed values, 806 printing only with each effect of a failed filter
   once, 114 precedence conflicts SANY reports, 46 refusals where TLC answers, 466 effects with no archive (each
   effect once), 228 worker cases as its rules allow, 45 timed out under 0.4.1, and 389 outside its rules, each
@@ -1140,15 +1141,16 @@ BOOLEAN] : TRUE` answers in TLC, which iterates without building, and fails here
   it cannot serialize, 20 were), and the one-worker modes agree on every specification.
 - The set bound's probes rerun on the final binary (73 of the first 75, and the 12 past an int): 82 of 85 as
   TLC 1.7.4; TLC finishes 2 of the others in no 90 s, and `\E` over 2^40 functions is the follow-up above.
-- release-minds.yml dispatched on the branch (67a3f3d, 16739cd, ed7719d): the four platforms build and pass the
-  smoke test.
+- release-minds.yml dispatched on the branch (67a3f3d, 16739cd, ed7719d, 6d6422e): the four platforms build and
+  pass the smoke test.
 
 ### The Minds corpus
 
 E2B copies, 8 vCPU, 14 GB, 600 s at 4 workers and 900 s at one, phase 1's harness, builds alternating per row; 3,428
 rows. Corpus 1 ran 0.4.1, upstream e019e61, release 1, release 2 (85a89b2), sync/upstream ef6e0d8 and 6ad469e (this
 branch before its rebuilds); corpus 3 ran a829dbc (sync/upstream after PR #2's second review round) and 56d2dd6,
-whose code differs from the head only in Cardinality of a kSubset, which no Minds specification uses. Between them,
+whose code differs from the head only in Cardinality of a kSubset and the count of an interval past an int,
+which no Minds specification has. Between them,
 corpus 2 (f5cd252, 67a3f3d, 6ad469e) and a speed run of the 297 rows of 10 s or more (f5cd252, 67a3f3d, 16739cd)
 measured the fingerprint set's load and the archive's deltas.
 
