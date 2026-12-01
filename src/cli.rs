@@ -1185,7 +1185,7 @@ pub fn run_cli(argv: &[String], host: HostRef, library_paths: &[String]) -> i32 
     // is printed from a new search, which prints what one worker prints.
     if res.trace_dropped {
         let why = if crate::intern::unrepeatable() {
-            "the search ran a command, wrote a file or read the clock, which a second search would do again".to_string()
+            "the search ran a command, wrote a file, printed a line or read the clock, which a second search would do again".to_string()
         } else {
             // what is printed if the new search cannot print the behaviour: this report without it, which
             // evaluates nothing of the specification (an ALIAS, a state's values)
