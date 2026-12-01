@@ -7,4 +7,4 @@ Computing initial states...
 Error: Evaluating assumption line 4, col 8 to line 4, col 81 of module PrintErrorNestedFcnSet failed.
 Attempted to compute the number of elements in the overridden value Nat.
 Finished in at (T)
-exit 255
+exit 10

@@ -7,4 +7,4 @@ Computing initial states...
 Error: Evaluating assumption line 5, col 8 to line 5, col 58 of module PrintSingletonHugeFcnSetToString failed.
 Attempted to print [SUBSET 1..27 -> {1}] as its elements, which have a domain of 134217728 elements; this is too large.
 Finished in at (T)
-exit 255
+exit 10
