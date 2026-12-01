@@ -780,7 +780,8 @@ branch rebase onto them one at a time.
   of heap (it then prints no behaviour at all). And elems() of a product, a record set or a set of functions
   answers from a factor known to be empty without enumerating the others, where every factor before it is
   quiet (enumerating it can neither fail nor evaluate the specification), as TLC's enumerator stops at the
-  first factor with no element. Probed with TLC 1.7.4 on 90 shapes (empty, singleton, huge and overflowing
+  first factor with no element (taken back in review round 2: it answered where TLC fails). Probed with TLC
+  1.7.4 on 90 shapes (empty, singleton, huge and overflowing
   factors, before and after each other, with filters and Nat): each as TLC prints it, but for the empty
   function (TLC's << >>) and the sets of functions on 2^25 sets or more, where TLC runs out of memory.
 - Settle (b17eafc). Upstream's settle enumerated SUBSET, a product, a record set or a set of functions
@@ -796,12 +797,13 @@ branch rebase onto them one at a time.
 - Prints are effects (18ba4ce): `Watched::print` notes Print, PrintT and AssertEq on the main thread as
   order-dependent and unrepeatable, as a command is, for step 4's second search.
 - Follow-ups taken: a step the step cache records as a change settles what it puts in, and settle reaches a
-  function's keys, a bag's elements (8c525c4; with the cache on, a filter put in by EXCEPT, \cup or (+) read
-  a blank next state); a successor whose fingerprint at the parent's level fails is reported, not
-  fingerprinted again at the next level (where a level-reading filter could pass and every effect ran
-  twice), and a search that is not flat (a CONSTRAINT, an action constraint or property, a VIEW, a SYMMETRY)
-  fingerprints its successors at the parent's level too, as the flat search, the workers and TLC do
-  (1a84482; a VIEW reading a level-reading filter now finds TLC's distinct states).
+  function's keys, a bag's elements (8c525c4, which settled what a change takes out too until round 2; with the
+  cache on, a filter put in by EXCEPT, \cup or (+) read a blank next state); a successor whose fingerprint at
+  the parent's level fails is reported, not fingerprinted again at the next level (where a level-reading filter
+  could pass and every effect ran twice), and a search that is not flat (a CONSTRAINT, an action constraint or
+  property, a VIEW, a SYMMETRY) fingerprints its successors at the parent's level too, as the flat search, the
+  workers and TLC do (1a84482; its second half, the parent's level for a search that is not flat, is
+  reverted in round 2).
 - Left: upstream's temporal checks during the search evaluate a passing safety-shaped property's predicates
   there and again in the final check (each as often as TLC's tableau pairs them, but a third time for an
   effect); BagIn of a function whose values are not counts answers where TLC fails; settle evaluates a
@@ -850,3 +852,93 @@ Gates, on E2B copies (8 vCPU), at f5cd252:
   rows both answer; person-join/same_split passed here in 484 s and timed out at 600 s for both of those in
   their copy. Time was not compared: no search path changed but a scan of a product's factors when one is
   enumerated and a level set around one fingerprint.
+
+## Upstream sync, review round 2
+
+The second review (of ff01563) proved that four of round 1's fixes decided an answer without the evaluation
+TLC makes, and a fifth refused a print TLC makes. The rule this round: evaluate what TLC 1.7.4 evaluates, in
+its order, read from its code (tla2tools v1.7.4: SetOfTuplesValue, SetOfRcdsValue, SetOfFcnsValue,
+SubsetValue, SetPredValue, the set operators' toString and size(), FiniteSets.Cardinality) and probed with
+TLC; where that order cannot be shown, no shortcut. Each fix is a commit of its own.
+
+- Delta settle (0650d6f). 8c525c4 settled what a change recorded for the step cache takes out (\, (-)) as
+  well as what it puts in, so x' = x \ {{a \in SUBSET (1..20) : x = {}}} built a million sets with the cache
+  on where TLC and the cache off compare nothing. Only what goes into the next state is settled.
+- The level (311face reverts 1a84482; a88a6d4 brings back its first half). Fingerprinting the successors of a
+  search that is not flat at the parent's level gave a depth-2 state the initial states' level 1, so a VIEW
+  reading TLCGet("level") merged them with one worker and missed violations 3 workers, TLC and 0.4.1 find. The
+  reported fingerprint error stands alone: it changes only the flat search, where every successor is in the
+  model and nothing is evaluated between its two points. The level gap it meant to close (a CONSTRAINT's
+  successor fingerprinted one level later than in the flat search) is left as 0.4.1 has it.
+- Enumeration (438f4a1 takes out the shortcut; 06d1c32 and 532d6ae follow TLC's enumerators). aae5313 answered
+  from an empty factor without enumerating the factors before it, so Nat \X {} and friends, a failing or
+  effectful filter beside an empty factor, and [SUBSET (1..31) -> {}] answered where TLC fails. Now: a product
+  or record set takes each factor's first element in turn and stops at one with none (`SetV::has_first`, exact
+  for intervals, SUBSET, products and sets of functions, the whole enumeration for any other set, which
+  evaluates all TLC does and more); SUBSET S counts S first (TLC's size(), with its overflow) and gives {{}}
+  for an empty S; [D -> R] enumerates D, then R only if D has an element, and asks of R on an empty D only
+  that it be an enumerable kind (TLC's `instanceof Enumerable`: not Nat, Int, Real, STRING, Seq or Any). On 15
+  order probes the branch gives TLC's verdict on all 15 and its printed lines on 13 (ef6e0d8: 7 and 3); the
+  two left are effect counts (a filter before an empty factor prints once per element where TLC stops at its
+  first; TLC takes a range's first element again for each domain element).
+- Cardinality (e7139a5). It counted with saturating arithmetic, so a product with an empty factor beside
+  SUBSET (1..31), Nat or a count past an int answered 0 where TLC's size() fails (8 of 14 probed shapes; 0.4.1
+  too). It counts through `value::tlc_size` now (the count a print and SUBSET's enumerator make), its errors
+  wrapped as TLC wraps an overridden operator's.
+- Print width (2e35a36). `wide_domain` refused a print whenever any set of functions in it had a domain past
+  1,000,000 elements; it now walks only the domains the enumeration builds, in its order.
+- Print effects (859077e). Printing SUBSET, \cup, \cap, \ or UNION around a filter that failed counted the
+  set again and so ran the filter's PrintT or command once per level (and again after its fingerprint failed).
+  `holds_failed` sees a failed filter through any set around it; a shown print (behaviour, -json, ALIAS, dot
+  graph, message) prints such a set as written and evaluates nothing of it twice. ToString, Print and PrintT
+  are unchanged (they stop at the first error and evaluate as TLC does). TLC's own print repeats such an
+  effect 3 or 4 times; here it runs once.
+
+Known and left (each in ef6e0d8 too, found by the fuzzer and sorted by hand, see the gates):
+- equality or comparison with a set this build cannot enumerate by its parts ({} = [({} \X Nat) -> {1}]) is
+  refused where TLC enumerates it in its order and answers (release 1's rule; a refusal, never an answer);
+- TLCSet("exit", TRUE): TLC stops at that step with no error, everystate checks the successor's invariant (a
+  violation where TLC reports none), now met more often because ToString of a lazy set and of its elements
+  agree, as in TLC; the empty function still prints <<>> where TLC prints << >>;
+- a union, intersection or difference holding a failing filter fails when it is assigned (upstream's settle),
+  one step before TLC's fingerprint, and an ALIAS holding one shows upstream's _ALIASEvalError;
+- upstream's temporal checks during the search stop at another count than 0.4.1 on violating specifications;
+- a filter before an empty factor is enumerated whole where TLC takes its first element (its effect runs once
+  per element, TLC's once), as in ef6e0d8 and 0.4.1.
+
+Tests: 42 new replay cases (192 in all: StepCacheDelta*Removal, ViewLevel*, EmptyFactor*, EnumerateInTlcOrder,
+EnumerateSubsetCountOverflow, EnumerateEmptyDomain*, Cardinality*, PrintEmptyDomainHugeRange*,
+PrintSubsetEmptyHugeFunctions*, PrintFailedFilterIn*, PrintFingerprintFailedFilter*), each failing on ff01563
+and passing in 1w, 3w, 1w-notrace and 3w-notrace with the step cache on, always and off; FingerprintError*
+kept with the reported error alone; ConstraintFingerprintLevel left with the level change.
+test/replay-fuzz.mjs has four families (emptyFactor, levelView, deltaRemoval, printFailed), an address-space
+limit per specification, an oracle that a failed filter's effect runs once, a refusal rule, a TLC copy of a
+specification that runs commands, and --prior for differences the build before the round has too.
+
+Gates, on E2B copies (8 vCPU) with the release build at 8b80132 (src as at 7e2bb0b):
+- npm test's suites with EVERYSTATE_STEP_CACHE as is, always and off: node 129 of 129, community 21 of 21,
+  workers 27 of 27, replay 192 of 192, membership 2,832 of 2,832; cargo test 6 of 6 (here).
+- The grids against TLC 1.7.4's recorded verdicts, in each cache setting, as round 1: values 18,915 same and
+  1,119 refusals, except-key-type 14,377 and 935, precedence 2,159 of 2,159, grouping 7 of 7, whole models 11
+  and 7, PrecUnion passes, membership 2,826 and 6; 0 different and 0 unsound everywhere.
+- replay-tlc on all 192 cases: the new ones are TLC's but for TLC's 0-based level in a VIEW (ViewLevel*), the
+  << >> of the empty function, no behaviour after TLC's unexpected exception (FingerprintError*,
+  PrintFingerprintFailedFilter) and TLC's print running a failed filter 3 or 4 times (PrintFailedFilterIn*).
+- The four new families, seed 810, 400 specifications at 1 and 3 workers with --tlc and --prior ef6e0d8:
+  ff01563 differs on 125 (69 a failed filter's effect run 2 to 9 times, 29 the step cache's output against the
+  cache off, 8 the workers' verdict against one worker's, 19 another verdict or output); this branch on none
+  (73 TLC's verdict and counts, 73 each effect once, 2 refusals).
+- replay-fuzz --tlc --prior ef6e0d8, seeds 811, 812, 813 and 814, 2,500 each (10,000), every family, 1 and 3
+  workers: 0 different. 5,875 identical, 3,011 TLC's verdict and counts where 0.4.1 differs, 495 each effect
+  of a failed filter once, 260 workers as 0.4.1's workers or a level-reading definition's race, 143 an error
+  where TLC fails, 96 0.4.1's but for printed values, 55 the precedence conflict SANY reports, 38 0.4.1 timed
+  out; 24 refusals (23 release 1's refused equality with a set it cannot enumerate by its parts, 1 a function
+  compared with a set; ef6e0d8 prints the same on each) and 3 that ef6e0d8 prints too (TLCSet("exit", TRUE): a
+  violation after the exit TLC does not report). A first run lost 7 of TLC's verdicts to parallel TLCs
+  unpacking their modules into one /tmp (the copy's wrapper now gives each its own java.io.tmpdir).
+- The Minds corpus (the 3,428 rows at monorepo main f0ef76dea48, as before; 20 E2B copies, one run each of 0.4.1
+  and this branch at 4 workers, 600 s, killed past 14 GB): no wrong verdict in either. This branch answers 3,356
+  rows and 0.4.1 3,277 (53 more are connector-frames, which only the sync parses; 26 more 0.4.1 ran out of
+  memory or time on); every row both answer has the same verdict, every passing row the same counts, and 56
+  violating rows other counts, all temporal properties (upstream's checks during the search, as in round 1).
+  Time was not a gate (single runs: 22,036 s against 0.4.1's 26,028 on the rows both answer).
