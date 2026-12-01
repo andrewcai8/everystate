@@ -756,6 +756,17 @@ pub const NO_PARENT: u32 = u32::MAX;
 /// the new search a behaviour to a dropped state needs, and by that new search (`cli::exact_run`).
 pub static KEEP_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(target_arch = "wasm32"));
 
+/// The bytes the table of values (`hashcons`) may hold before the search compacts it at the start of a
+/// level (`Checker::compact`): EVERYSTATE_TABLE_MB, else a quarter of the memory available.
+fn table_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| match std::env::var("EVERYSTATE_TABLE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None if cfg!(target_arch = "wasm32") => usize::MAX,
+        None => crate::queue::available().map_or(4 << 30, |b| b / 4),
+    })
+}
+
 /// The state store could not take a state: the search stops with what the provider said.
 #[cold]
 fn store_failed(e: String) -> R<()> {
@@ -1008,6 +1019,30 @@ impl<'a> Checker<'a> {
         let store = &mut self.store;
         self.queue.push_with(id, |out| encode(store, id, out));
         self.states.push_back(self.empty.clone());
+    }
+
+    /// At the start of a level, once the table of values holds more than its budget: a new epoch whose
+    /// table holds only what the states held still refer to. The table interns every value the search
+    /// meets and keeps it; the frontier refers to few of them. In id mode every row held is renumbered
+    /// into the new table (`hashcons::Moved`, which interns each value again by the same node); on values,
+    /// the states hold their values, which the new table interns as the search meets them again. The step
+    /// cache, whose entries are ids, starts empty (`Plans::clear_cache`); so do the ids of a skeleton's
+    /// constant sets (`compile::Dom::Const`, by epoch). Nothing is evaluated.
+    fn compact(&mut self) {
+        if self.idmode {
+            let mut moved = crate::hashcons::begin_rehome();
+            self.queue.rewrite(|b| {
+                for c in b.chunks_exact_mut(4) {
+                    let y = moved.rehome(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    c.copy_from_slice(&y.to_le_bytes());
+                }
+            });
+        } else {
+            crate::hashcons::reset();
+        }
+        if let Some(p) = &self.plans {
+            p.clear_cache();
+        }
     }
 
     /// Forgets the states that have been expanded, unless they are all kept (`keep`); the first time the
@@ -1964,9 +1999,19 @@ impl<'a> Checker<'a> {
         }
         #[cfg(feature = "memstats")]
         let mut last_lvl = 0u32;
+        // the next level boundary (an index of `level_start`), where the table of values may be compacted;
+        // not while the parallel search runs, whose threads hold their own tables
+        let mut boundary = 1;
+        let table_budget = if parallel || self.ext.is_some() { usize::MAX } else { table_budget() };
         while self.head < self.count() && !ev.stats.stop_requested.get() {
             self.release();
             let sid = self.head;
+            if self.level_start.get(boundary) == Some(&sid) {
+                boundary += 1;
+                if crate::hashcons::bytes() > table_budget {
+                    self.compact();
+                }
+            }
             #[cfg(feature = "memstats")]
             if self.level_of(sid) != last_lvl {
                 last_lvl = self.level_of(sid);

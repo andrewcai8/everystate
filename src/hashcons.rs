@@ -530,6 +530,44 @@ pub fn reset() {
     TABLE.with(|t| *t.borrow_mut() = Table::new());
 }
 
+/// This thread's epoch (in the high 32 bits): ids are those of the table of the current epoch, so a cache
+/// of ids kept across a `reset` or a `begin_rehome` must be taken again when this changes.
+pub fn epoch() -> u64 {
+    EPOCH.with(|e| e.get())
+}
+
+/// The table of an epoch that ended (`begin_rehome`): its values move to the current table when their
+/// old ids are asked for (`rehome`), each interned there once, by the same node (interning a node whose
+/// children are canonical keeps the node). What nothing asks for goes with this table.
+pub struct Moved {
+    old: Table,
+    /// old id -> new id + 1 (0: not moved yet)
+    map: Vec<Id>,
+}
+/// Starts a new epoch with an empty table and returns the old one, to move the ids still in use.
+pub fn begin_rehome() -> Moved {
+    TABLE.with(|t| {
+        let old = std::mem::replace(&mut *t.borrow_mut(), Table::new());
+        Moved { map: vec![0; old.vals.len()], old }
+    })
+}
+impl Moved {
+    /// The id in the current table of the value that had id `x` in the old one (immediate ids, and the
+    /// marks of values that are not interned, `NOT_INTERNED` and up, stay as they are).
+    pub fn rehome(&mut self, x: Id) -> Id {
+        if x >= IMMEDIATE {
+            return x;
+        }
+        let k = x as usize;
+        if self.map[k] != 0 {
+            return self.map[k] - 1;
+        }
+        let y = id(&self.old.vals[k]).expect("a value interned once can be interned again");
+        self.map[k] = y + 1;
+        y
+    }
+}
+
 /// Number of values interned on this thread since the last `reset` (scalars included).
 pub fn len() -> usize {
     TABLE.with(|t| t.borrow().vals.len() - 1)
