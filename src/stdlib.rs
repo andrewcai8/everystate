@@ -590,8 +590,16 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         // of functions from its parts and fails on any part it cannot count or a count past an int, even beside
         // an empty factor; an error comes back wrapped as one in an operator overridden by Java
         let s = set(&a[0], "Cardinality", 0)?;
-        if matches!(s.k, SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..)) && !s.enumerable() {
+        if matches!(s.k, SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..)) && !s.finite() {
             return fail(format!("Attempted to compute the cardinality of the infinite set {}", fmt_set(s)));
+        }
+        // (a kSubset of a finite set is counted, never enumerated, as upstream counts it: issue #49)
+        if let SetK::KSubset(..) = s.k {
+            let n = s.size()?;
+            if n > 2147483647 {
+                return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+            }
+            return Ok(Value::Int(n));
         }
         match tlc_size(s) {
             Ok(n) => Ok(Value::Int(n)),
