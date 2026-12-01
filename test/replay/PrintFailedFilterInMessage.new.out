@@ -8,4 +8,4 @@ Computing initial states...
 Error: Evaluating assumption line 9, col 8 to line 9, col 76 of module PrintFailedFilterInMessage failed.
 Attempted to check equality of the integer 1 with the set SUBSET SUBSET {x \in {{}, {1}} : ...}
 Finished in at (T)
-exit 255
+exit 10

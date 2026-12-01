@@ -9,4 +9,4 @@ Attempted to enumerate a set of the form [D -> R], but the range R:
 Nat
 cannot be enumerated.
 Finished in at (T)
-exit 255
+exit 10

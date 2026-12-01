@@ -8,4 +8,4 @@ Computing initial states...
 Error: Evaluating assumption line 7, col 8 to line 7, col 78 of module PrintFailedFilterInMessageCup failed.
 Attempted to check equality of the integer 1 with the set SUBSET {1} \cup {x \in {{}, {1}} : ...}
 Finished in at (T)
-exit 255
+exit 10

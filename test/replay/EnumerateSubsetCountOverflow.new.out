@@ -8,4 +8,4 @@ Error: Evaluating assumption line 8, col 8 to line 8, col 58 of module Enumerate
 Overflow when computing the number of elements in:
 (1..100000 \X 1..100000)
 Finished in at (T)
-exit 255
+exit 10

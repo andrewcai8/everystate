@@ -10,4 +10,4 @@ public static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.v
 but it produced the following error:
 Attempted to compute the number of elements in the overridden value Nat.
 Finished in at (T)
-exit 255
+exit 10

@@ -11,4 +11,4 @@ but it produced the following error:
 Overflow when computing the number of elements in:
 SUBSET 1..31
 Finished in at (T)
-exit 255
+exit 10
