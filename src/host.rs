@@ -51,8 +51,8 @@ pub type HostRef = Rc<dyn Host>;
 
 /// The host of every evaluator (`model::build_model`), from the specification's constants to the last
 /// state printed: what the specification reads from files may change while the search runs (by its own
-/// writes or anyone else's), and a file written or a command run is an effect, so each makes what it
-/// evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
+/// writes or anyone else's), and a file written, a command run or a line printed (Print, PrintT) is an
+/// effect, so each makes what it evaluates depend on the order of exploration (see `intern::order_dependent`). An effect would also
 /// happen again in a second run (`intern::unrepeatable`, which nothing clears). A worker thread's host
 /// refuses every effect, and the sequential search then has it (see `par`), so only effects on the main
 /// thread are noted.
@@ -90,6 +90,7 @@ impl Host for Watched {
         self.0.exec(command, env)
     }
     fn print(&self, s: &str) {
+        note(true);
         self.0.print(s)
     }
     fn now_ms(&self) -> f64 {
@@ -191,6 +192,7 @@ mod tests {
             let w = Watched(Rc::new(NullHost));
             let _ = w.exec(&["true".to_string()], None);
             let _ = w.write_file("f", b"x");
+            w.print("x\n");
         })
         .join()
         .unwrap();
@@ -200,5 +202,10 @@ mod tests {
         assert!(crate::intern::order_dependent(), "what was read may change while the search runs");
         let _ = w.exec(&["true".to_string()], None);
         assert!(crate::intern::unrepeatable(), "a second run would run the command again");
+        crate::intern::clear_unrepeatable();
+        crate::intern::clear_order_dependent();
+        w.print("x\n");
+        assert!(crate::intern::unrepeatable(), "a second run would print the line again");
+        assert!(crate::intern::order_dependent(), "what is printed comes in the order of exploration");
     }
 }
