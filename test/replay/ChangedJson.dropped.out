@@ -1,4 +1,0 @@
-"START"
-{"status":"invariant","name":"Inv","generated":80004,"distinct":80004,"queue":20000,"depth":4}
-everystate: the behavior is not printed: the specification changed while it was checked.
-exit 12
