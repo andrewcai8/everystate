@@ -130,6 +130,21 @@ Small == BagCardinality(net) < 40`,
   assert.ok(r.distinct > 10);
 });
 
+test('a membership is told only by the operation that read it, on its kind of value', () => {
+  // \in read of a set, cached where x is a set, must not answer where x is a tuple, a record or a function
+  // (whose \in fails); BagIn read of a bag must not answer where x is a set (whose BagIn fails)
+  const cases: [string, string, string][] = [
+    ['MemberSetTuple', 'x = {1, 2} \\/ x = <<10, 20>>', '1 \\in x'],
+    ['MemberSetRecord', 'x = {"a", "b"} \\/ x = [a |-> 10]', '"a" \\in x'],
+    ['MemberSetFcn', 'x = {0, 1} \\/ x = (0 :> 10)', '0 \\in x'],
+    ['BagInBagSet', 'x = <<1>> \\/ x = {1}', 'BagIn(1, x)'],
+  ];
+  for (const [name, init, read] of cases) {
+    const r = same(name, `EXTENDS Naturals, Bags, TLC\nVARIABLES x, y\nInit == (${init}) /\\ y = 0\nNext == IF ${read} THEN y' = 1 /\\ UNCHANGED x ELSE UNCHANGED <<x, y>>`, 'INIT Init\nNEXT Next');
+    assert.equal(r.status, 'error', name);
+  }
+});
+
 test('one worker and four agree on the bag model', () => {
   const one = check('BagNet', {});
   const four = check('BagNet', {}, ['-workers', '4']);
