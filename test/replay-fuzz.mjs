@@ -1061,6 +1061,7 @@ async function one(i) {
       for (const [label, flags, env] of MODES) prior.push([label, (await run(PRIOR, dir, name, [...s.flags, ...flags], env)).out]);
       if (bad.every(([label, out]) => prior.find(p => p[0] === label)?.[1] === out)) {
         fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+        if (tlcOut !== undefined) fs.writeFileSync(path.join(dir, 'tlc.out'), tlcOut);
         for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
         return done('prior', `AS-THE-PRIOR-BUILD (this: ${kind(bad[0][1])}; TLC: ${tlcOut === undefined ? 'not run' : kind(tlcOut)}; 0.4.1: ${kind(want.out)})`);
       }
@@ -1068,6 +1069,7 @@ async function one(i) {
     tally.diff++;
     diffs.push(`DIFF ${dir} with ${bad.map(b => b[0]).join(', ')}`);
     fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+    if (tlcOut !== undefined) fs.writeFileSync(path.join(dir, 'tlc.out'), tlcOut);
     for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
     console.log(diffs.at(-1));
     return;
