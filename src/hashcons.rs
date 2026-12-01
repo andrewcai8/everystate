@@ -591,6 +591,31 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_id_names_the_same_value_by_the_same_node_in_a_new_epoch() {
+        reset();
+        let inner = tup(vec![Value::Str(str_id("x")), Value::Int(1 << 29)]);
+        let v = tup(vec![Value::Int(1), inner.clone(), Value::Str(str_id("y"))]);
+        let x = id(&v).unwrap();
+        let other = id(&tup(vec![Value::Int(7)])).unwrap();
+        let node = value(x);
+        let (e0, w0) = (epoch(), word(x));
+        let mut moved = begin_rehome();
+        assert_ne!(epoch(), e0, "a new epoch");
+        let y = moved.rehome(x);
+        assert_eq!(moved.rehome(x), y, "an id moves once");
+        assert_eq!(word(y), w0);
+        assert!(matches!((&value(y), &node), (Value::Tuple(a), Value::Tuple(b)) if Rc::ptr_eq(a, b)), "the same node");
+        // immediates and the marks of values that are not interned keep their meaning
+        assert_eq!(moved.rehome(IMMEDIATE + 5), IMMEDIATE + 5);
+        assert_eq!(moved.rehome(NOT_INTERNED + 3), NOT_INTERNED + 3);
+        drop(moved);
+        // what was not asked for is not in the new table: only the moved value and its children are
+        assert!(len() < 6, "the new table holds {} values", len());
+        assert_eq!(id(&tup(vec![Value::Int(1), inner, Value::Str(str_id("y"))])), Some(y));
+        let _ = other;
+    }
+
+    #[test]
     fn equal_values_share_one_node() {
         reset();
         let a = canon(&tup(vec![Value::Int(1), tup(vec![Value::Str(str_id("x"))])])).unwrap();
