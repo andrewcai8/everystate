@@ -1773,6 +1773,10 @@ impl Evaluator {
                         None => cons(bound.names.as_ref().unwrap()[0], x.clone(), ctx),
                     };
                     if self.eval_bool(pred, &c)? {
+                        // (TLC builds the filtered set an element at a time, see `SET_BOUND`)
+                        if out.len() == SET_BOUND {
+                            return too_many();
+                        }
                         out.push(x.clone());
                     }
                 }
@@ -1782,6 +1786,11 @@ impl Evaluator {
                 let mut out: Vec<Value> = Vec::new();
                 let e: N = e;
                 self.for_bindings(bounds, ctx, &mut |c| {
+                    // (TLC adds every element it computes, duplicates too, to the set it builds: see
+                    // `SET_BOUND`)
+                    if out.len() == SET_BOUND {
+                        return too_many();
+                    }
                     out.push(self.eval(e, c)?);
                     Ok(false)
                 })?;
@@ -1934,6 +1943,9 @@ impl Evaluator {
                     let mut out = Vec::new();
                     for e in x.elems()? {
                         if !y.contains(e)? {
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
                             out.push(e.clone());
                         }
                     }
@@ -1960,7 +1972,12 @@ impl Evaluator {
                 let mut all: Vec<Value> = Vec::new();
                 for x in es {
                     match x {
-                        Value::Set(xs) => all.extend_from_slice(xs.elems()?),
+                        Value::Set(xs) => {
+                            all.extend_from_slice(xs.elems()?);
+                            if all.len() > SET_BOUND {
+                                return too_many();
+                            }
+                        }
                         _ => return self.fail(format!("Attempted to apply UNION to a set containing the non-set value {}", fmt(x)), n),
                     }
                 }
@@ -2207,6 +2224,9 @@ impl Evaluator {
         let mut out = Vec::new();
         let mut keep = |e: Value| -> R<()> {
             if y.contains(&e)? {
+                if out.len() == SET_BOUND {
+                    return too_many();
+                }
                 out.push(e);
             }
             Ok(())
@@ -2258,6 +2278,9 @@ impl Evaluator {
         }
         out.extend_from_slice(&x[i..]);
         out.extend_from_slice(&y[j..]);
+        if out.len() > SET_BOUND {
+            return too_many();
+        }
         Ok(SetV::of(out))
     }
 

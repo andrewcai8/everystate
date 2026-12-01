@@ -715,7 +715,7 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
                     }
                 }
             }
-            let (x, y) = (x.elems()?, y.elems()?);
+            let (x, y) = (converted_elems(x)?, converted_elems(y)?);
             if x.len() != y.len() {
                 return Ok(x.len().cmp(&y.len()));
             }
@@ -969,7 +969,32 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
         }
         return eval_err("Attempted to check equality of two non-enumerable sets.".into());
     }
-    let (x, y) = (a.elems()?, b.elems()?);
+    // TLC (SetOfTuplesValue, SetOfFcnsValue, SetOfRcdsValue .equals): two sets of the same kind with equal
+    // parts are equal without being built
+    let parts = match (&a.k, &b.k) {
+        (SetK::Cross(p), SetK::Cross(q)) if p.len() == q.len() => Some((&p[..], &q[..])),
+        (SetK::RecSet(n1, p), SetK::RecSet(n2, q)) if n1 == n2 => Some((&p[..], &q[..])),
+        (SetK::FcnSet(d1, r1), SetK::FcnSet(d2, r2)) => {
+            if set_eq(d1, d2)? && set_eq(r1, r2)? {
+                return Ok(true);
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some((p, q)) = parts {
+        let mut all = true;
+        for (x, y) in p.iter().zip(q.iter()) {
+            if !set_eq(x, y)? {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return Ok(true);
+        }
+    }
+    let (x, y) = (converted_elems(a)?, converted_elems(b)?);
     if x.len() != y.len() {
         return Ok(false);
     }
@@ -1057,8 +1082,50 @@ pub fn sort_dedup(mut a: Vec<Value>) -> R<Vec<Value>> {
     }
     Ok(out)
 }
+/// The set of `elems`, built as TLC builds an enumerated set: past `SET_BOUND` elements (duplicates
+/// counted) it fails, as TLC does.
 pub fn mk_set(elems: Vec<Value>) -> R<Value> {
+    if elems.len() > SET_BOUND {
+        return too_many();
+    }
     Ok(SetV::of(sort_dedup(elems)?))
+}
+
+/// TLC's bound on a set it builds (TLCGlobals.setBound): TLC 1.7.4 builds an enumerated set an element at
+/// a time (ValueVec, whose ensureCapacity refuses to grow past it), so building one of more elements fails,
+/// wherever it happens: a set comprehension (counting its duplicates), a filter, \cup, \cap, \, UNION of
+/// enumerated sets, and a set of functions, records or tuples (or a lazy union, intersection, difference or
+/// filter) that TLC enumerates to fingerprint or compare it. It never builds SUBSET S or an interval for
+/// that, and it iterates a set without building it (`\E`, CHOOSE, a comprehension's domain).
+pub const SET_BOUND: usize = 1_000_000;
+const TOO_MANY: &str = "Attempted to construct a set with too many elements (>1000000).";
+/// TLC's error past `SET_BOUND`.
+#[cold]
+pub fn too_many<T>() -> R<T> {
+    eval_err(TOO_MANY.into())
+}
+/// Whether an error's message is that one.
+pub fn is_too_many(msg: &str) -> bool {
+    msg.contains(TOO_MANY)
+}
+/// The elements of `s` where TLC turns it into an enumerated set (`toSetEnum`) to fingerprint it or compare
+/// it with another set: a set of functions, records or tuples of more than `SET_BOUND` elements by its count
+/// (taken from its parts, before anything is enumerated) is refused, as is a lazy union, intersection,
+/// difference, filter or k-subset that enumerates to more. SUBSET S, an interval, an infinite set and a set
+/// already enumerated are taken as they are (TLC fingerprints and compares them without building them).
+pub fn converted_elems(s: &SetV) -> R<&[Value]> {
+    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_)) {
+        if let Ok(n) = count(s) {
+            if n > SET_BOUND as i64 {
+                return too_many();
+            }
+        }
+    }
+    let e = s.elems()?;
+    if e.len() > SET_BOUND && matches!(s.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_) | SetK::KSubset(..)) {
+        return too_many();
+    }
+    Ok(e)
 }
 
 // ---- functions ----
@@ -1426,7 +1493,7 @@ impl Hasher {
                             w = w.wrapping_add(elem_term(int_word(i)));
                         }
                     } else {
-                        let e = s.elems()?;
+                        let e = converted_elems(s)?;
                         w = set_tag(e.len());
                         for x in e {
                             w = w.wrapping_add(elem_term(value_word(x)?));
