@@ -671,12 +671,15 @@ impl SetV {
     }
 }
 
-/// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, but that it is
-/// enumerable.
+/// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, only that TLC holds
+/// it as an enumerable kind of set (`instanceof Enumerable`), which every kind is but Nat, Int, Real, STRING, Seq
+/// and Any. (kSubset is held lazy only where it cannot be enumerated, and refused here.)
 fn range_enumerable(r: &SetV) -> R<()> {
-    match r.enumerable() {
-        true => Ok(()),
-        false => eval_err(format!("Attempted to enumerate a set of the form [D -> R], but the range R:\n{}\ncannot be enumerated.", fmt_set(r))),
+    match &r.k {
+        SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..) if !r.enumerable() => {
+            eval_err(format!("Attempted to enumerate a set of the form [D -> R], but the range R:\n{}\ncannot be enumerated.", fmt_set(r)))
+        }
+        _ => Ok(()),
     }
 }
 
