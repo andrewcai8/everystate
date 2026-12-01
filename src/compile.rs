@@ -2166,10 +2166,13 @@ impl Comp {
                                     // recording for the step cache: the new value as changes to the old one
                                     let mut ops = vec![];
                                     if prog(cx, &mut ops)? {
-                                        // what a change puts in the value is settled, as an assigned value is
+                                        // what a change puts in the value is settled, as an assigned value is; what it
+                                        // takes out is only compared with the elements there, as the evaluation of
+                                        // the difference does, so a filter there is never enumerated for nothing
                                         for op in ops.iter_mut() {
                                             match op {
-                                                DOp::Bag { e, .. } | DOp::Set { e, .. } => *e = ev.settle(std::mem::replace(e, Value::Undef))?,
+                                                DOp::Bag { e, plus: true } | DOp::Set { e, add: true } => *e = ev.settle(std::mem::replace(e, Value::Undef))?,
+                                                DOp::Bag { plus: false, .. } | DOp::Set { add: false, .. } => {}
                                                 DOp::Exc { v, .. } => *v = ev.settle(std::mem::replace(v, Value::Undef))?,
                                             }
                                         }
