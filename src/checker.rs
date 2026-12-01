@@ -1509,6 +1509,12 @@ impl<'a> Checker<'a> {
         }
     }
     pub fn error(&self, message: String, trace: Option<Vec<TraceStep>>) -> CheckResult {
+        // TLC reports a set built past its bound (`value::SET_BOUND`, an exception it does not expect) with
+        // no behaviour, only the initial state it was working on
+        let trace = match trace {
+            Some(t) if crate::value::is_too_many(&message) && !(t.len() == 1 && t[0].id == -1 && t[0].action.is_none()) => None,
+            t => t,
+        };
         let mut r = self.result("error");
         r.message = Some(message);
         r.trace = trace;
