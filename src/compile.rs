@@ -2162,6 +2162,13 @@ impl Comp {
                                     // recording for the step cache: the new value as changes to the old one
                                     let mut ops = vec![];
                                     if prog(cx, &mut ops)? {
+                                        // what a change puts in the value is settled, as an assigned value is
+                                        for op in ops.iter_mut() {
+                                            match op {
+                                                DOp::Bag { e, .. } | DOp::Set { e, .. } => *e = ev.settle(std::mem::replace(e, Value::Undef))?,
+                                                DOp::Exc { v, .. } => *v = ev.settle(std::mem::replace(v, Value::Undef))?,
+                                            }
+                                        }
                                         if let Some(v) = apply_ops(cx, &cx.cur.get(idx), &ops, n) {
                                             cx.nxt.set(idx, v);
                                             cx.rec.borrow_mut().delta[idx] = Some(ops);

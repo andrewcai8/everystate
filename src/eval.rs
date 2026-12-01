@@ -458,7 +458,11 @@ fn settle_value(v: &Value) -> R<Option<Value>> {
         },
         Value::Tuple(t) => all(&t.e)?.map(|e| Value::Tuple(TupleV::rc(e))),
         Value::Record(r) => all(&r.vals)?.map(|e| Value::Record(Rc::new(RecordV::new(r.names.clone(), e)))),
-        Value::Fcn(f) => all(&f.vals)?.map(|e| Value::Fcn(Rc::new(FcnV::new(f.dom.clone(), e)))),
+        // (a key is settled too, a bag's element: it is the same value, in the same place of the domain)
+        Value::Fcn(f) => match (all(&f.dom)?, all(&f.vals)?) {
+            (None, None) => None,
+            (d, v) => Some(Value::Fcn(Rc::new(FcnV::new(d.map(Rc::new).unwrap_or_else(|| f.dom.clone()), v.unwrap_or_else(|| f.vals.clone()))))),
+        },
         _ => None,
     })
 }
