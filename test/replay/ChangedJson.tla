@@ -1,9 +1,9 @@
 ---- MODULE ChangedJson ----
 \* With -json, the specification is changed into a file that does not parse once the search has printed
-\* START, as an editor would while it runs. With every state kept (one worker) the behaviour is printed
-\* from them, as 0.4.1 printed it. Otherwise the new search that would print it cannot read the
-\* specification the search checked, so the verdict and counts are printed without the behaviour, with a
-\* line on standard error (ChangedJson.dropped.out, .3w.out).
+\* START, as an editor would while it runs. The behaviour is printed from the states the search found, as
+\* 0.4.1 printed it, in every mode: a line printed is an effect (18ba4ce), so the ASSUME keeps every state,
+\* the archive or not. (ChangedRootBroken and the others print no line: without the archive, the new
+\* search that would print their behaviour cannot read the specification the search checked.)
 EXTENDS Naturals, TLC
 ASSUME PrintT("START")
 VARIABLES x, y
