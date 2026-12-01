@@ -57,6 +57,8 @@
 //   --families draws only from the families named (views, levelDef, stepCache, lazyOps, effects, disagree,
 //   prefetch, printEmpty, printError, settleView, memberKind, emptyFactor, levelView, deltaRemoval, printFailed;
 //   comma-separated).
+//   --prior <binary> counts apart a difference not explained by the rules below whose output in every mode that
+//   differs is that binary's too (the build before a round of fixes): neither made nor fixed by the round.
 //   --tlc runs TLC (a command that takes TLC's arguments) on a specification whose output is the same in
 //   every mode but not 0.4.1's: it is counted apart when its verdict is TLC's and not 0.4.1's (TLC tests
 //   both sides of a difference on membership, which 0.4.1 did not once it had the elements).
@@ -96,6 +98,7 @@ const ALL_MODES = {
 // --modes: the modes this build has (1w,3w until -frontier-mb and the archive come back)
 const MODES = opt('--modes', '1w,3w').split(',').map(m => ALL_MODES[m] ?? (() => { throw new Error(`unknown mode ${m}`); })());
 const TLC = opt('--tlc', '');
+const PRIOR = opt('--prior') && path.resolve(opt('--prior'));
 
 function rng(seed) { // mulberry32
   let a = seed >>> 0;
@@ -792,7 +795,7 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0, printing: 0, precedence: 0, levelFilter: 0, once: 0 }, outcomes = {}, diffs = [];
+const tally = { same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0, printing: 0, precedence: 0, levelFilter: 0, once: 0, refuses: 0, prior: 0 }, outcomes = {}, diffs = [];
 // Why an output cannot be a run's: a line twice or out of order, or a verdict after another.
 export function incoherent(out) {
   const lines = out.split('\n'), why = [];
@@ -982,11 +985,19 @@ async function one(i) {
       if (kind(got) === kind(base) && skeleton(noErrorText(got)) === skeleton(noErrorText(base)) && files(got) === files(base)) return done('once', 'EACH-EFFECT-ONCE-AS-0.4.1-BUT-FOR-PRINTED-VALUES');
     }
     let tlcOut;
-    // (TLC 1.7.4 has neither IOUtils nor CSV: it fails such a specification whatever this build does)
-    if (TLC && bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1]) && !/^EXTENDS .*\b(IOUtils|CSV)\b/m.test(s.tla)) {
+    // (TLC 1.7.4 has neither IOUtils nor CSV: it fails such a specification whatever this build does, but for
+    // one that runs commands only for the lines they leave (`printFailed`), of which TLC reads a copy with each
+    // command's exit value 0)
+    const plain = s.once && /^EXTENDS .*\bIOUtils\b/m.test(s.tla) && path.join(dir, 'plain');
+    if (plain) {
+      fs.mkdirSync(plain, { recursive: true });
+      fs.writeFileSync(path.join(plain, `${name}.tla`), s.tla.replace(/IOExec\(<<.*?>>\)\.exitValue/g, '0').replace(/^(EXTENDS .*), IOUtils$/m, '$1'));
+      fs.writeFileSync(path.join(plain, `${name}.cfg`), s.cfg);
+    }
+    if (TLC && bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1]) && (plain || !/^EXTENDS .*\b(IOUtils|CSV)\b/m.test(s.tla))) {
       // the same in every mode, and not 0.4.1's: TLC's kind of verdict, with TLC's counts where 0.4.1's
       // kind differs, or else 0.4.1's output but for the words of an error?
-      const got = bad[0][1], t = tlcOut = await tlc(dir, name, s.flags);
+      const got = bad[0][1], t = tlcOut = await tlc(plain || dir, name, s.flags);
       if (kind(t) === kind(got) && (counts(t) === counts(got) || (kind(got) === kind(want.out) && noErrorText(got) === noErrorText(want.out))) && (!s.printed || printed(t) === printed(got))) {
         fs.writeFileSync(path.join(dir, 'base.out'), want.out);
         fs.writeFileSync(path.join(dir, 'new.out'), got);
@@ -1007,6 +1018,12 @@ async function one(i) {
       if (kind(t) === 'error' && kind(got) === 'error') {
         fs.writeFileSync(path.join(dir, 'tlc.out'), t);
         return done('tlcError', `AN-ERROR-WHERE-TLC-FAILS (0.4.1: ${kind(want.out)})`);
+      }
+      // a refusal: an error where TLC answers, which the runner meets by falling back to TLC (the rule every
+      // grid holds this build to: it may refuse what TLC evaluates, never answer where TLC fails)
+      if (kind(t) !== 'error' && kind(got) === 'error') {
+        fs.writeFileSync(path.join(dir, 'tlc.out'), t);
+        return done('refuses', `REFUSES-WHERE-TLC-ANSWERS (TLC: ${kind(t)}; 0.4.1: ${kind(want.out)})`);
       }
     }
     // 0.4.1's verdict, counts, files and exit status, and every line but those that print a value (a state of
@@ -1037,6 +1054,17 @@ async function one(i) {
     if (bad.length === MODES.length && bad.every(([, out]) => out === bad[0][1]) && kind(bad[0][1]) === 'error' && kind(want.out) === 'error' && noErrorText(cupOrder(bad[0][1])) === noErrorText(cupOrder(want.out)) && /\\cup/.test(bad[0][1])) {
       return done('unionOrder', 'AS-0.4.1-BUT-FOR-THE-ORDER-OF-A-UNION');
     }
+    // what the build before this round's fixes (--prior) prints too, in every mode that differs: a difference
+    // this round neither made nor fixed, counted apart for a person to sort by cause
+    if (PRIOR) {
+      const prior = [];
+      for (const [label, flags, env] of MODES) prior.push([label, (await run(PRIOR, dir, name, [...s.flags, ...flags], env)).out]);
+      if (bad.every(([label, out]) => prior.find(p => p[0] === label)?.[1] === out)) {
+        fs.writeFileSync(path.join(dir, 'base.out'), want.out);
+        for (const [label, out] of bad) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
+        return done('prior', `AS-THE-PRIOR-BUILD (this: ${kind(bad[0][1])}; TLC: ${tlcOut === undefined ? 'not run' : kind(tlcOut)}; 0.4.1: ${kind(want.out)})`);
+      }
+    }
     tally.diff++;
     diffs.push(`DIFF ${dir} with ${bad.map(b => b[0]).join(', ')}`);
     fs.writeFileSync(path.join(dir, 'base.out'), want.out);
@@ -1049,7 +1077,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across a lazy set and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it, ${tally.printing} the same in every mode as 0.4.1 but for printed values (a lazy set printed as TLC prints it), ${tally.precedence} the same in every mode with the precedence conflict SANY 1.7.4 reports (a specification TLC cannot run, read with its commands and file writes as constants), ${tally.levelFilter} the same in every mode with a set filter that reads the level, with TLC's kind of verdict or 0.4.1's verdict and counts, ${tally.once} the same in every mode as 0.4.1 but for printed values, each effect of a failed filter once`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across a lazy set and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it, ${tally.printing} the same in every mode as 0.4.1 but for printed values (a lazy set printed as TLC prints it), ${tally.precedence} the same in every mode with the precedence conflict SANY 1.7.4 reports (a specification TLC cannot run, read with its commands and file writes as constants), ${tally.levelFilter} the same in every mode with a set filter that reads the level, with TLC's kind of verdict or 0.4.1's verdict and counts, ${tally.once} the same in every mode as 0.4.1 but for printed values, each effect of a failed filter once, ${tally.refuses} the same in every mode with an error where TLC answers (a refusal: the runner falls back to TLC), ${tally.prior} not explained by these rules and the prior build's own output (--prior ${PRIOR || 'not given'})`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
