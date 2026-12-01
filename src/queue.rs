@@ -309,6 +309,38 @@ impl Queue {
         }
     }
 
+    /// Calls `f` with the bytes of every state held, in order, to change them in place (keeping their
+    /// length); a spilled batch is read back, changed and written again where it was.
+    pub fn rewrite(&mut self, mut f: impl FnMut(&mut [u8])) {
+        *self.read_back.get_mut() = None;
+        for k in 0..self.batches.len() {
+            let b = self.batches[k].clone();
+            match b.disk {
+                None => {
+                    drop(b);
+                    let b = Arc::get_mut(&mut self.batches[k]).expect("a batch of the queue that someone else holds");
+                    for i in 0..b.len() {
+                        let r = b.span(i);
+                        f(&mut b.bytes[r]);
+                    }
+                }
+                Some((si, at)) => {
+                    let mut bytes = self.read((si, at), 0, b.size());
+                    for i in 0..b.len() {
+                        f(&mut bytes[b.span(i)]);
+                    }
+                    let seg = self.segs[si].as_ref().expect("a spilled batch whose file is gone");
+                    (&seg.file).seek(SeekFrom::Start(at)).and_then(|_| (&seg.file).write_all(&bytes)).unwrap_or_else(|e| disk_failed(e));
+                }
+            }
+        }
+        let open = &mut self.open;
+        for i in 0..open.len() {
+            let r = open.span(i);
+            f(&mut open.bytes[r]);
+        }
+    }
+
     /// Forgets the states before `base`, batch by batch.
     pub fn release(&mut self, base: usize) {
         while self.batches.front().is_some_and(|b| b.end() <= base) {
