@@ -1005,10 +1005,12 @@ impl<'a> Checker<'a> {
         self.ext.is_some() || Rc::ptr_eq(s, &self.queued) || Rc::ptr_eq(s, &self.numbered) || Rc::ptr_eq(s, &self.empty)
     }
     /// Whether state `i`, which must be held, is held serialized in the queue (`queued`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn held_queued(&self, i: usize) -> bool {
         Rc::ptr_eq(&self.states[i - self.base], &self.queued)
     }
     /// Whether state `i`, which must be held, is held as the numbers of its values (`numbered`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn held_numbered(&self, i: usize) -> bool {
         Rc::ptr_eq(&self.states[i - self.base], &self.numbered)
     }
@@ -1140,6 +1142,7 @@ impl<'a> Checker<'a> {
         self.queue = q;
     }
     /// Empties the step cache (see `Plans::clear_cache`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn clear_step_cache(&self) {
         if let Some(p) = &self.plans {
             p.clear_cache();
