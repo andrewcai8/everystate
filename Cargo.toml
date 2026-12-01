@@ -26,6 +26,8 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 
 [features]
 sqlite = ["dep:rusqlite"]
+# counts live heap bytes and prints where they go at every level (EVERYSTATE_MEM_STATS=1); measurement only
+memstats = []
 
 [profile.release]
 opt-level = 3

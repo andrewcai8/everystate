@@ -113,6 +113,11 @@ impl Dict {
         sh.by_bytes.insert(a, x);
         x
     }
+    /// About the bytes the encodings take, with their index.
+    #[cfg(feature = "memstats")]
+    fn held_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap().bytes.iter().map(|b| b.len() + 16 + 40).sum::<usize>()).sum()
+    }
     /// The encoding of the value numbered `x`.
     fn bytes(&self, x: u32) -> Arc<[u8]> {
         self.shards[(x % DICT_SHARDS) as usize].lock().unwrap().bytes[(x / DICT_SHARDS) as usize].clone()
@@ -1355,6 +1360,11 @@ pub fn finish(ck: &mut Checker) {
 }
 
 impl Par {
+    /// The bytes of the states it holds, serialized or numbered, and of the numbers' encodings (`Dict`).
+    #[cfg(feature = "memstats")]
+    pub fn bytes(&self) -> usize {
+        self.store.iter().map(|b| b.bytes.capacity() + b.offs.capacity() * 8 + b.nums.as_ref().map_or(0, |n| n.1.capacity() * 4)).sum::<usize>() + self.dict.held_bytes()
+    }
     /// State `i`, which the parallel search found.
     pub fn load(&self, i: usize, nvars: usize) -> StateRef {
         let k = self.store.partition_point(|b| b.base <= i) - 1;
