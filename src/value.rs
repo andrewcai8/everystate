@@ -1680,7 +1680,14 @@ const PRINT_DOMAIN_BOUND: i64 = 1_000_000;
 pub fn tlc_size(s: &SetV) -> R<i64> {
     match &s.k {
         SetK::Enum(e) => Ok(e.len() as i64),
-        SetK::Interval(lo, hi) => Ok(if hi < lo { 0 } else { hi.saturating_sub(*lo).saturating_add(1) }),
+        // TLC's IntervalValue.size(): an interval whose count is past an int fails, whatever asks.
+        SetK::Interval(lo, hi) if hi < lo => Ok(0),
+        SetK::Interval(lo, hi) => match (*hi as i128) - (*lo as i128) + 1 {
+            n if n > TLC_INT_MAX as i128 => Err(eval_fail(format!(
+                "Size of interval value exceeds the maximum representable size (32bits): {lo}..{hi}."
+            ))),
+            n => Ok(n as i64),
+        },
         SetK::Subset(b) => match tlc_size(b)? {
             n if n >= 31 => Err(overflow(s)),
             n => Ok(1 << n),
