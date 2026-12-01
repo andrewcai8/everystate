@@ -1,0 +1,11 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/EmptyFactorFailingFilterInRange.tla
+Semantic processing of module EmptyFactorFailingFilterInRange
+Starting... (T)
+"SKIP"
+Computing initial states...
+Error: Evaluating assumption line 8, col 8 to line 8, col 78 of module EmptyFactorFailingFilterInRange failed.
+Attempted to check equality of the integer 1 with the string "boom"
+Finished in at (T)
+exit 255
