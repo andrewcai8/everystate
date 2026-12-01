@@ -460,13 +460,6 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
-                // TLC's enumerator builds the domain, then the range: a side known to be empty answers without
-                // either built, where building the other side could neither fail nor evaluate the specification
-                match (empty_by_parts(dom), empty_by_parts(rng)) {
-                    (Some(true), _) if quiet(rng) => return Ok(vec![empty_tuple()]),
-                    (Some(false), Some(true)) if quiet(dom) => return Ok(Vec::new()),
-                    _ => {}
-                }
                 self.enum_size("a set of functions")?;
                 let d = dom.elems()?;
                 let r = rng.elems()?;
@@ -497,9 +490,6 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::RecSet(names, sets) => {
-                if empty_factor(sets) {
-                    return Ok(Vec::new());
-                }
                 let total = self.enum_size("a set of records")?;
                 if total == Some(0) {
                     return Ok(vec![]);
@@ -533,9 +523,6 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::Cross(sets) => {
-                if empty_factor(sets) {
-                    return Ok(Vec::new());
-                }
                 let total = self.enum_size("a Cartesian product")?;
                 if total == Some(0) {
                     return Ok(vec![]);
@@ -641,63 +628,6 @@ impl SetV {
             _ => fmt_set(self),
         }
     }
-}
-
-/// Whether `s` is empty, where that is known from how it is written, without enumerating it or evaluating
-/// anything.
-fn empty_by_parts(s: &SetV) -> Option<bool> {
-    if let Some(e) = s.known_elems() {
-        return Some(e.is_empty());
-    }
-    match &s.k {
-        SetK::Interval(lo, hi) => Some(hi < lo),
-        SetK::Subset(_) | SetK::Seq(_) | SetK::Inf(_) | SetK::Any | SetK::KSubset(0, _) => Some(false),
-        // (the empty function, on an empty domain; a function for any domain into a range that is not empty)
-        SetK::FcnSet(d, r) => match (empty_by_parts(d), empty_by_parts(r)) {
-            (Some(true), _) | (_, Some(false)) => Some(false),
-            (Some(false), Some(true)) => Some(true),
-            _ => None,
-        },
-        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
-            let mut known = true;
-            for x in ss {
-                match empty_by_parts(x) {
-                    Some(true) => return Some(true),
-                    Some(false) => {}
-                    None => known = false,
-                }
-            }
-            known.then_some(false)
-        }
-        _ => None,
-    }
-}
-/// Whether enumerating `s` can neither fail nor evaluate the specification, as far as TLC's enumerator of a
-/// product takes from it (the first element): an explicit set, an interval, or SUBSET, a product or a set of
-/// functions of such sets.
-fn quiet(s: &SetV) -> bool {
-    match &s.k {
-        _ if s.known_elems().is_some() => true,
-        SetK::Interval(..) => true,
-        SetK::Subset(b) => quiet(b),
-        SetK::FcnSet(d, r) => quiet(d) && quiet(r),
-        SetK::RecSet(_, ss) | SetK::Cross(ss) => ss.iter().all(|x| quiet(x)),
-        _ => false,
-    }
-}
-/// A product is empty, with none of its factors enumerated, when a factor known to be empty comes before any
-/// factor that is not quiet: TLC's enumerator takes the first element of each factor in turn and stops at one
-/// that has none.
-fn empty_factor(sets: &[Rc<SetV>]) -> bool {
-    for x in sets {
-        if empty_by_parts(x) == Some(true) {
-            return true;
-        }
-        if !quiet(x) {
-            return false;
-        }
-    }
-    false
 }
 
 // ---- kinds, comparison, equality ----
