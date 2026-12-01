@@ -3213,6 +3213,10 @@ impl Plans {
     pub fn caching(&self) -> bool {
         self.cache.is_some()
     }
+    /// The bytes the step cache charges for its entries (0 when it is off).
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |t| t.borrow().used)
+    }
     /// The step cache is on and some unit uses it at the moment (the others were measured as not paying).
     pub fn caching_now(&self) -> bool {
         self.cache.is_some() && self.units.iter().any(|u| !u.off.get())
