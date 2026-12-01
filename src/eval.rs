@@ -1810,12 +1810,13 @@ impl Evaluator {
                 let mut out: Vec<Value> = Vec::new();
                 let e: N = e;
                 self.for_bindings(bounds, ctx, &mut |c| {
-                    // (TLC adds every element it computes, duplicates too, to the set it builds: see
-                    // `SET_BOUND`)
+                    // (TLC adds every element it computes, duplicates too, to the set it builds, after it
+                    // computes it: see `SET_BOUND`)
+                    let v = self.eval(e, c)?;
                     if out.len() == SET_BOUND {
                         return too_many();
                     }
-                    out.push(self.eval(e, c)?);
+                    out.push(v);
                     Ok(false)
                 })?;
                 mk_set(out)
@@ -1993,19 +1994,28 @@ impl Evaluator {
                     }
                     return Ok(Value::Set(Rc::new(SetV::new(SetK::Union(sets)))));
                 }
+                // (UnionValue.union adds an element only if it is not there yet, `if (!result.member(elem))
+                // resElems.addElement(elem);`, so the distinct elements count against `SET_BOUND`)
                 let mut all: Vec<Value> = Vec::new();
                 for x in es {
                     match x {
                         Value::Set(xs) => {
                             all.extend_from_slice(xs.elems()?);
-                            if all.len() > SET_BOUND {
-                                return too_many();
+                            if all.len() > 2 * SET_BOUND {
+                                all = sort_dedup(all)?;
+                                if all.len() > SET_BOUND {
+                                    return too_many();
+                                }
                             }
                         }
                         _ => return self.fail(format!("Attempted to apply UNION to a set containing the non-set value {}", fmt(x)), n),
                     }
                 }
-                mk_set(all)
+                let all = sort_dedup(all)?;
+                if all.len() > SET_BOUND {
+                    return too_many();
+                }
+                Ok(SetV::of(all))
             }
             K::Domain => {
                 let f = self.eval_fn_operand(&a[0], ctx)?;
@@ -2277,7 +2287,17 @@ impl Evaluator {
         if !b.reducible() {
             return Ok(Value::Set(Rc::new(SetV::new(SetK::Cup(a, b)))));
         }
+        // (IntervalValue.cup and SetEnumValue.cup add every element of the left side first, then those of the
+        // right side that are not in it: an interval past `SET_BOUND` fails even beside an empty set)
+        if let SetK::Interval(lo, hi) = a.k {
+            if hi as i128 - lo as i128 + 1 > SET_BOUND as i128 {
+                return too_many();
+            }
+        }
         let (x, y) = (a.elems()?, b.elems()?);
+        if x.len() > SET_BOUND {
+            return too_many();
+        }
         if y.is_empty() {
             return Ok(Value::Set(a.clone()));
         }
@@ -2597,11 +2617,17 @@ impl Evaluator {
     pub fn filter_test(&self, f: &FilterSet, v: &Value) -> R<bool> {
         self.in_state(f, || self.filter_pred(f, v))
     }
-    pub fn filter_elems(&self, f: &FilterSet) -> R<Vec<Value>> {
+    /// The elements of a lazy filter, its predicate tested on its base's elements in turn; with a `limit`, as
+    /// TLC builds it (SetPredValue.toSetEnum): the element kept after the `limit`th fails (see `SET_BOUND`),
+    /// before the predicate is tested on any other.
+    pub fn filter_elems(&self, f: &FilterSet, limit: Option<usize>) -> R<Vec<Value>> {
         self.in_state(f, || {
             let mut out = Vec::new();
             for x in f.s.elems()? {
                 if self.filter_pred(f, x)? {
+                    if limit == Some(out.len()) {
+                        return too_many();
+                    }
                     out.push(x.clone());
                 }
             }

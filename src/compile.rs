@@ -1331,11 +1331,13 @@ impl Comp {
                         return Box::new(move |cx| {
                             let mut out: Vec<Value> = Vec::new();
                             b.each(cx, &mut || {
-                                // (TLC adds every element it computes, duplicates too: see `SET_BOUND`)
+                                // (TLC adds every element it computes, duplicates too, after it computes it: see
+                                // `SET_BOUND`)
+                                let v = e(cx)?;
                                 if out.len() == SET_BOUND {
                                     return too_many();
                                 }
-                                out.push(e(cx)?);
+                                out.push(v);
                                 Ok(false)
                             })?;
                             mk_set(out)
@@ -1348,22 +1350,24 @@ impl Comp {
                 Box::new(move |cx| {
                     let s = as_set(set(cx)?)?;
                     let mut out: Vec<Value> = Vec::new();
-                    // (TLC adds every element it computes, duplicates too: see `SET_BOUND`)
+                    // (TLC adds every element it computes, duplicates too, after it computes it: see `SET_BOUND`)
                     if let SetK::Interval(lo, hi) = &s.k {
                         for i in *lo..=*hi {
+                            cx.f.set(slot, Value::Int(i));
+                            let v = e(cx)?;
                             if out.len() == SET_BOUND {
                                 return too_many();
                             }
-                            cx.f.set(slot, Value::Int(i));
-                            out.push(e(cx)?);
+                            out.push(v);
                         }
                     } else {
                         for x in s.elems()? {
+                            cx.f.set(slot, x.clone());
+                            let v = e(cx)?;
                             if out.len() == SET_BOUND {
                                 return too_many();
                             }
-                            cx.f.set(slot, x.clone());
-                            out.push(e(cx)?);
+                            out.push(v);
                         }
                     }
                     mk_set(out)

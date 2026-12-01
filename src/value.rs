@@ -404,9 +404,60 @@ impl SetV {
         if let Some(c) = self.cache.get() {
             return Ok(c);
         }
-        let v = self.compute()?;
+        let v = self.compute(None)?;
         let _ = self.cache.set(v);
         Ok(self.cache.get().unwrap())
+    }
+
+    /// How many elements join the enumerated set TLC 1.7.4 builds when it enumerates this set into one, its
+    /// elements then in the cache: TLC builds it a `ValueVec` at a time (`toSetEnum` of a set of tuples,
+    /// records or functions, a filter, a lazy union, intersection or difference, or UNION), and
+    /// `ValueVec.ensureCapacity` throws "Attempted to construct a set with too many elements (>1000000)." once
+    /// the vector is full at `SET_BOUND`, so the element after the `limit`th fails here, having evaluated what
+    /// TLC's enumeration evaluates up to it, in its order, and nothing after it. A lazy union counts each side's
+    /// elements in turn and UNION each set's (`SetCupValue` and `UnionValue` add every element their enumerator
+    /// gives, duplicates too), with what is left of `limit`.
+    fn build_count(&self, limit: usize) -> R<usize> {
+        let n = match &self.k {
+            SetK::Enum(e) => e.len(),
+            // (TLC's enumerator of an interval gives its numbers, with nothing to evaluate)
+            SetK::Interval(lo, hi) => usize::try_from((*hi as i128 - *lo as i128 + 1).max(0)).unwrap_or(usize::MAX),
+            SetK::Cup(a, b) => {
+                // SetCupValue.Enumerator: the left side's elements, then the right side's
+                if !(a.enumerable() && b.enumerable()) {
+                    return self.not_enum();
+                }
+                let na = a.build_count(limit)?;
+                let n = na + b.build_count(limit - na)?;
+                self.elems()?;
+                n
+            }
+            SetK::Union(ss) => {
+                // UnionValue.Enumerator: each set's elements in turn
+                if !self.enumerable() {
+                    return self.not_enum();
+                }
+                let mut n = 0;
+                for x in ss {
+                    n += x.build_count(limit - n)?;
+                }
+                self.elems()?;
+                n
+            }
+            _ => match self.cache.get() {
+                Some(c) => c.len(),
+                None => {
+                    let v = self.compute(Some(limit))?;
+                    let n = v.len();
+                    let _ = self.cache.set(v);
+                    n
+                }
+            },
+        };
+        if n > limit {
+            return too_many();
+        }
+        Ok(n)
     }
 
     /// The elements when they are known without computing them (an explicit set, or one enumerated already).
@@ -417,7 +468,14 @@ impl SetV {
         }
     }
 
-    fn compute(&self) -> R<Vec<Value>> {
+    /// The elements, as TLC's enumerator gives them. With a `limit` (`build_count`), as TLC builds them into an
+    /// enumerated set: the element after the `limit`th fails (`too_many`) as soon as it is made, before anything
+    /// TLC evaluates after it, and upstream's bound on an enumeration of 50,000,000 elements gives way to TLC's.
+    fn compute(&self, limit: Option<usize>) -> R<Vec<Value>> {
+        // (`full` before an element is added: TLC's `ValueVec.addElement` throws there)
+        let full = |out: &Vec<Value>| if limit == Some(out.len()) { too_many() } else { Ok(()) };
+        // (no more room than the elements that can join)
+        let room = |total: f64| limit.map_or(total, |l| total.min(l as f64 + 1.0)) as usize;
         match &self.k {
             SetK::Enum(_) => unreachable!(),
             SetK::Interval(lo, hi) => Ok((*lo..=*hi).map(Value::Int).collect()),
@@ -427,8 +485,13 @@ impl SetV {
                 if tlc_size(base)? == 0 {
                     return Ok(vec![Value::Set(empty_set())]);
                 }
-                let b = base.elems()?;
+                // (`set.toSetEnum()`: the base is built as an enumerated set)
+                let b = converted_elems(base)?;
                 let n = b.len();
+                // (2^n subsets, each made with nothing to evaluate)
+                if limit.is_some_and(|l| n >= 63 || 1u64 << n > l as u64) {
+                    return too_many();
+                }
                 if n > 26 {
                     return eval_err(format!("Attempted to enumerate SUBSET of a set with {} elements; this is too large.", n));
                 }
@@ -454,9 +517,10 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
-                // (TLC's SetOfFcnsValue enumerator: the domain first, then, for each of its elements, the range;
-                // on an empty domain the range is only required to be enumerable)
-                let d = dom.elems()?;
+                // (TLC's SetOfFcnsValue enumerator: the domain first, built as an enumerated set
+                // (`domain.toSetEnum()`), then, for each of its elements, the range; on an empty domain the range is
+                // only required to be enumerable)
+                let d = converted_elems(dom)?;
                 if d.is_empty() {
                     range_enumerable(rng)?;
                     return Ok(vec![empty_tuple()]);
@@ -468,14 +532,16 @@ impl SetV {
                 }
                 let total = (r.len() as f64).powi(n as i32);
                 // (upstream's bound on what is built: TLC iterates such a set without building it)
-                if total > 5e7 {
+                if limit.is_none() && total > 5e7 {
                     return eval_err(format!("Attempted to enumerate a set of functions with {} elements; this is too large.", total));
                 }
-                let mut out = Vec::with_capacity(total as usize);
+                let mut out = Vec::with_capacity(room(total));
                 let mut idx = vec![0usize; n];
                 let shape = dom.fcn_shape()?;
                 loop {
-                    out.push(shape.make(idx.iter().map(|&i| r[i].clone()).collect()));
+                    let f = shape.make(idx.iter().map(|&i| r[i].clone()).collect());
+                    full(&out)?;
+                    out.push(f);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -504,17 +570,19 @@ impl SetV {
                 }
                 // (upstream's bound on what is built: TLC iterates such a set without building it)
                 let total: f64 = es.iter().map(|e| e.len() as f64).product();
-                if total > 5e7 {
+                if limit.is_none() && total > 5e7 {
                     return eval_err(format!("Attempted to enumerate a set of records with {} elements; this is too large.", total));
                 }
-                let mut out = Vec::with_capacity(total as usize);
+                let mut out = Vec::with_capacity(room(total));
                 if es.iter().any(|e| e.is_empty()) {
                     return Ok(out);
                 }
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
-                    out.push(Value::Record(Rc::new(RecordV::new(names.clone(), idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect()))));
+                    let r = Value::Record(Rc::new(RecordV::new(names.clone(), idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect())));
+                    full(&out)?;
+                    out.push(r);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -543,17 +611,19 @@ impl SetV {
                 }
                 // (upstream's bound on what is built: TLC iterates such a set without building it)
                 let total: f64 = es.iter().map(|e| e.len() as f64).product();
-                if total > 5e7 {
+                if limit.is_none() && total > 5e7 {
                     return eval_err(format!("Attempted to enumerate a Cartesian product with {} elements; this is too large.", total));
                 }
-                let mut out = Vec::with_capacity(total as usize);
+                let mut out = Vec::with_capacity(room(total));
                 if es.iter().any(|e| e.is_empty()) {
                     return Ok(out);
                 }
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
-                    out.push(Value::Tuple(TupleV::rc(idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect())));
+                    let t = Value::Tuple(TupleV::rc(idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect()));
+                    full(&out)?;
+                    out.push(t);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -593,6 +663,7 @@ impl SetV {
                 let mut out = Vec::new();
                 for e in x.elems()? {
                     if y.contains(e)? {
+                        full(&out)?;
                         out.push(e.clone());
                     }
                 }
@@ -605,6 +676,7 @@ impl SetV {
                 let mut out = Vec::new();
                 for e in a.elems()? {
                     if !b.contains(e)? {
+                        full(&out)?;
                         out.push(e.clone());
                     }
                 }
@@ -624,7 +696,7 @@ impl SetV {
                 if !f.s.enumerable() {
                     return self.not_enum();
                 }
-                let r = ev().filter_elems(f).and_then(sort_dedup);
+                let r = ev().filter_elems(f, limit).and_then(sort_dedup);
                 f.failed.set(f.failed.get() || r.is_err());
                 r
             }
@@ -639,10 +711,11 @@ impl SetV {
         }
         match &self.k {
             SetK::Interval(lo, hi) => Ok(lo <= hi),
-            // the base's count, then its elements unless it has none; the first subset is {}
+            // the base's count, then its elements (built as an enumerated set) unless it has none; the first
+            // subset is {}
             SetK::Subset(b) => {
                 if tlc_size(b)? > 0 {
-                    b.elems()?;
+                    converted_elems(b)?;
                 }
                 Ok(true)
             }
@@ -654,8 +727,9 @@ impl SetV {
                 }
                 Ok(true)
             }
-            // the domain's elements, then the range's first element if the domain has one
-            SetK::FcnSet(d, r) if d.elems()?.is_empty() => range_enumerable(r).map(|_| true),
+            // the domain's elements (built as an enumerated set), then the range's first element if the domain has
+            // one
+            SetK::FcnSet(d, r) if converted_elems(d)?.is_empty() => range_enumerable(r).map(|_| true),
             SetK::FcnSet(_, r) => r.has_first(),
             _ => Ok(!self.elems()?.is_empty()),
         }
@@ -1151,21 +1225,24 @@ pub fn sort_dedup(mut a: Vec<Value>) -> R<Vec<Value>> {
     }
     Ok(out)
 }
-/// The set of `elems`, built as TLC builds an enumerated set: past `SET_BOUND` elements (duplicates
-/// counted) it fails, as TLC does.
+/// The set of `elems` (whoever builds them bounds them as TLC does: see `SET_BOUND`).
 pub fn mk_set(elems: Vec<Value>) -> R<Value> {
-    if elems.len() > SET_BOUND {
-        return too_many();
-    }
     Ok(SetV::of(sort_dedup(elems)?))
 }
 
-/// TLC's bound on a set it builds (TLCGlobals.setBound): TLC 1.7.4 builds an enumerated set an element at
-/// a time (ValueVec, whose ensureCapacity refuses to grow past it), so building one of more elements fails,
-/// wherever it happens: a set comprehension (counting its duplicates), a filter, \cup, \cap, \, UNION of
-/// enumerated sets, and a set of functions, records or tuples (or a lazy union, intersection, difference or
-/// filter) that TLC enumerates to fingerprint or compare it. It never builds SUBSET S or an interval for
-/// that, and it iterates a set without building it (`\E`, CHOOSE, a comprehension's domain).
+/// TLC's bound on a set it builds (TLCGlobals.setBound). TLC 1.7.4 builds an enumerated set a `ValueVec` at a
+/// time, and `ValueVec.addElement` grows it through `ensureCapacity`, which throws once the vector is full at the
+/// bound: `if (elementData.length >= TLCGlobals.setBound) throw new WrongInvocationException("Attempted to
+/// construct a set with too many elements (>" + TLCGlobals.setBound + ").")`. So building a set fails at the
+/// element after the 1,000,000th that joins it, wherever TLC builds one that way, and nowhere else: a set
+/// comprehension (`{e : x \in S}` adds every value, duplicates too), a filter of an explicit set, `\cup`, `\cap`
+/// and `\` of an explicit set, UNION of explicit sets (each element once), and `toSetEnum` of a set of tuples,
+/// records or functions, a filter, a lazy union (each side's elements, duplicates too), intersection or
+/// difference, or UNION (every element of every set), which TLC calls to fingerprint, compare (`equals`,
+/// `compareTo`) or count (`size`) such a set, and on the domain of a set of functions and the base of SUBSET it
+/// enumerates (`converted_elems`). An interval and SUBSET S are built into an array of their size (`new
+/// Value[size()]`, `new ValueVec(this.size())`), which never grows, and an enumeration (`\E`, CHOOSE, a
+/// comprehension's domain) builds nothing.
 pub const SET_BOUND: usize = 1_000_000;
 const TOO_MANY: &str = "Attempted to construct a set with too many elements (>1000000).";
 /// TLC's error past `SET_BOUND`.
@@ -1177,21 +1254,15 @@ pub fn too_many<T>() -> R<T> {
 pub fn is_too_many(msg: &str) -> bool {
     msg.contains(TOO_MANY)
 }
-/// The elements of `s` where TLC turns it into an enumerated set (`toSetEnum`) to fingerprint it or compare
-/// it with another set: a set of functions, records or tuples of more than `SET_BOUND` elements by its count
-/// (taken from its parts before anything is enumerated, past an int too, as TLC meets its bound before any
-/// count overflows) is refused, as is a lazy union, intersection, difference, filter or k-subset that
-/// enumerates to more. SUBSET S, an interval, an infinite set and a set already enumerated are taken as they
-/// are (TLC fingerprints and compares them without building them).
+/// The elements of `s` where TLC turns it into an enumerated set (`toSetEnum`) to fingerprint, compare or count
+/// it: a set of tuples, records or functions, a filter, or a lazy union, intersection, difference or UNION is
+/// built as TLC builds it, failing at the element after `SET_BOUND` (`SetV::build_count`). Any other set is taken
+/// as it is (an explicit set is built already; TLC builds an interval or SUBSET S into an array of its size).
 pub fn converted_elems(s: &SetV) -> R<&[Value]> {
-    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_)) && s.size()? > SET_BOUND as i64 {
-        return too_many();
+    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) | SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_)) {
+        s.build_count(SET_BOUND)?;
     }
-    let e = s.elems()?;
-    if e.len() > SET_BOUND && matches!(s.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_) | SetK::KSubset(..)) {
-        return too_many();
-    }
-    Ok(e)
+    s.elems()
 }
 
 // ---- functions ----
@@ -1709,6 +1780,9 @@ pub fn tlc_size(s: &SetV) -> R<i64> {
             let (d, r) = (tlc_size(d)?, tlc_size(r)?);
             fcn_count(d, r).ok_or_else(|| overflow(s))
         }
+        // (the size() of SetPredValue, SetCupValue, SetCapValue, SetDiffValue and UnionValue builds the set:
+        // `this.convertAndCache(); return this.cupSet.size();`)
+        SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) if s.enumerable() => Ok(converted_elems(s)?.len() as i64),
         _ if s.enumerable() => s.size(),
         _ => Err(not_enumerable(s)),
     }
@@ -1948,11 +2022,12 @@ fn w_written(s: &SetV, o: &mut String, p: Pr) -> R<()> {
             o.push(')');
         }
         _ => {
-            // a union, intersection, difference, UNION or filter: its elements, as TLC prints it, or where TLC
-            // cannot enumerate it, a failure (shown, one holding a filter that failed is not evaluated again)
+            // a union, intersection, difference, UNION or filter: its elements, as TLC prints it (`Value val =
+            // this.toSetEnum(); return val.toString(...)`, built as TLC builds it), or where TLC cannot enumerate or
+            // build it, a failure (shown, one holding a filter that failed is not evaluated again)
             if !(p == Pr::Shown && holds_failed(s)) {
                 if s.enumerable() {
-                    match s.elems() {
+                    match converted_elems(s) {
                         Ok(e) => return w_elems(e, o, p),
                         Err(e) => met(e, p)?,
                     }

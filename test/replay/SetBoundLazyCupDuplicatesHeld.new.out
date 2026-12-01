@@ -1,0 +1,14 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/SetBoundLazyCupDuplicatesHeld.tla
+Semantic processing of module SetBoundLazyCupDuplicatesHeld
+Starting... (T)
+Computing initial states...
+Error: Attempted to construct a set with too many elements (>1000000).
+While working on the initial state:
+x = SUBSET 1..19 \cup SUBSET 1..19
+
+1 states generated, 0 distinct states found, 0 states left on queue.
+The depth of the complete state graph search is 0.
+Finished in at (T)
+exit 255
