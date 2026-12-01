@@ -1,0 +1,7 @@
+---- MODULE Huge_tostring_cross ----
+EXTENDS Naturals, FiniteSets, TLC
+VARIABLES x
+Init == x = 0
+Next == UNCHANGED x
+Inv == ToString((1..1000) \X (1..1001)) # ""
+====

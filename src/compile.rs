@@ -728,6 +728,10 @@ fn set_one(s: &Rc<SetV>, e: &Value, add: bool) -> Option<Value> {
     if found == add {
         return Some(Value::Set(s.clone()));
     }
+    if add && es.len() >= SET_BOUND {
+        // (the union refuses a set past TLC's bound)
+        return None;
+    }
     let mut out = Vec::with_capacity(if add { es.len() + 1 } else { es.len() - 1 });
     out.extend_from_slice(&es[..i]);
     if add {
@@ -1305,6 +1309,10 @@ impl Comp {
                     for x in s.elems()? {
                         cx.f.set(slot, x.clone());
                         if truth(pred(cx)?)? {
+                            // (TLC builds the filtered set an element at a time, see `SET_BOUND`)
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
                             out.push(x.clone());
                         }
                     }
@@ -1323,6 +1331,10 @@ impl Comp {
                         return Box::new(move |cx| {
                             let mut out: Vec<Value> = Vec::new();
                             b.each(cx, &mut || {
+                                // (TLC adds every element it computes, duplicates too: see `SET_BOUND`)
+                                if out.len() == SET_BOUND {
+                                    return too_many();
+                                }
                                 out.push(e(cx)?);
                                 Ok(false)
                             })?;
@@ -1336,13 +1348,20 @@ impl Comp {
                 Box::new(move |cx| {
                     let s = as_set(set(cx)?)?;
                     let mut out: Vec<Value> = Vec::new();
+                    // (TLC adds every element it computes, duplicates too: see `SET_BOUND`)
                     if let SetK::Interval(lo, hi) = &s.k {
                         for i in *lo..=*hi {
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
                             cx.f.set(slot, Value::Int(i));
                             out.push(e(cx)?);
                         }
                     } else {
                         for x in s.elems()? {
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
                             cx.f.set(slot, x.clone());
                             out.push(e(cx)?);
                         }
@@ -1956,6 +1975,9 @@ impl Comp {
                         let mut out = Vec::new();
                         for e in x.elems()? {
                             if !y.contains(e)? {
+                                if out.len() == SET_BOUND {
+                                    return too_many();
+                                }
                                 out.push(e.clone());
                             }
                         }

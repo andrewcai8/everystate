@@ -70,5 +70,289 @@
  "ExceptMvCross": {
   "es": "error",
   "tlc": "ok 1"
+ },
+ "Huge_cross_1000000_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_cross_1000000_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_cross_1001000_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cross_1001000_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cup_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cup_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_domain_1000001_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_domain_1000001_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_enum_1000000_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_enum_1000000_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_enum_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_enum_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcn_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcn_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcnset_20_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_fcnset_20_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_filter_1000000_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_filter_1000000_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_filter_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_filter_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_interval_1000001_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_interval_1000001_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_inv_card_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_inv_card_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_inv_eq_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_recset_1000000_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_recset_1000000_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_recset_1001000_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_recset_1001000_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_set_of_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_set_of_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_subset_19_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_subset_19_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_subset_20_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_subset_20_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_tuple_1000001_init": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_tuple_1000001_step": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_tuple_interval_init": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_tuple_interval_step": {
+  "es": "tlc",
+  "tlc": "ok 2"
+ },
+ "Huge_cap_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_card_cross": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_card_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_card_filter": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_card_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_choose_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_cup_interval_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cup_ints": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cup_ints_in": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_diff_1000000": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_diff_1000001": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_dup_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_dup_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_enum_exact": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_eq_cross": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_eq_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_eq_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_exists_enum": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_exists_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_in_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_tostring_subset20": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_union_state": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_cross_eq_cross": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_cross_in_setofsets": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_exists_cross": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_fcnset_eq_empty": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_interval_eq": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_interval_eq_same": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_map_cross": {
+  "es": "tlc",
+  "tlc": "error"
+ },
+ "Huge_subset_eq_enum": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_subseteq_cross": {
+  "es": "tlc",
+  "tlc": "ok 1"
+ },
+ "Huge_tostring_cross": {
+  "es": "tlc",
+  "tlc": "ok 1"
  }
 }
