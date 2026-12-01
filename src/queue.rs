@@ -142,7 +142,8 @@ impl Queue {
     }
 
     /// `f` with the decoder of serialized values.
-    pub fn with_de<T>(&self, f: impl FnOnce(&mut De) -> T) -> T {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn with_de<T>(&self, f: impl FnOnce(&mut De) -> T) -> T {
         f(&mut self.de.borrow_mut())
     }
     /// A state from its serialized form.
