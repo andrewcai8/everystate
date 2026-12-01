@@ -1413,7 +1413,7 @@ impl OnflyGroup {
     }
     /// State `sid` has been expanded. Returns the pair that ends a counterexample, if there is one now.
     fn step(&mut self, live: &Liveness, ck: &Checker, sid: usize, load: &mut dyn FnMut(&Checker, usize) -> StateRef) -> R<Option<u32>> {
-        let n = ck.states.len();
+        let n = ck.count();
         if self.pend.len() < n {
             self.pend.resize_with(n, Vec::new);
             self.seen.resize(n * self.words, 0);
@@ -1577,7 +1577,7 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
             branches = p.branches;
             checker.onfly = p.onfly(model, &checker);
             prepared = Some(Box::new(p));
-            events.liveness("branches", branches, checker.depth, checker.generated, checker.states.len() as u64);
+            events.liveness("branches", branches, checker.depth, checker.generated, checker.count() as u64);
         }
     }
     if let (LnCheck::Periodic { first }, true) = (lncheck, branches > 0) {
@@ -1592,16 +1592,16 @@ pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Ev
     }
     if result.status == "ok" && branches > 0 {
         if lncheck == LnCheck::Off {
-            events.liveness("off", branches, checker.depth, checker.generated, checker.states.len() as u64);
+            events.liveness("off", branches, checker.depth, checker.generated, checker.count() as u64);
         } else {
-            events.liveness("start", branches, checker.depth, checker.generated, checker.states.len() as u64);
-            match prepared.take().unwrap().check_upto(model, &checker, checker.states.len()) {
+            events.liveness("start", branches, checker.depth, checker.generated, checker.count() as u64);
+            match prepared.take().unwrap().check_upto(model, &checker, checker.count()) {
                 Ok(Some(r)) => result = r,
                 Ok(None) => {}
                 Err(e) => result = checker.error(checker.describe_err(&e, true), None),
             }
             if result.status == "ok" {
-                events.liveness("end", branches, checker.depth, checker.generated, checker.states.len() as u64);
+                events.liveness("end", branches, checker.depth, checker.generated, checker.count() as u64);
             }
         }
     }
@@ -1734,7 +1734,7 @@ impl PreparedLiveness {
     /// over from an earlier call: simulation calls this with a new graph every time.
     pub fn check<'a>(&mut self, model: &'a Model, checker: &Checker<'a>) -> R<Option<CheckResult>> {
         self.kept = Kept::default();
-        let r = self.check_upto(model, checker, checker.states.len());
+        let r = self.check_upto(model, checker, checker.count());
         self.kept = Kept::default();
         r
     }
