@@ -408,7 +408,8 @@ level is merged at its end only, one state at a time, and never by `level_ids` (
 - **Where a new state is kept**: `compute_init` and the loop of `Checker::search` hold it as a row of
   ids in the queue (`idmode`, `hold_row`), in the state store (`ext`), as a value or serialized past the
   budget (`hold`), and the parallel merge serialized or numbered (`hold_queued`, `hold_numbered`);
-  `state_at` reads every form, and the archive takes each when it is released (`Checker::release`).
+  `state_at` reads every form, and the archive takes each when it is released (`Checker::release`),
+  keeping one it cannot serialize as it is (`queue::HELD`).
 - **The statements of the state store** (`store::sql`) are listed in `test/store.test.ts`, which fails
   on any other statement.
 
