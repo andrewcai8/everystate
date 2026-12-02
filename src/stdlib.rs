@@ -952,10 +952,15 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         // SUBSET DOMAIN B}` built first (2^|DOMAIN B| sets). For a bag (every count at least 1) each of these
         // holds fewer elements than the last union, which holds every subbag, so TLC fails exactly when there are
         // more than `SET_BOUND` subbags: counted here, before any is built (the bag is a value, so nothing is
-        // evaluated on the way, in TLC either).
+        // evaluated on the way, in TLC either). RSB is defined on the functions from part of DOMAIN B to 1..Biggest,
+        // the largest count, so a B with a count that is not a positive integer is not in its domain, and TLC fails
+        // applying RSB to it ("In applying the function ... the first argument is: ... which is not in its domain.").
+        if v.iter().any(|x| !matches!(x, Value::Int(c) if *c >= 1)) {
+            return fail(format!("In applying the function RSB of SubBag's definition, the first argument is:\n{}\nwhich is not in its domain.", fmt(&a[0])));
+        }
         let mut n: u64 = 1;
         for x in v.iter() {
-            n = n.saturating_mul(bag_n(x).max(-1).saturating_add(1) as u64);
+            n = n.saturating_mul(bag_n(x).saturating_add(1) as u64);
         }
         if n > SET_BOUND as u64 {
             return too_many();
