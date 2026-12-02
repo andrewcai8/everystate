@@ -1982,9 +1982,13 @@ impl Evaluator {
             K::BigUnion => {
                 let s = self.eval_set(&a[0], ctx)?;
                 let es = self.elems_at(&s, &a[0])?;
-                // TLC keeps UNION lazy (UnionValue) unless every element is an explicit set: membership works
-                // even over non-enumerable sets, and nothing is enumerated until it has to be.
-                if es.iter().any(|x| matches!(x, Value::Set(xs) if !matches!(xs.k, SetK::Enum(_)))) {
+                // TLC keeps UNION lazy (UnionValue) unless the set and every element of it are explicit sets
+                // (UnionValue.union: `boolean canCombine = (val instanceof SetEnumValue);`, then `canCombine =
+                // (canCombine && (elems.elementAt(i) instanceof SetEnumValue));` for each element, else `return
+                // new UnionValue(val, val.getCostModel());`): membership works even over non-enumerable sets,
+                // nothing is enumerated until it has to be, and building it adds every element of every set,
+                // duplicates too (UnionValue.toSetEnum), so UNION (SUBSET (1..18)) is past `SET_BOUND`.
+                if !matches!(s.k, SetK::Enum(_)) || es.iter().any(|x| matches!(x, Value::Set(xs) if !matches!(xs.k, SetK::Enum(_)))) {
                     let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(es.len());
                     for x in es {
                         match x {
