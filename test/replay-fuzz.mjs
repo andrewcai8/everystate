@@ -785,7 +785,7 @@ const BOUND_SETS = [
   ['((1..1000000) \\cup {1})', false], ['((1..1000001) \\cup {})', true], ['({} \\cup (1..1000001))', false],
   ['((SUBSET (1..20)) \\ {{}})', true], ['((SUBSET (1..20)) \\ (SUBSET (1..19)))', false], ['((SUBSET (1..20)) \\cap (SUBSET (2..20)))', false],
   ['UNION {SUBSET (1..19), SUBSET (2..20)}', true], ['UNION {SUBSET (1..19), SUBSET (1..19)}', false],
-  ['UNION {1..600000, 600001..1000001}', true], ['UNION {{i \\in 1..1000 : i # k} : k \\in 1..1001}', false],
+  ['UNION {1..600000, 600001..1000001}', true], ['UNION {{i \\in 1..1002 : i # k} : k \\in 1..1002}', false],
   ['{i % 2 : i \\in 1..1000001}', true], ['{i % 2 : i \\in 1..1000000}', false],
   ['[{s \\in SUBSET (1..20) : TRUE} -> {1}]', true], ['SUBSET {s \\in SUBSET (1..20) : TRUE}', true],
 ];
@@ -837,16 +837,18 @@ function specLazyEq(r, name) {
 }
 // A step that adds elements to a set of 999,999 or 1,000,000, the step cache warm from small sets first
 // (`boundCache`): TLC 1.7.4's union fails at the 1,000,001st element, and a change the step cache records must fail
-// where building the set does, with the cache off, as it is and given to every unit, at one worker and three.
+// where building the set does, with the cache off, as it is and given to every unit, at one worker and three. An
+// initial state that equals the large set's successor (an interval holds 1,000,001 numbers unbounded) makes that
+// successor seen already, so a cache hit that tells its fingerprint from the change need never build it.
 function specBoundCache(r, name) {
-  const n = r.pick([999999, 1000000]);
-  const big = r.pick([`{i \\in 1..${n} : TRUE}`, `1..${n}`, `{i \\in 1..${n} : TRUE} \\cup {}`]);
-  const small = r.pick([0, 3, 200]);
-  const add = r.pick([`{${n + 1}}`, `{${n + 1}, ${n + 2}}`, `{1}`, `{${n + 1}, 1}`]);
-  const step = r.pick([`x \\cup ${add}`, `(x \\cup ${add}) \\ {${n + 1}}`, `(x \\cup ${add}) \\ ${add}`, `x \\cup ${add} \\cup {0}`]);
-  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals', 'VARIABLES x, y', 'Init ==',
-    ...(small ? [`  \\/ (\\E k \\in 1..${small} : x = {k} /\\ y = 1)`] : []),
-    `  \\/ (x = ${big} /\\ y = 1)`, ...(r.chance(0.5) ? [`  \\/ (x = 1..${n + 1} /\\ y = 0)`] : []),
+  const n = r.pick([999999, 1000000, 1000000]);
+  const big = r.pick([`{i \\in 1..${n} : TRUE}`, `{i \\in 1..${n} : TRUE} \\cup {}`]);
+  const small = 200;
+  // [step, a set its successor from the large set equals]
+  const [step, seen] = r.pick([[`x \\cup {${n + 1}}`, `1..${n + 1}`], [`(x \\cup {${n + 1}}) \\ {${n + 1}}`, big],
+    [`(x \\cup {${n + 1}, ${n + 2}}) \\ {${n + 2}}`, `1..${n + 1}`], [`x \\cup {1}`, big], [`x \\cup {${n + 1}, 1}`, `1..${n + 1}`]]);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals', 'VARIABLES x, y', 'Init ==', `  \\/ (\\E k \\in 1..${small} : x = {k} /\\ y = 1)`,
+    `  \\/ (x = ${big} /\\ y = 1)`, ...(r.chance(0.8) ? [`  \\/ (x = ${seen} /\\ y = 0)`] : []),
     'Next ==', `  \\/ (y = 1 /\\ x' = ${step} /\\ y' = 0)`, '  \\/ (y = 0 /\\ UNCHANGED <<x, y>>)', '===='];
   return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\n', flags: [], tlcVerdict: true, cacheOracle: true, limit: 4000000 };
 }
