@@ -545,7 +545,7 @@ impl SetV {
                     range_enumerable(rng)?;
                     return Ok(vec![empty_tuple()]);
                 }
-                let r = rng.elems()?;
+                let r = part(rng, limit)?;
                 let n = d.len();
                 if r.is_empty() {
                     return Ok(vec![]);
@@ -586,7 +586,7 @@ impl SetV {
                 }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
-                    es.push(s.elems()?);
+                    es.push(part(s, limit)?);
                 }
                 // (upstream's bound on what is built: TLC iterates such a set without building it)
                 let total: f64 = es.iter().map(|e| e.len() as f64).product();
@@ -627,7 +627,7 @@ impl SetV {
                 }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
-                    es.push(s.elems()?);
+                    es.push(part(s, limit)?);
                 }
                 // (upstream's bound on what is built: TLC iterates such a set without building it)
                 let total: f64 = es.iter().map(|e| e.len() as f64).product();
@@ -767,6 +767,20 @@ impl SetV {
             _ => fmt_set(self),
         }
     }
+}
+
+/// The elements of a factor of a set of tuples or records, or of the range of a set of functions, as `compute`
+/// builds the set: with a `limit` (TLC building it into an enumerated set), bounded too. TLC's enumerator walks
+/// each factor (`this.enums[i] = ((Enumerable)sets[i]).elements()`) and the range (`((Enumerable)range).elements()`)
+/// without building it, giving every element it gives, and every factor has an element by then (`has_first`;
+/// a set of functions with an empty domain has returned), so the set holds at least as many elements as any
+/// factor, or the range: one past `limit` fails (`build_count`) before it is built whole, as TLC fails
+/// building the set. Without a limit (an enumeration, which TLC does without building), as it was.
+fn part(s: &SetV, limit: Option<usize>) -> R<&[Value]> {
+    if let Some(l) = limit {
+        s.build_count(l)?;
+    }
+    s.elems()
 }
 
 /// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, only that TLC holds
