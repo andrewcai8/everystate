@@ -696,7 +696,7 @@ impl SetV {
                     return self.not_enum();
                 }
                 let mut out = Vec::new();
-                for e in a.elems()? {
+                for e in walked(a, limit)?.iter() {
                     if !b.contains(e)? {
                         full(&out)?;
                         out.push(e.clone());
@@ -2066,6 +2066,16 @@ fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
 /// A set TLC prints as its elements, of which its count is `n` (for SUBSET S, the count of S). What needs no
 /// enumeration is printed without one: an empty set, SUBSET of one, the functions on an empty domain.
 fn w_counted(s: &SetV, n: i64, o: &mut String, p: Pr) -> R<()> {
+    // (TLC prints such a set from `this.toSetEnum()`, whose enumerator of [D -> R] first builds the domain,
+    // `domain.toSetEnum()`, whatever the range: a domain it builds a ValueVec at a time fails past `SET_BOUND` there,
+    // even with no functions. One it builds into an array of its size, SUBSET S or an interval, has no bound, and
+    // printing [SUBSET (1..25) -> {}] runs TLC out of memory where this build prints {} without building it.)
+    if let SetK::FcnSet(d, _) = &s.k {
+        if let Err(e) = if bounded(d) { converted_elems(d).map(|_| ()) } else { Ok(()) } {
+            met(e, p)?;
+            return w_written(s, o, p);
+        }
+    }
     match &s.k {
         SetK::Subset(_) if n == 0 => {
             o.push_str("{{}}");
