@@ -1046,11 +1046,13 @@ function tlc(dir, name, flags, seconds) {
   const cfg = fs.readFileSync(path.join(dir, `${name}.cfg`), 'utf8');
   fs.writeFileSync(path.join(dir, `${name}.tlc.cfg`), cfg.replace(/^ALIAS .*\n/m, ''));
   return new Promise(resolve => {
-    const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.tlc.cfg`, `${name}.tla`], { cwd: dir });
+    // (in a process group of its own, killed whole at the timeout: `sh -c` (dash) runs the command as its child, and a
+    // java left running holds the output open, so the run would never end)
+    const p = spawn('sh', ['-c', `${TLC} "$@"`, 'tlc', ...flags, '-config', `${name}.tlc.cfg`, `${name}.tla`], { cwd: dir, detached: true });
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { out += d; });
-    const t = setTimeout(() => p.kill('SIGKILL'), seconds ? seconds * 1000 : 4 * TIMEOUT);
+    const t = setTimeout(() => { try { process.kill(-p.pid, 'SIGKILL'); } catch { p.kill('SIGKILL'); } }, seconds ? seconds * 1000 : 4 * TIMEOUT);
     p.on('close', () => { clearTimeout(t); resolve(out); });
   });
 }
