@@ -26,11 +26,13 @@ const own = (name, ext) => { const f = path.join(cases, `${name}.${ext}`); retur
 
 function run(cmd, argv, cwd, env = {}, seconds = 120) {
   return new Promise(resolve => {
-    const p = spawn(cmd, argv, { cwd, env: { ...process.env, ...env } });
+    // (in a process group of its own, killed whole at the timeout: `sh -c` (dash) runs TLC's command as its child, and
+    // a java left running holds the output open, so the run would never end)
+    const p = spawn(cmd, argv, { cwd, env: { ...process.env, ...env }, detached: true });
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { out += d; });
-    const t = setTimeout(() => p.kill('SIGKILL'), seconds * 1000);
+    const t = setTimeout(() => { try { process.kill(-p.pid, 'SIGKILL'); } catch { p.kill('SIGKILL'); } }, seconds * 1000);
     p.on('close', (code, sig) => { clearTimeout(t); resolve({ out, code: code ?? sig }); });
   });
 }
