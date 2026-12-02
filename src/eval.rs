@@ -1990,6 +1990,15 @@ impl Evaluator {
                 // nothing is enumerated until it has to be, and building it adds every element of every set,
                 // duplicates too (UnionValue.toSetEnum), so UNION (SUBSET (1..18)) is past `SET_BOUND`.
                 if !matches!(s.k, SetK::Enum(_)) || es.iter().any(|x| matches!(x, Value::Set(xs) if !matches!(xs.k, SetK::Enum(_)))) {
+                    // (the sets as UnionValue's enumerator meets them: a lazy union's shared elements twice, each
+                    // added again when it is built, `enumerated`)
+                    let raw;
+                    let es = if matches!(s.k, SetK::Cup(..) | SetK::Union(_)) {
+                        raw = self.at_node(crate::value::enumerated(&s), &a[0])?;
+                        &raw[..]
+                    } else {
+                        es
+                    };
                     let mut sets: Vec<Rc<SetV>> = Vec::with_capacity(es.len());
                     for x in es {
                         match x {

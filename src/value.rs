@@ -1337,6 +1337,34 @@ pub fn unconverted<T>(f: impl FnOnce() -> T) -> T {
     UNCONVERTED.with(|c| c.set(was));
     r
 }
+/// The elements TLC's enumerator of `s` gives (`elements()`), duplicates too: a lazy union or UNION TLC has not
+/// converted gives each side's or set's elements in turn (SetCupValue.Enumerator, UnionValue.Enumerator: `this.enum1`
+/// then `this.enum2`, each set's `elements()` in turn), so a set two sides share comes twice; any other set its
+/// elements. UNION of such a set enumerates it so (UnionValue.Enumerator: `this.Enum = ((Enumerable)set).elements()`),
+/// and adds every element of each set it meets, again for a set it meets again.
+pub fn enumerated(s: &SetV) -> R<Vec<Value>> {
+    match &s.k {
+        SetK::Cup(a, b) if !s.converted.get() => {
+            if !(a.enumerable() && b.enumerable()) {
+                return s.not_enum();
+            }
+            let mut v = enumerated(a)?;
+            v.extend(enumerated(b)?);
+            Ok(v)
+        }
+        SetK::Union(ss) if !s.converted.get() => {
+            if !s.enumerable() {
+                return s.not_enum();
+            }
+            let mut v = Vec::new();
+            for x in ss {
+                v.extend(enumerated(x)?);
+            }
+            Ok(v)
+        }
+        _ => Ok(s.elems()?.to_vec()),
+    }
+}
 
 // ---- functions ----
 /// The canonical shape of a function with a given (sorted, duplicate-free) domain.
