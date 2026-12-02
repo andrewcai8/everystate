@@ -47,6 +47,16 @@
 //   cache's oracle). 0.4.1 has neither the bound nor TLC's equality of two such sets, so in these every mode must give
 //   TLC's verdict, counts and printed lines (`tlcVerdict`), with TLC run on every specification (--tlc), where 0.4.1
 //   times out too; a mode that differs from TLC as the prior build (--prior) does is counted apart.
+// - (upstream 3, fix 2) where TLC holds a set lazily and builds it with its duplicates: UNION of SUBSET, of a filter
+//   or of a lazy \cup, held, counted, compared, quantified over or tested for membership (`unionLazy`); SubBag near
+//   and past 1,000,000 subbags (`bagRange`) and Range and ToSet near and past 1,000,000 values (`rangeToSet`, drawn
+//   only when named: TLC takes about half an hour on each), which TLC evaluates as comprehensions; a lazy \cup or
+//   UNION with duplicates counted, compared, quantified over or held in a state, then inside a larger one
+//   (`cachedLazy`: TLC gives the distinct elements of one it has converted, all of them of one it has not); a set of
+//   tuples, records or functions whose factor or range holds up to 100,000,000 tuples, built by a step
+//   (`hugeFactor`). All held to TLC's verdict. Every specification held to TLC's verdict that answers in some mode
+//   where TLC fails is also counted on its own (`ANSWERS-WHERE-TLC-FAILS`), the one wrong verdict for a runner that
+//   sends every error to TLC.
 // The whole output (verdict, counts, every trace state and action, what PrintT printed, the files the
 // specification wrote, exit status), apart from times and the worker count, must be the one 0.4.1 prints
 // with one worker, in every mode of test/replay.mjs: one worker, every state spilled (-frontier-mb 0), 3
@@ -64,7 +74,8 @@
 //   --print writes the specification of seed --seed (an index of 0) and stops.
 //   --families draws only from the families named (views, levelDef, stepCache, lazyOps, effects, disagree,
 //   prefetch, printEmpty, printError, settleView, memberKind, emptyFactor, levelView, deltaRemoval, printFailed,
-//   setBound, lazyEq, boundCache; comma-separated).
+//   setBound, lazyEq, boundCache, unionLazy, bagRange, cachedLazy, hugeFactor, rangeToSet; comma-separated; rangeToSet
+//   only when named).
 //   --prior <binary>[,<binary>...] counts apart a difference not explained by the rules below whose output in every
 //   mode that differs is one of those binaries' too (the builds before a round of fixes, tried in turn): neither made
 //   nor fixed by the round. A binary that predates -frontier-mb runs those modes without it.
@@ -853,11 +864,93 @@ function specBoundCache(r, name) {
   return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\n', flags: [], tlcVerdict: true, cacheOracle: true, limit: 4000000 };
 }
 
+// ---- upstream 3, fix 2 ----
+// Where TLC 1.7.4 holds a set lazily and builds it with its duplicates, held to TLC's verdict in every mode
+// (`tlcVerdict`). The sets, each [text, sides and sizes]:
+// - UNION of a set that is not an explicit set, or one of whose elements is not (`unionLazy`): UnionValue.union
+//   combines only `val instanceof SetEnumValue` whose elements are all SetEnumValues, else it keeps a UnionValue
+//   whose toSetEnum adds every element of every set, duplicates too. SUBSET (1..16)'s subsets hold 524,288
+//   elements, SUBSET (1..17)'s 1,114,112, with 16 and 17 distinct.
+const UNION_SETS = ['UNION (SUBSET (1..16))', 'UNION (SUBSET (1..17))', 'UNION {s \\in SUBSET (1..17) : TRUE}', 'UNION {s \\in SUBSET (1..17) : 1 \\in s}',
+  'UNION ((SUBSET (1..16)) \\cup {{}})', 'UNION ((SUBSET (1..17)) \\cup {{}})', 'UNION ((SUBSET (1..16)) \\cup (SUBSET (2..17)))',
+  'UNION {SUBSET (1..19), {{}}}', 'UNION {{s} : s \\in SUBSET (1..19)}', 'UNION {{i \\in 1..1002 : i # k} : k \\in 1..1002}',
+  'UNION ((SUBSET (1..17)) \\ {{}})', 'UNION {s \\in SUBSET (1..17) : PrintT(<<"U", Cardinality(s)>>) /\\ Cardinality(s) = 17}'];
+function specUnionLazy(r, name) {
+  const S = r.pick(UNION_SETS);
+  const use = r.pick(['held', 'held', 'count', 'eq', 'exists', 'member', 'inSet']);
+  const test = { count: `Cardinality(${S}) > 0`, eq: `(${S}) = {}`, exists: `\\E e \\in ${S} : e = 1`, member: `17 \\in ${S}`, inSet: `{${S}} = {{}}` }[use];
+  const at = r.pick(['init', 'step', 'inv']);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, TLC', 'VARIABLES x, y'];
+  if (use === 'held') L.push(`Init == x = 0 /\\ y = ${at === 'init' ? S : '0'}`, `Next == \\/ x = 0 /\\ x' = 1 /\\ y' = ${at === 'init' ? 'y' : S}`, "        \\/ x = 1 /\\ UNCHANGED <<x, y>>", 'Inv == TRUE');
+  else L.push(`Init == x = 0 /\\ y = ${at === 'init' ? `(IF ${test} THEN 3 ELSE 4)` : '0'}`, `Next == \\/ x = 0 /\\ x' = 1 /\\ y' = ${at === 'step' ? `(IF ${test} THEN 3 ELSE 4)` : 'y'}`,
+    "        \\/ x = 1 /\\ UNCHANGED <<x, y>>", `Inv == y # 3${at === 'inv' ? ` /\\ (x = 0 \\/ ~(${test}))` : ''}`);
+  L.push('====');
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], tlcVerdict: true, printed: true, limit: 4000000 };
+}
+// - Operators this build has built in that TLC evaluates as TLA+ comprehensions, adding each value, duplicates too:
+//   Bags!SubBag (Bags.tla, which TLC does not override), near and past 1,000,000 subbags (`bagRange`), and
+//   Functions!Range and SequencesExt!ToSet (`{f[x] : x \in DOMAIN f}`, no Java override in CommunityModules) of a
+//   function of 999,999 to 1,000,001 values (`rangeToSet`). TLC 1.7.4 takes about half an hour on one of those (its
+//   time grows as the square of the values: 1.8 s for 20,000, 4.3 s for 40,000, 11.9 s for 80,000), so that family is
+//   drawn only when --families names it, and TLC gets 50 minutes on each of its specifications.
+function specBagRange(r, name) {
+  const [m1, m2] = r.pick([[999, 999], [999, 1000], [1000, 1000], [1, 999999], [1, 499999], [1, 500000], [99, 9999], [99, 10000]]);
+  return bagSpec(r, name, `SubBag([a |-> ${m1}, b |-> ${m2}])`, '');
+}
+function specRangeToSet(r, name) {
+  const n = r.pick([999999, 1000000, 1000001]);
+  const e = r.pick(['1', 'i', 'i % 2']);
+  // (the function a definition, which TLC evaluates once: written in place as the operator's argument, TLC evaluates
+  // it again wherever the operator's body names it, and held in a state it would print it in each behaviour)
+  return { ...bagSpec(r, name, r.pick(['Range(F)', 'ToSet(F)']), `F == [i \\in 1..${n} |-> ${e}]`), tlcSeconds: 3000 };
+}
+function bagSpec(r, name, S, def) {
+  const test = r.pick([null, `Cardinality(${S}) > 0`, `(${S}) = {}`, `\\E e \\in ${S} : FALSE`]);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets, Bags, Functions, SequencesExt', 'VARIABLES x, y', ...(def ? [def] : []),
+    'Init == x = 0 /\\ y = 0', `Next == \\/ x = 0 /\\ x' = 1 /\\ y' = ${test ? `(IF ${test} THEN 3 ELSE 4)` : S}`,
+    '        \\/ x # 0 /\\ UNCHANGED <<x, y>>', `Inv == ${test ? 'y # 3' : 'TRUE'}`, '===='];
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], tlcVerdict: true, printed: true, limit: 4000000 };
+}
+// - A lazy \cup or UNION with duplicates (600,000 tuples or numbers, 300,000 distinct) reused inside a larger one
+//   (`cachedLazy`): TLC converts it and keeps what it built (`convertAndCache`) when it counts it, fingerprints a state
+//   holding it or compares it on the left, after which its enumerator gives the 300,000 distinct elements (`return
+//   this.cupSet.elements()`); an enumeration (\E) converts nothing. The larger set adds 500,000 more: 800,000 built
+//   from a converted one, 1,100,000 otherwise. Also the set compared with itself (no identity shortcut in TLC).
+function specCachedLazy(r, name) {
+  const S = r.pick(['((1..300) \\X (1..1000)) \\cup ((1..300) \\X (1..1000))', 'UNION {1..300000, 2..300001}', 'UNION {(1..300) \\X (1..1000), (1..300) \\X (1..1000)}',
+    '((1..300) \\X (1..1000)) \\cup ((1..299) \\X (1..1000))']);
+  const T = /UNION \{1\.\./.test(S) ? '500000..1000000' : '((1..500) \\X (1..1000))';
+  const big = r.pick([`(S \\cup ${T})`, `UNION {S, ${T}}`, `(${T} \\cup S)`, `(S \\cup S)`]);
+  const first = r.pick(['Cardinality(S) > 0', '\\E e \\in S : TRUE', 'S = S', 'S # {}', '{S, S} # {}', 'TRUE']);
+  const where = r.pick(['let', 'state', 'state']);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets', 'VARIABLES x, y'];
+  if (where === 'let') L.push('Init == x = 0 /\\ y = 0', "Next == x' = x /\\ y' = y", `Inv == LET S == ${S} IN (${first}) /\\ Cardinality(${big}) > 0`);
+  else L.push(`Init == x = ${S} /\\ y = 0`, `Next == \\/ y = 0 /\\ (LET S == x IN (${first}) /\\ x' = ${big}) /\\ y' = 1`, '        \\/ y = 1 /\\ UNCHANGED <<x, y>>', 'Inv == TRUE');
+  L.push('====');
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], tlcVerdict: true, printed: true, limit: 4000000 };
+}
+// - A product, record set or set of functions whose factor or range is itself a product of up to 100,000,000 tuples,
+//   built by a step (`hugeFactor`): TLC's enumerator walks the factor without building it and fails at the
+//   1,000,001st element of the outer set, so this build must fail there too, in 3 GB of address space.
+function specHugeFactor(r, name) {
+  const [a, b] = r.pick([[999, 1001], [1000, 1000], [1000, 1001], [1000, 49999], [10000, 10000]]);
+  const F = `((1..${a}) \\X (1..${b}))`;
+  const S = r.pick([`${F} \\X {1}`, `{1} \\X ${F}`, `[p : ${F}]`, `[q : {1}, p : ${F}]`, `[{1} -> ${F}]`, `${F} \\X (2..1)`, `(2..1) \\X ${F}`, `[{} -> ${F}]`]);
+  const use = r.pick(['held', 'count', 'exists']);
+  const L = [`---- MODULE ${name} ----`, 'EXTENDS Naturals, FiniteSets', 'VARIABLES x, y', 'Init == x = 0 /\\ y = 0',
+    `Next == \\/ x = 0 /\\ x' = 1 /\\ y' = ${use === 'held' ? S : use === 'count' ? `Cardinality(${S})` : `(IF \\E e \\in ${S} : TRUE THEN 3 ELSE 4)`}`,
+    '        \\/ x = 1 /\\ UNCHANGED <<x, y>>', 'Inv == TRUE', '===='];
+  return { tla: L.join('\n') + '\n', cfg: 'INIT Init\nNEXT Next\nINVARIANT Inv\n', flags: [], tlcVerdict: true, printed: true, limit: 3000000 };
+}
+
 const FAMILIES = { views: [4, specViews], levelDef: [2, specLevelDef], stepCache: [2, specStepCache], lazyOps: [2, specLazyOps], effects: [2, specEffects],
   disagree: [2, specDisagree], prefetch: [2, specPrefetch], printEmpty: [2, specPrintEmpty], printError: [2, specPrintError], settleView: [2, specSettleView],
   memberKind: [2, specMemberKind], emptyFactor: [2, specEmptyFactor], levelView: [2, specLevelView], deltaRemoval: [2, specDeltaRemoval],
-  printFailed: [2, specPrintFailed], setBound: [2, specSetBound], lazyEq: [2, specLazyEq], boundCache: [2, specBoundCache] };
-const DRAW = Object.entries(FAMILIES).filter(([n]) => !opt('--families') || opt('--families').split(',').includes(n)).flatMap(([, [w, f]]) => Array(w).fill(f));
+  printFailed: [2, specPrintFailed], setBound: [2, specSetBound], lazyEq: [2, specLazyEq], boundCache: [2, specBoundCache],
+  unionLazy: [2, specUnionLazy], bagRange: [2, specBagRange], cachedLazy: [2, specCachedLazy], hugeFactor: [2, specHugeFactor],
+  rangeToSet: [0, specRangeToSet] };
+// (a family of weight 0 is drawn only where --families names it)
+const DRAW = Object.entries(FAMILIES).filter(([n, [w]]) => opt('--families') ? opt('--families').split(',').includes(n) : w > 0).flatMap(([, [w, f]]) => Array(Math.max(w, 1)).fill(f));
 function spec(r, name) {
   return DRAW[r.int(DRAW.length)](r, name);
 }
@@ -899,7 +992,7 @@ if (!BASE) throw new Error('--base <everystate 0.4.1> is required');
 const keep = opt('--keep', '');
 const root = keep || fs.mkdtempSync(path.join(os.tmpdir(), 'replay-fuzz-'));
 fs.mkdirSync(root, { recursive: true });
-const tally = { tlcPrior: 0, tlcPriorPrints: 0, tlcOnly: 0, same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0, printing: 0, precedence: 0, levelFilter: 0, once: 0, refuses: 0, prior: 0 }, outcomes = {}, diffs = [];
+const tally = { answers: 0, tlcPrior: 0, tlcPriorPrints: 0, tlcOnly: 0, same: 0, diff: 0, timeout: 0, unstable: 0, workers: 0, workersAs: 0, workersPrints: 0, workersOwn: 0, workersLevel: 0, workersStep: 0, effects: 0, tlc: 0, tlcView: 0, tlcError: 0, unionOrder: 0, printing: 0, precedence: 0, levelFilter: 0, once: 0, refuses: 0, prior: 0 }, outcomes = {}, diffs = [];
 // Why an output cannot be a run's: a line twice or out of order, or a verdict after another.
 export function incoherent(out) {
   const lines = out.split('\n'), why = [];
@@ -949,7 +1042,7 @@ const reportPart = out => out.slice(reportAt(out));
 const printed = out => { const lines = out.split('\n'), end = lines.findIndex(l => /^(Error: |Model checking completed)/.test(l));
   return lines.slice(0, end < 0 ? lines.length : end).filter(l => /^(<<|"|\{|\[|\(|-?\d|TRUE|FALSE)/.test(l) && !/^\d+ states generated|^\(Use the -nowarning/.test(l))
     .join('\n').replaceAll('<< >>', '<<>>'); }; // (TLC prints the empty function as << >>, everystate as the empty tuple)
-function tlc(dir, name, flags) {
+function tlc(dir, name, flags, seconds) {
   const cfg = fs.readFileSync(path.join(dir, `${name}.cfg`), 'utf8');
   fs.writeFileSync(path.join(dir, `${name}.tlc.cfg`), cfg.replace(/^ALIAS .*\n/m, ''));
   return new Promise(resolve => {
@@ -957,7 +1050,7 @@ function tlc(dir, name, flags) {
     let out = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { out += d; });
-    const t = setTimeout(() => p.kill('SIGKILL'), 4 * TIMEOUT);
+    const t = setTimeout(() => p.kill('SIGKILL'), seconds ? seconds * 1000 : 4 * TIMEOUT);
     p.on('close', () => { clearTimeout(t); resolve(out); });
   });
 }
@@ -1017,7 +1110,7 @@ async function one(i) {
     if (!keep) fs.rmSync(dir, { recursive: true, force: true });
   };
   let tlcRun;
-  const tlcOnce = () => (tlcRun ??= tlc(dir, name, s.flags));
+  const tlcOnce = () => (tlcRun ??= tlc(dir, name, s.flags, s.tlcSeconds));
   // Where 0.4.1 has neither TLC's bound on a set nor TLC's equality of two sets of a kind (`tlcVerdict`), every mode
   // must have TLC's kind of verdict, TLC's counts (for an error, only its kind) and, with `printed`, what TLC printed.
   // A mode that differs is counted apart when the prior build (--prior) differs from TLC the same way there: a
@@ -1030,6 +1123,13 @@ async function one(i) {
       if (want.timedOut) return done('timeout', 'TIMED-OUT-UNDER-0.4.1-AND-TLC');
     } else {
       const off = outs.filter(([, out]) => !asTlc(out));
+      // the one wrong verdict for the Minds runner, which sends every error to TLC: an answer where TLC fails, counted
+      // whatever else explains it (a prior build that answers too)
+      const answers = kind(t) === 'error' ? off.filter(([, out]) => kind(out) !== 'error' && !/^Error: (Parsing|Semantic)/m.test(out)) : [];
+      if (answers.length) {
+        tally.answers++;
+        console.log(`ANSWERS-WHERE-TLC-FAILS ${dir} with ${answers.map(o => o[0]).join(', ')} (this: ${kind(answers[0][1])})`);
+      }
       if (off.length) {
         fs.writeFileSync(path.join(dir, 'tlc.out'), t);
         for (const [label, out] of off) fs.writeFileSync(path.join(dir, `${label.replaceAll(/[^a-z0-9]+/gi, '_')}.out`), out);
@@ -1222,7 +1322,7 @@ async function one(i) {
 }
 let next = 0;
 await Promise.all(Array.from({ length: JOBS }, async () => { while (next < N) await one(FROM + next++); }));
-console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command, wrote a file or printed a line and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across a lazy set and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it, ${tally.printing} the same in every mode as 0.4.1 but for printed values (a lazy set printed as TLC prints it), ${tally.precedence} the same in every mode with the precedence conflict SANY 1.7.4 reports (a specification TLC cannot run, read with its commands and file writes as constants), ${tally.levelFilter} the same in every mode with a set filter that reads the level, with TLC's kind of verdict or 0.4.1's verdict and counts, ${tally.once} the same in every mode as 0.4.1 but for printed values, each effect of a failed filter once, ${tally.refuses} the same in every mode with an error where TLC answers (a refusal: the runner falls back to TLC), ${tally.prior} not explained by these rules and the prior build's own output (--prior ${PRIOR || 'not given'}), ${tally.tlcOnly} held to TLC's verdict where 0.4.1 timed out and with it in every mode, ${tally.tlcPrior} held to TLC's verdict and differing from it as a prior build does, ${tally.tlcPriorPrints} held to TLC's verdict, with its verdict and counts and what a prior build prints`);
+console.log(`replay-fuzz: ${N} specifications from seed ${SEED}${FROM ? ` and index ${FROM}` : ''} (bin ${BIN}, base ${BASE}): ${tally.same} identical in all ${MODES.length} modes, ${tally.diff} different, ${tally.timeout} timed out under 0.4.1, ${tally.unstable} not the same twice under 0.4.1, ${tally.effects} where, with no archive, the search ran a command, wrote a file or printed a line and a behaviour of dropped states is not printed (0.4.1's verdict, counts and files, each effect once), ${tally.workers} passing and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersAs} violating and different only with workers and there as 0.4.1 with 3 workers, ${tally.workersPrints} violating and different only with workers in what the search printed, as 0.4.1 with 3 workers, before one worker's report, ${tally.workersOwn} different only with workers where one worker finds another result, so the search's verdict and counts are printed without the behaviour, as 0.4.1 with 3 workers finds them, ${tally.workersLevel} different only with workers where a definition holds a set filter that reads the level, ${tally.workersStep} different only with workers where each thread's step cache decides what the search finds (z' = y across a lazy set and its elements), printed by the rule, ${tally.tlc} the same in every mode with TLC's verdict and counts where 0.4.1 differs, ${tally.tlcView} the same in every mode with an error where TLC fails, at another step (a VIEW, an explicit set's difference, a failing initial state), ${tally.tlcError} the same in every mode with an error where TLC fails, comparing other values first, ${tally.unionOrder} the same in every mode with 0.4.1's error at the same step but for the order of a union with one explicit side, as TLC builds it, ${tally.printing} the same in every mode as 0.4.1 but for printed values (a lazy set printed as TLC prints it), ${tally.precedence} the same in every mode with the precedence conflict SANY 1.7.4 reports (a specification TLC cannot run, read with its commands and file writes as constants), ${tally.levelFilter} the same in every mode with a set filter that reads the level, with TLC's kind of verdict or 0.4.1's verdict and counts, ${tally.once} the same in every mode as 0.4.1 but for printed values, each effect of a failed filter once, ${tally.refuses} the same in every mode with an error where TLC answers (a refusal: the runner falls back to TLC), ${tally.prior} not explained by these rules and the prior build's own output (--prior ${PRIOR || 'not given'}), ${tally.tlcOnly} held to TLC's verdict where 0.4.1 timed out and with it in every mode, ${tally.tlcPrior} held to TLC's verdict and differing from it as a prior build does, ${tally.tlcPriorPrints} held to TLC's verdict, with its verdict and counts and what a prior build prints; ${tally.answers} held to TLC's verdict that answer in some mode where TLC fails (whatever else explains them)`);
 console.log(`0.4.1 outcomes: ${JSON.stringify(outcomes)}`);
 if (!keep && !tally.diff) fs.rmSync(root, { recursive: true, force: true });
 process.exit(tally.diff ? 1 : 0);
