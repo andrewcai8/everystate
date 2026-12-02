@@ -464,9 +464,11 @@ impl SetV {
                 self.elems()?;
                 n
             }
+            // (an intersection or difference walking an unconverted union is built again: its cache, from an
+            // enumeration, holds each element once, where TLC's enumerator gives a shared one twice, `walked`)
             _ => match self.cache.get() {
-                Some(c) => c.len(),
-                None => {
+                Some(c) if !walks_duplicates(self) => c.len(),
+                _ => {
                     let v = self.compute(Some(limit))?;
                     let n = v.len();
                     let _ = self.cache.set(v);
@@ -681,7 +683,7 @@ impl SetV {
                     return self.not_enum();
                 };
                 let mut out = Vec::new();
-                for e in x.elems()? {
+                for e in walked(x, limit)?.iter() {
                     if y.contains(e)? {
                         full(&out)?;
                         out.push(e.clone());
@@ -781,6 +783,25 @@ fn part(s: &SetV, limit: Option<usize>) -> R<&[Value]> {
         s.build_count(l)?;
     }
     s.elems()
+}
+
+/// The elements an intersection or difference walks on its enumerated side (`compute`): building it (a `limit`, TLC's
+/// toSetEnum), as that side's enumerator gives them, duplicates too (SetCapValue's and SetDiffValue's enumerators walk
+/// `((Enumerable)set1).elements()`, and an unconverted lazy union gives a shared element twice, `enumerated`), so each
+/// kept one is added each time, as TLC adds it; enumerating it (no limit), its elements.
+fn walks_duplicates(s: &SetV) -> bool {
+    let unconverted = |x: &SetV| matches!(x.k, SetK::Cup(..) | SetK::Union(_)) && !x.converted.get();
+    match &s.k {
+        SetK::Cap(a, b) => unconverted(if a.enumerable() { a } else { b }),
+        SetK::Diff(a, _) => unconverted(a),
+        _ => false,
+    }
+}
+fn walked(s: &SetV, limit: Option<usize>) -> R<std::borrow::Cow<'_, [Value]>> {
+    Ok(match (&s.k, limit) {
+        (SetK::Cup(..) | SetK::Union(_), Some(_)) if !s.converted.get() => std::borrow::Cow::Owned(enumerated(s)?),
+        _ => std::borrow::Cow::Borrowed(s.elems()?),
+    })
 }
 
 /// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, only that TLC holds
@@ -1665,7 +1686,7 @@ pub fn word_ahead(v: &Value) -> Option<u64> {
                 // (a lazy set's elements cached by an enumeration are not what TLC builds to fingerprint it:
                 // a union or UNION it has not converted is built with its duplicates, and any of these past
                 // `SET_BOUND` fails, which `value_word` reports in its turn)
-                if !matches!(s.k, SetK::Enum(_)) && (bounded(s) && e.len() > SET_BOUND || matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !s.converted.get()) {
+                if !matches!(s.k, SetK::Enum(_)) && (bounded(s) && e.len() > SET_BOUND || matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !s.converted.get() || walks_duplicates(s)) {
                     return None;
                 }
                 let mut w = set_tag(e.len());
