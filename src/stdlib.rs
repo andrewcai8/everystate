@@ -948,21 +948,27 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         // by TLC"): RSB[B] adds the elements of DOMAIN B one at a time, `Combine(x, BagSet) == BagSet \cup
         // {[y \in (DOMAIN f) \cup {x} |-> IF y = x THEN i ELSE f[y]] : f \in BagSet, i \in 1..B[x]}`, and builds
         // the comprehension and the union a `ValueVec` at a time (OPCODE_soa's `vals.addElement(val)`,
-        // SetEnumValue.cup's `cupElems.addElement(elem)`), with RSB's domain `UNION {[S -> 1..Biggest] : S \in
-        // SUBSET DOMAIN B}` built first (2^|DOMAIN B| sets). For a bag (every count at least 1) each of these
-        // holds fewer elements than the last union, which holds every subbag, so TLC fails exactly when there are
-        // more than `SET_BOUND` subbags: counted here, before any is built (the bag is a value, so nothing is
-        // evaluated on the way, in TLC either). RSB is defined on the functions from part of DOMAIN B to 1..Biggest,
-        // the largest count, so a B with a count that is not a positive integer is not in its domain, and TLC fails
+        // SetEnumValue.cup's `cupElems.addElement(elem)`). For a bag (every count at least 1) each of these holds
+        // fewer elements than the last union, which holds every subbag: more than `SET_BOUND` subbags fail. RSB's
+        // domain is `UNION {[S -> 1..Biggest] : S \in SUBSET DOMAIN B}`, Biggest the largest count, which TLC keeps
+        // lazy (UnionValue) but enumerates to test B's membership, and the set of sets it enumerates is first
+        // normalized, comparing (`compareTo`: `this.convertAndCache()`, and `toSetEnum()` of the other) and so
+        // building each [S -> 1..Biggest]: [DOMAIN B -> 1..Biggest], of Biggest^|DOMAIN B| functions, fails past
+        // `SET_BOUND` too, however few the subbags (SubBag([a |-> 1, b |-> 1001]), 2,004 of them, fails in TLC
+        // 1.7.4; [a |-> 1, b |-> 1000] answers). Both are counted here, before anything is built (the bag is a value,
+        // so nothing is evaluated on the way, in TLC either). RSB is defined on the functions from part of DOMAIN B
+        // to 1..Biggest, so a B with a count that is not a positive integer is not in its domain, and TLC fails
         // applying RSB to it ("In applying the function ... the first argument is: ... which is not in its domain.").
         if v.iter().any(|x| !matches!(x, Value::Int(c) if *c >= 1)) {
             return fail(format!("In applying the function RSB of SubBag's definition, the first argument is:\n{}\nwhich is not in its domain.", fmt(&a[0])));
         }
-        let mut n: u64 = 1;
+        let (mut n, mut fcns): (u64, u64) = (1, 1);
+        let biggest = v.iter().map(bag_n).max().unwrap_or(0) as u64;
         for x in v.iter() {
             n = n.saturating_mul(bag_n(x).saturating_add(1) as u64);
+            fcns = fcns.saturating_mul(biggest);
         }
-        if n > SET_BOUND as u64 {
+        if n > SET_BOUND as u64 || fcns > SET_BOUND as u64 {
             return too_many();
         }
         let mut out: Vec<Value> = vec![];
