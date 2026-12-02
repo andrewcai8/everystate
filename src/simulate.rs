@@ -408,11 +408,14 @@ impl<'a, 'o> Sim<'a, 'o> {
         let mut ids: Vec<u32> = Vec::with_capacity(tr.len());
         for t in &tr {
             let mut h = Hasher::new();
-            let hashed: R<()> = t.state.with(|vals| {
-                for v in &vals[..n] {
-                    h.value(v)?;
-                }
-                Ok(())
+            // (an index of the behaviour's states: no state TLC fingerprints)
+            let hashed: R<()> = crate::value::unconverted(|| {
+                t.state.with(|vals| {
+                    for v in &vals[..n] {
+                        h.value(v)?;
+                    }
+                    Ok(())
+                })
             });
             if let Err(e) = hashed {
                 let msg = self.ck.describe_err(&e, true);

@@ -796,11 +796,14 @@ struct Advance {
 
 fn state_hash(s: &StateRef, n: usize) -> R<u64> {
     let mut h = Hasher::new();
-    s.with(|vals| -> R<()> {
-        for v in &vals[..n] {
-            h.value(v)?;
-        }
-        Ok(())
+    // (not a fingerprint of TLC's)
+    crate::value::unconverted(|| {
+        s.with(|vals| -> R<()> {
+            for v in &vals[..n] {
+                h.value(v)?;
+            }
+            Ok(())
+        })
     })?;
     Ok(h.finish())
 }

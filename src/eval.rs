@@ -323,8 +323,9 @@ impl LazyFcn {
         // The memo is what makes recursive function definitions (fib[n]) linear; a function that is not
         // recursive is evaluated at each application, as in TLC.
         let key = if self.is_rec() {
+            // (TLC applies the function to the argument without fingerprinting it)
             let mut h = Hasher::new();
-            if h.value(arg).is_ok() { Some(h.finish()) } else { None }
+            if crate::value::unconverted(|| h.value(arg)).is_ok() { Some(h.finish()) } else { None }
         } else {
             None
         };

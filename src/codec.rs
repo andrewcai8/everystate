@@ -34,6 +34,11 @@ pub(crate) const T_CUP: u8 = 18;
 pub(crate) const T_CAP: u8 = 19;
 pub(crate) const T_DIFF: u8 = 20;
 pub(crate) const T_UNION: u8 = 21;
+/// A lazy union or UNION that TLC has converted (`SetV::is_converted`), as T_CUP and T_UNION: read back
+/// converted, as TLC writes the set it built (SetCupValue.write: `cupSet.write(vos)`), whose distinct elements
+/// a larger set built from it then gives.
+pub(crate) const T_CUP_CONVERTED: u8 = 22;
+pub(crate) const T_UNION_CONVERTED: u8 = 23;
 
 #[inline]
 pub(crate) fn put_u(out: &mut Vec<u8>, mut x: u64) {
@@ -184,7 +189,7 @@ pub(crate) fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
             ser_set(b, out)
         }
         SetK::Cup(a, b) => {
-            out.push(T_CUP);
+            out.push(if s.is_converted() { T_CUP_CONVERTED } else { T_CUP });
             ser_set(a, out) && ser_set(b, out)
         }
         SetK::Cap(a, b) => {
@@ -196,7 +201,7 @@ pub(crate) fn ser_set(s: &SetV, out: &mut Vec<u8>) -> bool {
             ser_set(a, out) && ser_set(b, out)
         }
         SetK::Union(ss) => {
-            out.push(T_UNION);
+            out.push(if s.is_converted() { T_UNION_CONVERTED } else { T_UNION });
             put_u(out, ss.len() as u64);
             all(ss, out)
         }
@@ -447,21 +452,24 @@ impl De {
                 let k = get_i(b, pos);
                 SetK::KSubset(k, self.set(b, pos))
             }
-            T_CUP | T_CAP | T_DIFF => {
+            T_CUP | T_CAP | T_DIFF | T_CUP_CONVERTED => {
                 let x = self.set(b, pos);
                 let y = self.set(b, pos);
                 match tag {
-                    T_CUP => SetK::Cup(x, y),
+                    T_CUP | T_CUP_CONVERTED => SetK::Cup(x, y),
                     T_CAP => SetK::Cap(x, y),
                     _ => SetK::Diff(x, y),
                 }
             }
-            T_UNION => {
+            T_UNION | T_UNION_CONVERTED => {
                 let n = get_u(b, pos) as usize;
                 SetK::Union(self.sets(b, pos, n))
             }
             t => panic!("corrupt serialized state (tag {})", t),
         };
+        if tag == T_CUP_CONVERTED || tag == T_UNION_CONVERTED {
+            return Rc::new(SetV::new(k).converted_from_codec());
+        }
         Rc::new(SetV::new(k))
     }
     /// A state from its encoding `b`, sharing with `prev`, whose encoding is `pb`, every variable encoded

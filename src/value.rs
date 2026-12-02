@@ -118,6 +118,13 @@ pub struct SetV {
     shape: OnceCell<FcnShape>,
     h: Cell<u64>,
     pub canon: Cell<u64>,
+    /// A lazy union or UNION that TLC has converted and cached (`convertAndCache`, which its fingerPrint,
+    /// size and permute call), so that enumerating it gives its distinct elements: SetCupValue.elements()
+    /// is `if (this.cupSet == null || this.cupSet == SetEnumValue.DummyEnum) return new Enumerator(); return
+    /// this.cupSet.elements();`, and UnionValue.elements() the same with `realSet`. The cache alone does not
+    /// say so: this build also caches a set it enumerates, where TLC's enumerator gives every element of
+    /// each side, duplicates too (`mark_converted`).
+    converted: Cell<bool>,
 }
 
 thread_local! {
@@ -133,7 +140,16 @@ pub fn empty_set() -> Rc<SetV> {
 
 impl SetV {
     pub fn new(k: SetK) -> SetV {
-        SetV { k, cache: OnceCell::new(), shape: OnceCell::new(), h: Cell::new(0), canon: Cell::new(0) }
+        SetV { k, cache: OnceCell::new(), shape: OnceCell::new(), h: Cell::new(0), canon: Cell::new(0), converted: Cell::new(false) }
+    }
+    /// Whether TLC has converted this lazy union or UNION (`converted`).
+    pub fn is_converted(&self) -> bool {
+        self.converted.get()
+    }
+    /// A lazy union or UNION read back (`codec`) as converted, as it was when it was written.
+    pub fn converted_from_codec(self) -> SetV {
+        self.converted.set(matches!(self.k, SetK::Cup(..) | SetK::Union(_)));
+        self
     }
     pub fn of(elems: Vec<Value>) -> Value {
         Value::Set(Rc::new(SetV::new(SetK::Enum(elems))))
@@ -416,12 +432,16 @@ impl SetV {
     /// the vector is full at `SET_BOUND`, so the element after the `limit`th fails here, having evaluated what
     /// TLC's enumeration evaluates up to it, in its order, and nothing after it. A lazy union counts each side's
     /// elements in turn and UNION each set's (`SetCupValue` and `UnionValue` add every element their enumerator
-    /// gives, duplicates too), with what is left of `limit`.
+    /// gives, duplicates too), with what is left of `limit`; one TLC has converted gives its distinct elements
+    /// (`converted`).
     fn build_count(&self, limit: usize) -> R<usize> {
         let n = match &self.k {
             SetK::Enum(e) => e.len(),
             // (TLC's enumerator of an interval gives its numbers, with nothing to evaluate)
             SetK::Interval(lo, hi) => usize::try_from((*hi as i128 - *lo as i128 + 1).max(0)).unwrap_or(usize::MAX),
+            // (`cupSet.elements()`, `realSet.elements()`: read back from a state with nothing to evaluate, as
+            // only sets with no filter in them are written)
+            SetK::Cup(..) | SetK::Union(_) if self.converted.get() => self.elems()?.len(),
             SetK::Cup(a, b) => {
                 // SetCupValue.Enumerator: the left side's elements, then the right side's
                 if !(a.enumerable() && b.enumerable()) {
@@ -1259,10 +1279,40 @@ pub fn is_too_many(msg: &str) -> bool {
 /// built as TLC builds it, failing at the element after `SET_BOUND` (`SetV::build_count`). Any other set is taken
 /// as it is (an explicit set is built already; TLC builds an interval or SUBSET S into an array of its size).
 pub fn converted_elems(s: &SetV) -> R<&[Value]> {
-    if matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) | SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_)) {
+    if bounded(s) {
         s.build_count(SET_BOUND)?;
     }
     s.elems()
+}
+/// Whether TLC builds the set a `ValueVec` at a time to convert it, so that `SET_BOUND` applies.
+fn bounded(s: &SetV) -> bool {
+    matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) | SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_))
+}
+
+thread_local! {
+    /// Set while values are hashed where TLC does not fingerprint them (`unconverted`).
+    static UNCONVERTED: Cell<bool> = const { Cell::new(false) };
+}
+/// `converted_elems` where TLC converts the set and keeps what it built (`convertAndCache`): to fingerprint it
+/// (`value_word`) or count it (`tlc_size`). A lazy union or UNION is then converted (`SetV::converted`).
+/// TLC's other conversions keep nothing (`toSetEnum()`: the domain of a set of functions, the base of SUBSET,
+/// a print), and neither do its comparisons here, where only the left side is kept (SetCupValue.equals:
+/// `this.convertAndCache(); return this.cupSet.equals(obj);`, which converts `obj` with `toSetEnum()`): a set
+/// taken as unconverted is counted with its duplicates, which fails where TLC may not, never the other way.
+fn convert_and_cache(s: &SetV) -> R<&[Value]> {
+    let e = converted_elems(s)?;
+    if matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !UNCONVERTED.with(|c| c.get()) {
+        s.converted.set(true);
+    }
+    Ok(e)
+}
+/// `f`, hashing values where TLC does not fingerprint them (a recursive function's memo, the index a simulation
+/// keeps of its states): a lazy union or UNION it hashes is not taken as converted.
+pub fn unconverted<T>(f: impl FnOnce() -> T) -> T {
+    let was = UNCONVERTED.with(|c| c.replace(true));
+    let r = f();
+    UNCONVERTED.with(|c| c.set(was));
+    r
 }
 
 // ---- functions ----
@@ -1630,7 +1680,9 @@ impl Hasher {
                             w = w.wrapping_add(elem_term(int_word(i)));
                         }
                     } else {
-                        let e = converted_elems(s)?;
+                        // (SetCupValue.fingerPrint and the like: `this.convertAndCache(); return
+                        // this.cupSet.fingerPrint(fp);`)
+                        let e = convert_and_cache(s)?;
                         w = set_tag(e.len());
                         for x in e {
                             w = w.wrapping_add(elem_term(value_word(x)?));
@@ -1782,7 +1834,7 @@ pub fn tlc_size(s: &SetV) -> R<i64> {
         }
         // (the size() of SetPredValue, SetCupValue, SetCapValue, SetDiffValue and UnionValue builds the set:
         // `this.convertAndCache(); return this.cupSet.size();`)
-        SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) if s.enumerable() => Ok(converted_elems(s)?.len() as i64),
+        SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) if s.enumerable() => Ok(convert_and_cache(s)?.len() as i64),
         _ if s.enumerable() => s.size(),
         _ => Err(not_enumerable(s)),
     }
