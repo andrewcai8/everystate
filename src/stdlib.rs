@@ -255,6 +255,16 @@ fn random_set_of_subsets(ev: &Evaluator, picks: i64, p: f64, x: &SetV) -> R<Valu
     }
     mk_set(out)
 }
+/// `{f[x] : x \in DOMAIN f}` for the values `vals` of f, as TLC evaluates Functions!Range and SequencesExt!ToSet
+/// (`Range(f) == { f[x] : x \in DOMAIN f }`, `ToSet(s) == { s[i] : i \in DOMAIN s }`: CommunityModules overrides
+/// neither in Java): OPCODE_soa adds every value it computes, duplicates too (`vals.addElement(val)`), so more than
+/// `SET_BOUND` values fail, whatever their number once duplicates go.
+fn values_set(vals: &[Value]) -> R<Value> {
+    if vals.len() > SET_BOUND {
+        return too_many();
+    }
+    mk_set(vals.to_vec())
+}
 fn too_many_picks(picks: i64, n: i64, op: &str) -> R<()> {
     let bits = 64 - (picks.max(0) as u64).leading_zeros() as i64;
     if bits > n && (n >= 62 || picks > (1i64 << n)) {
@@ -934,6 +944,22 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op("SubBag", 1, |_, a| {
         let (d, v) = bag_pairs(&a[0], "SubBag")?;
+        // TLC evaluates SubBag's definition in Bags.tla ("All these definitions other than SubBag are overridden
+        // by TLC"): RSB[B] adds the elements of DOMAIN B one at a time, `Combine(x, BagSet) == BagSet \cup
+        // {[y \in (DOMAIN f) \cup {x} |-> IF y = x THEN i ELSE f[y]] : f \in BagSet, i \in 1..B[x]}`, and builds
+        // the comprehension and the union a `ValueVec` at a time (OPCODE_soa's `vals.addElement(val)`,
+        // SetEnumValue.cup's `cupElems.addElement(elem)`), with RSB's domain `UNION {[S -> 1..Biggest] : S \in
+        // SUBSET DOMAIN B}` built first (2^|DOMAIN B| sets). For a bag (every count at least 1) each of these
+        // holds fewer elements than the last union, which holds every subbag, so TLC fails exactly when there are
+        // more than `SET_BOUND` subbags: counted here, before any is built (the bag is a value, so nothing is
+        // evaluated on the way, in TLC either).
+        let mut n: u64 = 1;
+        for x in v.iter() {
+            n = n.saturating_mul(bag_n(x).max(-1).saturating_add(1) as u64);
+        }
+        if n > SET_BOUND as u64 {
+            return too_many();
+        }
         let mut out: Vec<Value> = vec![];
         let mut cur: Vec<(Value, i64)> = vec![];
         fn rec(d: &[Value], v: &[Value], i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
@@ -1488,7 +1514,7 @@ fn overrides() -> Vec<Ov> {
         rec(b, 0, k as usize, &mut idx, &mut out);
         Ok(SetV::of(out)) // same-size subsets enumerated lexicographically are in normalized order
     }));
-    v.push(("Functions", "Range", 0, false, |ev, a| mk_set(fcn_values(&unlazy(ev, &a[0])?)?.to_vec())));
+    v.push(("Functions", "Range", 0, false, |ev, a| values_set(fcn_values(&unlazy(ev, &a[0])?)?)));
     v.push(("Functions", "IsInjective", 0, true, |ev, a| {
         let vals: Vec<Value>;
         let mut done = None;
@@ -1613,7 +1639,7 @@ fn overrides() -> Vec<Ov> {
         }
         Ok(acc)
     }));
-    v.push(("SequencesExt", "ToSet", 0, false, |ev, a| mk_set(fcn_values(&unlazy(ev, &a[0])?)?.to_vec())));
+    v.push(("SequencesExt", "ToSet", 0, false, |ev, a| values_set(fcn_values(&unlazy(ev, &a[0])?)?)));
     v.push(("SequencesExt", "Reverse", 0, false, |_, a| Ok(tuple_of(seq(&a[0], "Reverse", 0)?.iter().rev().cloned().collect()))));
     v.push(("SequencesExt", "Cons", 0, false, |_, a| {
         let s = seq(&a[1], "Cons", 1)?;
