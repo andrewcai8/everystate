@@ -878,7 +878,7 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
                 let (u, o) = if matches!(x.k, SetK::Inf(_)) { (x, y) } else { (y, x) };
                 return eval_err(format!("Attempted to compare overridden value {} with non-overridden value:\n{}", fmt_set(u), fmt_set(o)));
             }
-            if Rc::ptr_eq(x, y) {
+            if Rc::ptr_eq(x, y) && same_answers(x) {
                 return Ok(Ordering::Equal);
             }
             // TLC (KSubsetValue.compareTo): k-subsets of the same infinite base are ordered by k
@@ -1096,8 +1096,17 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
     }
 }
 
+/// Whether TLC compares a set with itself without building or enumerating it (an explicit set, an interval, Nat
+/// and the like, Seq(S), Any), so that the same value here can answer at once; the other kinds it compares as it
+/// compares any two of their kind (`SetOfRcdsValue.equals`, `SetCupValue.compareTo`: `this.convertAndCache()`),
+/// with no test of identity, so that `LET S == [a : Nat] IN S = S` fails, as do a union past `SET_BOUND` compared
+/// with itself and `{S, S}` of a product past it.
+fn same_answers(s: &SetV) -> bool {
+    matches!(s.k, SetK::Enum(_) | SetK::Interval(..) | SetK::Inf(_) | SetK::Seq(_) | SetK::Any)
+}
+
 pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
-    if Rc::ptr_eq(a, b) {
+    if Rc::ptr_eq(a, b) && same_answers(a) {
         return Ok(true);
     }
     if let (SetK::Interval(l1, h1), SetK::Interval(l2, h2)) = (&a.k, &b.k) {
