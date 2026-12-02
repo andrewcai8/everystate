@@ -1611,6 +1611,12 @@ pub fn word_ahead(v: &Value) -> Option<u64> {
             SetK::Interval(..) => value_word(v).ok(),
             _ => {
                 let e = s.known_elems()?;
+                // (a lazy set's elements cached by an enumeration are not what TLC builds to fingerprint it:
+                // a union or UNION it has not converted is built with its duplicates, and any of these past
+                // `SET_BOUND` fails, which `value_word` reports in its turn)
+                if !matches!(s.k, SetK::Enum(_)) && (bounded(s) && e.len() > SET_BOUND || matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !s.converted.get()) {
+                    return None;
+                }
                 let mut w = set_tag(e.len());
                 for x in e {
                     w = w.wrapping_add(elem_term(word_ahead(x)?));
