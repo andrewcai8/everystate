@@ -1,8 +1,8 @@
 ---- MODULE SetBoundRangeDuplicates ----
 \* Range of a function of 1,000,001 values, all 1: Functions!Range(f) == {f[x] : x \in DOMAIN f}, which TLC 1.7.4
 \* builds by adding every value, duplicates too (OPCODE_soa's `vals.addElement(val)`; CommunityModules has no Java
-\* override of Range), so it fails at the 1,000,001st, after about half an hour (its time grows as the square of the
-\* values). c3a504a answered. (The function is a definition, which TLC evaluates once and no behaviour prints.)
+\* override of Range), so it fails at the 1,000,001st. c3a504a answered. (The function is a definition, which TLC
+\* evaluates once and no behaviour prints; applied in a step rather than an invariant, TLC takes about half an hour.)
 EXTENDS Naturals, Functions
 VARIABLE x
 F == [i \in 1..1000001 |-> 1]

@@ -50,7 +50,7 @@
 // - (upstream 3, fix 2) where TLC holds a set lazily and builds it with its duplicates: UNION of SUBSET, of a filter
 //   or of a lazy \cup, held, counted, compared, quantified over or tested for membership (`unionLazy`); SubBag near
 //   and past 1,000,000 subbags (`bagRange`) and Range and ToSet near and past 1,000,000 values (`rangeToSet`, drawn
-//   only when named: TLC takes about half an hour on each), which TLC evaluates as comprehensions; a lazy \cup or
+//   only when named: TLC takes about half an hour on each, applied in a step), which TLC evaluates as comprehensions; a lazy \cup or
 //   UNION with duplicates counted, compared, quantified over or held in a state, then inside a larger one
 //   (`cachedLazy`: TLC gives the distinct elements of one it has converted, all of them of one it has not); a set of
 //   tuples, records or functions whose factor or range holds up to 100,000,000 tuples, built by a step
@@ -890,9 +890,9 @@ function specUnionLazy(r, name) {
 // - Operators this build has built in that TLC evaluates as TLA+ comprehensions, adding each value, duplicates too:
 //   Bags!SubBag (Bags.tla, which TLC does not override), near and past 1,000,000 subbags (`bagRange`), and
 //   Functions!Range and SequencesExt!ToSet (`{f[x] : x \in DOMAIN f}`, no Java override in CommunityModules) of a
-//   function of 999,999 to 1,000,001 values (`rangeToSet`). TLC 1.7.4 takes about half an hour on one of those (its
-//   time grows as the square of the values: 1.8 s for 20,000, 4.3 s for 40,000, 11.9 s for 80,000), so that family is
-//   drawn only when --families names it, and TLC gets 50 minutes on each of its specifications.
+//   function of 999,999 to 1,000,001 values (`rangeToSet`). TLC 1.7.4 takes 29 to 34 minutes on one of those, where the
+//   operator is applied in a step (in an invariant it takes seconds), so that family is drawn only when --families
+//   names it, and TLC gets 50 minutes on each of its specifications.
 function specBagRange(r, name) {
   const [m1, m2] = r.pick([[999, 999], [999, 1000], [1000, 1000], [1, 999999], [1, 499999], [1, 500000], [99, 9999], [99, 10000]]);
   return bagSpec(r, name, `SubBag([a |-> ${m1}, b |-> ${m2}])`, '');
