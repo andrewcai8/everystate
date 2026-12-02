@@ -1100,19 +1100,92 @@ specifications (Init, a step, an invariant):
 | a set of functions, records or tuples past it held in a state, or compared with another set (`=`, `\in` a set of sets) | two products with the same factors compared; `\E`, `\subseteq` over one past it |
 | a function holding such a set | a function with a domain of 1,000,001 |
 
-everystate answered on all 36 such probes; it now fails at the same places (`value::SET_BOUND`, `converted_elems`),
-a set of functions, records or tuples from its count before any of it is enumerated, and reports a successor's
-failure without the behaviour, as TLC does (an initial state's with the state). 73 of the 75 as TLC; the other 2 a
-union of two comprehensions TLC 1.7.4 does not finish within 90 s, whose result holds 1,000,001 elements. 71 are
-cells of the whole-models grid; replay cases HugeProductState and HugeComprehensionStep (as TLC by
-test/replay-tlc.mjs). On the final binary the first 73 give the same verdicts. Twelve more
-probe counts past an int and parts that cannot be counted: [1..40 -> BOOLEAN], (1..100000) \X (1..100000) and
-[a : SUBSET (1..40)] held, compared or in a set of sets fail as too many elements in TLC 1.7.4, as here (after
-aae5313's count, the bound reads `SetV::size()`, which saturates); Cardinality([1..30 -> BOOLEAN]) answers in
-both; a product or set of functions with Nat in it fails in both, in each one's words. `\E f \in [1..40 ->
-BOOLEAN] : TRUE` answers in TLC, which iterates without building, and fails here, in 0.4.1, upstream and f5cd252
-(upstream's 50,000,000-element bound, or memory): a follow-up. Seven of the twelve are whole-model cells
-(Huge_fcn40_*, Huge_cross_1e10_state, Huge_rec_subset40_*, Huge_card_fcn30).
+everystate answered on all 36 such probes. As built first (d08c6f5, 29ce74a), it counted a set of functions,
+records or tuples ahead of building it, which PR #3's review blocked: the count sized a range before its domain,
+multiplied past an empty factor, and enumerated filters and Nat TLC never reaches (see the next section).
+
+The bound now applies where TLC meets it and nowhere ahead, as each element joins the set being built
+(`SetV::build_count`, with `value::SET_BOUND`'s comment quoting `ValueVec.ensureCapacity`): a comprehension
+(each value, duplicates too, after it is computed), a filter, `\cup`, `\cap` and `\` of an explicit set, UNION of
+explicit sets (each element once, as `UnionValue.union`'s `if (!result.member(elem)) resElems.addElement(elem)`),
+`\cup` of an interval past the bound whatever the other side (IntervalValue.cup adds the interval first), and
+TLC's `toSetEnum` of a set of tuples, records or functions, a filter, or a lazy `\cup`, `\cap`, `\` or UNION: the
+first three element by element as made, a filter by its kept elements before its predicate meets another, the
+lazy unions side after side with their duplicates (SetCupValue and UnionValue add every element their
+enumerator gives). TLC converts a set that way to fingerprint, compare (`equals`, `compareTo`) or count it
+(`size()`, so Cardinality of a filter or lazy union), on the domain of a set of functions it enumerates
+(`domain.toSetEnum()`), on the base of SUBSET (`set.toSetEnum()`), and to print a lazy set (printed as written
+where that fails); `converted_elems` is each of those. The enumeration is e176b1f's, in TLC's order, unchanged:
+an empty factor or domain still ends it. A set past the bound where TLC computes a state or its successors is
+reported without the behaviour, as TLC reports the exception; where TLC checks an invariant or an action
+property it prints the behaviour (`Checker::check_error`).
+
+### PR #3's review: the set bound where TLC checks it (fix round 1)
+
+PR #3's review blocked the count ahead (`converted_elems` reading `SetV::size()`), the equality fast path, UNION
+and mk_set counting duplicates, and the step cache's `delta_word`, which added a 1,000,001st element without the
+bound on a cache hit (B1, B3, B4). Fixes, each a commit with replay cases built from the review's repros:
+
+- 9e8f3c1: `set_eq` follows TLC's SetOfTuplesValue, SetOfRcdsValue and SetOfFcnsValue.equals before anything
+  else: emptiness first (`has_first`, each factor's first element in turn), then the parts in order, neither set
+  built (E1 to E8). Followed exactly, [{} -> {1}] = [{} -> {2}] and [{1} -> {}] = [{2} -> {}] are FALSE (TLC's
+  SetOfFcnsValue.equals compares domains then ranges with no test of emptiness), [a : Nat] = [a : Nat] fails
+  (TLC's emptiness test enumerates Nat) and ({} \X Nat) = ({} \X Nat) is TRUE, each as TLC 1.7.4 (0.4.1,
+  e176b1f and ba2df21 had the other answer). 14 cases (SetEq*).
+- 7de06da: the bound at construction above, the count ahead gone. 29 cases (SetBound*), including the A, L3,
+  L16, RS9, U1, U2 and U4 repros and seven probes where every earlier build answered and TLC fails (a lazy
+  `\cup` with duplicates held, compared or counted; Cardinality and the domain of a set of functions of a filter
+  keeping 2^20 sets; a lazy `\` or `\cap` past the bound printed as written).
+- 8ace096: `delta_word` refuses an addition past the bound as `set_one` does, so the successor is built and fails.
+- 198dcd3: the behaviour is dropped only where TLC drops it, and dropping it no longer marks it lost (C1, C2: no
+  warning and no second search with no archive).
+- ac8e548: test/replay-fuzz.mjs families `setBound`, `lazyEq` and `boundCache`, held to TLC's verdict (see its
+  header).
+
+Left as they were (e176b1f's, outside the bound): a filter factor before an empty factor is enumerated whole where
+TLC takes its first element; a filter factor inside a product is enumerated once where TLC enumerates it again for
+each element of the factors before it (so it prints once per element, not once per combination); `{} = ({} \X
+Nat)` and other comparisons of an explicit set with a set this build calls non-enumerable refuse where TLC answers;
+an action property's failed evaluation is worded as an unexpected exception, with one state left on the queue
+where TLC has none; `[a : SUBSET (1..40)]` held fails with this build's "too large" message where TLC's says too
+many elements; `\E f \in [1..40 -> BOOLEAN] : TRUE` meets upstream's bound of 50,000,000 where TLC iterates.
+The first of these is what the fuzzer still finds where the bound stops TLC early: a filter factor of a product
+enumerated whole before TLC's emptiness test or domain conversion fails, so its later elements' predicates run
+(prints) where TLC's never reach them, as e176b1f's do whenever it enumerates such a product.
+
+Gates of fix round 1 (E2B copies, 8 vCPU, the release build of 74931c9; the fuzzer as of 4ad8f0b):
+
+- `cargo test --profile profiling`: 13 of 13. npm test exit 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests
+  blocked, as listed), workers 27 of 27, replay 253 of 253 in all ten modes, membership 2,832 of 2,832.
+- Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type 14,377
+  and 935, precedence 2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0
+  unsound in each, as before. Replay 253 of 253 in all ten modes with each cache setting and with
+  EVERYSTATE_TABLE_MB=0. test/replay-tlc.mjs: 177 cases as TLC (132 before; the 50 new cases are 45 as TLC, 3 that
+  run commands TLC 1.7.4 cannot, SetBoundDomainBeforeRange printing the range once per element where TLC prints it per
+  combination, and SetBoundActionPropertyBehaviour's queue count, which e176b1f prints too).
+- The 50 new replay cases fail on ba2df21 but for SetBoundNoBehaviour, whose output was right (its run started a
+  second search: 3 execve under strace, 1 now); e176b1f passes the 27 that ba2df21 regressed and fails the 23 the
+  bound and TLC's equality add.
+- test/replay-fuzz.mjs --tlc --prior e176b1f,ba2df21 at 1 and 3 workers, default and -frontier-mb 0 (modes 1w, mb0,
+  3w, 3w-mb0): seeds 511 to 514, 2,500 each, every family, and seed 520, 2,000 of setBound, lazyEq and boundCache:
+  12,000 specifications. Every one held to TLC's verdict has TLC's kind of verdict in every mode and TLC's counts;
+  225 print otherwise than TLC, each as e176b1f prints (193 counted as differing from TLC as e176b1f does, 32 as TLC's
+  verdict with e176b1f's prints), the filter enumeration above. 7 are ba2df21's own output (the build before this
+  round). 4 no rule explains: 3 a level-reading definition with 3 workers, whose output varies from run to run
+  among the same outcomes under ba2df21 (6 to 8 runs each), and F520002083, the filter enumeration above, where
+  this build prints one line TLC does not and e176b1f and ba2df21 three. On ba2df21, seed 530 (800 specifications
+  of setBound, lazyEq, boundCache and emptyFactor, prior e176b1f): 75 differences, 37 of them the step cache answering
+  where it is off fails, the rest verdicts and prints the count ahead and the equality got wrong.
+- The Minds corpus (40 E2B copies, phase 1's harness, builds alternating per row: the release build of 73d0db3,
+  ba2df21's code, against this round's head): 3,428 rows, 6,692 rows and modes, each with the same verdict, states,
+  generated count and trace length under both (1,992 pass, 4,652 violate, 46 time out and 2 run out of memory under
+  both). Sums of medians where both answer: 1.003 of ba2df21's at one worker, 1.002 at 4 (passing 1.001 and 1.003,
+  violating 1.006 and 0.986). 46 rows of 1 s or more were over 1.05x, most from one run each; rerun as a panel (3
+  runs per build, alternating, both modes) their median was 1.004, and the three still over 1.05x took 1.015, 1.000
+  and 1.000 at one worker and 0.965 to 0.986 at 4 with 7 runs each; owner-effects/mind_live (365 s) 1.020 at 4 and
+  0.980 at one. Peak RSS where both use 100 MiB or more: median 1.000; the 7 rows over 1.1x in one run were at 1.012
+  or less in the panel but owner-effects/store_clock_bell at one worker, whose runs peak at 142 or 181 MiB under
+  either build.
 
 ### Gates (E2B copies, 8 vCPU; 73d0db3, the final code; later commits are documentation)
 
