@@ -1187,7 +1187,125 @@ Gates of fix round 1 (E2B copies, 8 vCPU, the release build of 74931c9; the fuzz
   or less in the panel but owner-effects/store_clock_bell at one worker, whose runs peak at 142 or 181 MiB under
   either build.
 
-### Gates (E2B copies, 8 vCPU; 73d0db3, the final code; later commits are documentation)
+### PR #3's second review: fix round 2
+
+The second review (c3a504a) found two places where the bound at construction answered where TLC 1.7.4 fails, a
+cache it ignored, and huge factors built whole. Fixes, each a commit with replay cases built from the review's
+repros (each such case fails on c3a504a and has TLC's kind of verdict):
+
+- c8adc6d, ea71dc5 (UNION): TLC combines UNION at once only when the set and every element of it are explicit sets
+  (UnionValue.union: `canCombine = (val instanceof SetEnumValue)`, then each element); otherwise a UnionValue, built
+  with every element of every set its enumerator meets, duplicates too, and that enumerator walks the set's own
+  (`this.Enum = ((Enumerable)set).elements()`), so a set an unconverted lazy \cup holds on both sides comes twice.
+  UNION (SUBSET (1..18)) of a filter or of a lazy \cup (C_UN1, P_UN2, P_UN3, P_UN4, P_UN11), and the fuzzer's UNION
+  ((SUBSET (1..16)) \cup (SUBSET (2..17))) (1,048,576 elements, 802,816 from distinct sets), now fail as in TLC
+  (`value::enumerated`). 7 cases.
+- c54aba7, 07a3b5d, c12c829 (mk_set's callers): each against what TLC runs for it. SubBag is Bags.tla's definition
+  (TLC overrides every other operator of the module), which builds every subbag through comprehensions and unions a
+  ValueVec at a time, and first enumerates RSB's domain `UNION {[S -> 1..Biggest] : S \in SUBSET DOMAIN B}`,
+  normalizing it, which builds each [S -> 1..Biggest]: it fails past 1,000,000 subbags and past 1,000,000 functions
+  in [DOMAIN B -> 1..Biggest] (SubBag([a |-> 1, b |-> 1001]), 2,004 subbags, fails in TLC), and on a count that is
+  not a positive integer (B is not in RSB's domain). Range and ToSet are CommunityModules' comprehensions (`{f[x] : x
+  \in DOMAIN f}`, no Java override): more than 1,000,000 values fail. The others build into a ValueVec of their size
+  (a set literal, Permutations, SetToSeqs, RandomSubset, RandomSetOfSubsets, SimplePath, Suffixes, AllSubSeqs,
+  IODeserialize, a permutation of a set) or are bounded where they are built (a comprehension), as before. 12 cases.
+- 32729d6 (a converted union): once TLC converts a SetCupValue or UnionValue (`convertAndCache`, which fingerPrint,
+  size and permute call), its enumerator gives that built set's elements (`return this.cupSet.elements()`), so a
+  larger union of one counted or fingerprinted holds its distinct elements (F1, F2, C_BC3c). The cache does not say
+  so, as this build also caches a set it enumerates (\E), which TLC does not convert: `SetV::converted` is set where
+  TLC fingerprints or counts the set, not by a comparison (TLC keeps only the left side's conversion), not where this
+  build hashes what TLC does not fingerprint (a recursive function's memo, a simulation's index, conformance). The
+  codec writes it (T_CUP_CONVERTED, T_UNION_CONVERTED), so a spilled state or one handed to a worker keeps it, as
+  TLC's state queue writes the built set (`cupSet.write(vos)`): F2 answers in every mode. A set taken as unconverted
+  is counted with its duplicates, which can only refuse (the fuzzer's `cachedLazy` refusals are this: `S = S`,
+  `S # {}` and `{S, S}`, which convert S in TLC, before a larger union of it). 4 cases.
+- 207d7b1 (not in the review): `word_ahead` took a lazy set's word from the elements an enumeration cached, so a
+  successor holding a product of 1,001,000 tuples, or SUBSET (1..19) \cup SUBSET (1..19), after \E over it was kept
+  where TLC fails fingerprinting it; e176b1f, ba2df21 and c3a504a answered at one worker. It now does so only where
+  the cache is what TLC builds (no more than SET_BOUND elements, and a union TLC converted). 2 cases.
+- a65399a (huge factors): building a set of tuples, records or functions under the bound built each factor and the
+  range whole, unbounded, so a factor of 49,999,000 tuples ran out of memory (F3) and one of 100,000,000 met
+  upstream's bound and printed the behaviour (C_BC20), where TLC's enumerator walks the factor and fails at the
+  outer set's 1,000,001st element. With every factor non-empty the set holds at least as many elements as any
+  factor, so each is built under the same limit. 3 cases in 3 GB of address space.
+- a4296e5 (identity): `set_eq` and `compare` took the same value as equal at once, where TLC's equals and compareTo of
+  a set of tuples, records or functions, a filter or a lazy union, intersection, difference or UNION have no test of
+  identity (P_EQ5, P_EQ6, P_EQ7, P_EQ24). The shortcut stays for the kinds TLC compares with themselves without
+  building them (explicit sets, intervals, Nat and the like, Seq, Any); SUBSET S and [S -> T] answer through their
+  kind's rules, as in TLC. 6 cases. SetV grew from 88 to 96 bytes (112 with its Rc, mimalloc's same size class as
+  104): no change in peak memory.
+- b518aba, a513839, 6050f95 (tests): test/replay-fuzz.mjs families `unionLazy`, `bagRange`, `cachedLazy`, `hugeFactor`
+  and `rangeToSet` (drawn only when named), and the count of specifications that answer in some mode where TLC fails
+  (`ANSWERS-WHERE-TLC-FAILS`), whatever else explains them. replay-fuzz and replay-tlc now kill a TLC run past its
+  timeout as a process group: `sh -c` (dash) ran the command as its child, which kept the output open, so a run
+  TLC took long on never ended (five-hour cloud copies died that way and returned nothing).
+- 5feb98e, fb7eefd (the review's pre-existing items, which its specifications must not leave answering): a
+  difference or intersection of an unconverted lazy \cup is built from its enumerator, which walks the \cup with its
+  duplicates (`walked`, and its cache is not taken for that count, `walks_duplicates`), so P_BC13 and P_BC14 fail as
+  in TLC; and a set of functions is printed after its domain is built where TLC builds it a ValueVec at a time, so
+  ToString([((1..1000) \X (1..1001)) -> {}]) fails as in TLC (P_CV17). 5 cases.
+
+Left as they were (follow-ups): a too-many error from an operator TLC calls through a Java override (Cardinality,
+ToString, PrintT) inside Next is reported without the behaviour TLC prints (the review's 4th finding), and \cup does
+not start its right side's enumeration before its left side fails (the 6th); both end in an error, which the runner
+sends to TLC. An explicit set (and a tuple, record or function holding one) compared with itself still answers at
+once where TLC compares its elements, which can fail ({[a : Nat]} = itself): kept for speed. A comparison does not
+mark a lazy union converted (TLC keeps the left side's), so `S = S` or `{S, S}` before a larger union of S refuses
+where TLC answers. A filter, product or comprehension over an unconverted lazy \cup still enumerates its distinct
+elements where TLC's enumerator gives the duplicates (the products bounded by their factors' counts since a65399a).
+FiniteSetsExt's kSubset of a finite set is held as an explicit set or counted (Cardinality(kSubset(10, 1..30)) answers,
+A28), where TLC 1.7.4 running the module's TLA+ definition (no CommunityModules jar) builds a filter of SUBSET and
+fails; with the jar's KSubsetValue it may count as this build does (not run here); likewise \cup and UNION of a small
+kSubset count its elements once. A level-reading definition evaluated for a temporal property (F901002839: TLC fails,
+"TLCGet(level) was undefined") or under a VIEW (F901002750) gives this build's verdict, as in every earlier build.
+
+Gates (E2B copies, 8 vCPU; 4b798eb, the final code):
+
+- npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27 of
+  27, membership 2,832 of 2,832. Replay 290 cases (37 new) in every mode with EVERYSTATE_STEP_CACHE as is, always and
+  off, and with EVERYSTATE_TABLE_MB=0. 29 of the 37 fail on c3a504a; the other 8 hold what must not change (a set at
+  the bound, an enumeration that converts nothing, SetEqSameWithoutBuilding, and a range TLC walks).
+- Grids in each cache setting: values 18,915 same and 1,119 refusals, except-key-type 14,377 and 935, precedence
+  2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0 unsound.
+- test/replay-tlc.mjs: 191 as TLC, and no older case moved. Of the 37 new cases 14 are as TLC; 18 differ only in the
+  behaviour printed with an error on the initial state, which TLC's output as the runner reads it does not hold (15
+  older cases differ so too); SetBoundUnionSubsetHeld only in a counts line TLC does not print; and the four Range and
+  ToSet cases TLC does not finish in the runner's two minutes (let run, it reaches their kind of verdict).
+- The review's specifications (634 under u3r2-verify, u3-verify and u2c-verify/repros2) against TLC 1.7.4 in every
+  mode: each repro of the five items has TLC's kind of verdict. 23 answer where TLC fails, each the same on c3a504a
+  and ba2df21: 16 configurations with an ALIAS TLC 1.7.4 rejects and 5 specifications that extend IOUtils, which TLC
+  runs here without the CommunityModules jar (run without the ALIAS or the IOUtils operator, each has TLC's verdict
+  and counts but for the follow-ups below), A28 (kSubset) and F901002839 (a level-reading definition a temporal
+  property evaluates; TLC throws). TLC does not finish in 15 to 100 minutes on P_MK4 to P_MK6, P_UN7, F4, A29 and
+  C_BC2b, where this build fails as TLC's code does, nor on F920002854 (a deadlock at 3 states here; its set of
+  524,288 elements is under the bound).
+- test/replay-fuzz.mjs --tlc (TLC 1.7.4) --prior ba2df21, 1 and 3 workers, default and -frontier-mb 0. On c3a504a,
+  seed 540, 600 specifications of `unionLazy`, `bagRange`, `cachedLazy` and `hugeFactor`: 171 answer where TLC fails
+  (128 SubBag, 43 UNION), and 80 `cachedLazy` refuse: 25 where S is counted or held in a state, each of which 4b798eb
+  answers with TLC's verdict and counts (one worker), and 55 where a comparison converts it. On 4b798eb, seeds 541 to
+  544 (1,250 each, every family) and 545 (1,000 of `unionLazy`, `bagRange`, `cachedLazy`, `hugeFactor`, `setBound`,
+  `lazyEq`, `boundCache`): 0 answer where TLC fails. 3,336 are identical in all four modes and 2,193 have TLC's
+  verdict and counts where 0.4.1 differs; 46 differ from TLC: 44 refuse, each a `cachedLazy` comparison (S = S,
+  {S, S}, S # {}) before a larger union of S, and 2 print a failed filter's effects otherwise than TLC, as c3a504a
+  does; 11 more refuse under the older rules; 104 differ from TLC as ba2df21 does. `rangeToSet`, seed 546 (24, on
+  3e511e4; later commits do not touch it): 0 answer where TLC fails; TLC took 29 to 34 minutes on each.
+
+The Minds corpus (E2B copies, 8 vCPU, 14 GB, 600 s at 4 workers and 900 s at one, builds alternating per row;
+c3a504a's source as a release build against 4b798eb): 3,428 rows, 6,690 rows and modes, each with the same verdict,
+states, generated count and trace length under both (1,991 pass, 4,651 violate, 46 time out and 2 run out of memory
+under both). Sums of medians where both answer: 1.002 of c3a504a's at one worker and 1.000 at 4 (passing 1.002 and
+0.999, violating 1.004 and 1.007). Peak RSS where both use 100 MiB or more (1,392 rows and modes): median 1.000. 55
+rows and modes of 1 s or more were over 1.05x in their corpus runs, most from one run each; rerun as a panel (3 runs
+per build, alternating, both modes: 140 rows and modes) their median was 1.000 and the sums 4,838.8 s and 4,839.7 s,
+and the three still over 1.05x took 1.030 (person-join/as_designed_pages, 74 s at 4 workers), 1.010 and 1.008 with 7
+runs each. 8 rows and modes were over 1.1x in peak RSS in the corpus: owner-sync/three_commits times out under both
+(its peak is how far it got); 4 were at 0.995 to 1.010 in the panel; owner-effects/store_clock_bell at one worker
+peaks at 142 or 181 MiB under either build (0.790 in the panel); and owner-effects/v4_repair_one_scan_never_lapses
+(199 or 249 MiB) and owner-effects/keyless_lost_ring_no_grace (113 or 133 MiB) at one worker peak at either level
+under either build: with 15 runs per build, the first reaches the higher level in 11 under each build and the second
+in 9 under c3a504a and 7 here, so neither moved.
+
+### Gates of fix round 1 (E2B copies, 8 vCPU; 73d0db3, that round's final code)
 
 - npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27
   of 27, replay 203 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
