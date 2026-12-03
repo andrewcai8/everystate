@@ -99,7 +99,7 @@ test('precedence: expressions without a conflict group as in TLC and evaluate to
 test('precedence: the case the connector-frames model needs', async () => {
   const dir = path.join(scratch, 'frames');
   fs.mkdirSync(dir, { recursive: true });
-  fs.copyFileSync(path.resolve(here, '../repro/PrecUnion.tla'), path.join(dir, 'PrecUnion.tla'));
+  fs.copyFileSync(path.join(fixtures, 'PrecUnion.tla'), path.join(dir, 'PrecUnion.tla'));
   fs.writeFileSync(path.join(dir, 'PrecUnion.cfg'), 'INIT Init\nNEXT Next\n');
   const out = await run(dir, ['-deadlock', '-metadir', path.join(dir, 'm'), 'PrecUnion']);
   assert.match(out, /No error has been found/);
@@ -134,7 +134,10 @@ test('values: no comparison TLC rejects gets an answer, and one TLC evaluates ge
 });
 
 // Whole model runs: TLC's verdict with its state count or trace length, or an evaluation error where the model
-// relies on TLC 1.7.4 reading a string beside a tuple as the tuple of its characters (gone in TLC 1.8).
+// relies on TLC 1.7.4 reading a string beside a tuple as the tuple of its characters (gone in TLC 1.8). The
+// Huge_* models hold or build a set of about 1,000,000 elements: TLC 1.7.4 builds an enumerated set an element at
+// a time and fails past 1,000,000 (TLCGlobals.setBound), wherever it builds one; it never builds SUBSET S or an
+// interval to fingerprint or compare it, and iterates a set without building it (value.rs, `SET_BOUND`).
 test('values: whole models give TLC\'s verdict, or are refused where one set mixes strings and tuples', async () => {
   const models: Record<string, { tlc: string; es: 'tlc' | 'error' }> = load('models.json');
   const names = Object.keys(models);

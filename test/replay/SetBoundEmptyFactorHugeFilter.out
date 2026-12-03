@@ -1,0 +1,8 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/SetBoundEmptyFactorHugeFilter.tla
+Semantic processing of module SetBoundEmptyFactorHugeFilter
+Starting... (T)
+memory allocation of 160 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+exit SIGABRT

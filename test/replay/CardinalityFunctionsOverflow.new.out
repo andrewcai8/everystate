@@ -1,0 +1,14 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/CardinalityFunctionsOverflow.tla
+Semantic processing of module CardinalityFunctionsOverflow
+Starting... (T)
+Computing initial states...
+Error: Evaluating assumption line 8, col 8 to line 8, col 46 of module CardinalityFunctionsOverflow failed.
+Attempted to apply the operator overridden by the Java method
+public static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),
+but it produced the following error:
+Overflow when computing the number of elements in:
+SUBSET 1..31
+Finished in at (T)
+exit 10

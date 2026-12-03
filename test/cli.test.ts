@@ -1,0 +1,120 @@
+// Command-line options: an option that is not one of TLC's is an error, as in TLC; a TLC option that would
+// change the result and is not implemented is reported, not dropped silently.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+
+const here = import.meta.dirname;
+const bin = path.resolve(here, '../target/release/everystate');
+const run = (...args: string[]) => spawnSync(bin, [...args, 'Counter.tla'], { cwd: path.resolve(here, '../examples'), encoding: 'utf8' });
+
+test('an unknown option is an error', () => {
+  const r = run('-bogus');
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^Error: Error: unrecognized option: -bogus\n/);
+});
+test('-continue is reported as unsupported', () => {
+  const r = run('-continue');
+  assert.equal(r.status, 12);
+  assert.match(r.stdout, /^Warning: the option -continue is not supported by everystate: the check stops at the first violation\.\n/);
+});
+test("TLC and Java options without an effect on the result are accepted silently", () => {
+  const r = run('-cleanup', '-metadir', 'x', '-fp', '3', '-Dfoo=bar', '-XX:+UseParallelGC', '-terse', '-nowarning', '-noTE', '-note', '-noTEBin', '-noGenerateSpecTEBin');
+  assert.equal(r.status, 12);
+  assert.doesNotMatch(r.stdout, /Warning|unrecognized/);
+});
+
+// Issue 8: the error trace and the edges of `-dump dot,actionlabels` name a step the same way. The command
+// follows current TLC (`Run(TRUE)`), the Java stand-in, which presents itself as TLC 2.19, that release (`Run`).
+test('a step has the same name in the trace and in the dot graph', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-names-'));
+  fs.writeFileSync(path.join(dir, 'ActionName.tla'), "---- MODULE ActionName ----\nEXTENDS Naturals\nVARIABLE n\nRun(update) == n < 2 /\\ n' = n + 1\nRunWithUpdate == Run(TRUE)\nNext == RunWithUpdate\nInit == n = 0\nSmall == n < 1\n====\n");
+  fs.writeFileSync(path.join(dir, 'ActionName.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Small\nCHECK_DEADLOCK FALSE\n');
+  for (const [pre, name] of [[[], 'Run(TRUE)'], [['java', '-cp', 'tla2tools.jar', 'tlc2.TLC'], 'Run']] as [string[], string][]) {
+    const r = spawnSync(bin, [...pre, '-dump', 'dot,actionlabels', 'g.dot', 'ActionName.tla'], { cwd: dir, encoding: 'utf8' });
+    assert.ok(r.stdout.includes(`State 2: <${name} line 4, col 16 to line 4, col 34 of module ActionName>`), r.stdout);
+    assert.ok(fs.readFileSync(path.join(dir, 'g.dot'), 'utf8').includes(`[label="${name}",`));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Issue 55: the stand-in for `java tla2sany.SANY` printed nothing when a module had an error, and looked
+// only at the last file it was given.
+test('the SANY stand-in reports the errors of the first module that has one', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-sany-'));
+  fs.writeFileSync(path.join(dir, 'Good.tla'), '---- MODULE Good ----\nx == 1\n====\n');
+  fs.writeFileSync(path.join(dir, 'Bad.tla'), '---- MODULE Bad ----\nx ==\n====\n');
+  fs.writeFileSync(path.join(dir, 'Sem.tla'), '---- MODULE Sem ----\nx == y\n====\n');
+  const sany = (...files: string[]) => spawnSync(bin, ['java', '-cp', 'tla2tools.jar', 'tla2sany.SANY', ...files], { cwd: dir, encoding: 'utf8' });
+  assert.deepEqual([sany('Good.tla').status, sany('Good.tla').stdout], [0, '']);
+  for (const [files, message] of [[['Bad.tla'], /line 3, col 1 of module Bad\n\*\*\* Errors: 1\n$/], [['Sem.tla'], /y.*\n\*\*\* Errors: 1\n$/], [['Bad.tla', 'Good.tla'], /module Bad/], [[], /^At least 1 filename is required\./]] as [string[], RegExp][]) {
+    const r = sany(...files);
+    assert.equal(r.status, 1, files.join(' '));
+    assert.match(r.stdout, message);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 63: TLC prints the variables of a state in the order SANY's symbol table (a java.util.Hashtable)
+// enumerates them. Two variables in one bucket are ordered by when they entered it and by every time the
+// table grew since, not by their declaration: here `kind` comes before `cmds`, as TLC prints it.
+test('variables that share a hash bucket are printed in the order TLC prints them', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-varorder-'));
+  const defs = Array.from({ length: 70 }, (_, i) => `D${i + 1} == ${i + 1}`).join('\n');
+  fs.writeFileSync(path.join(dir, 'VarOrder.tla'), `---- MODULE VarOrder ----\nEXTENDS Naturals\nVARIABLES cmds, kind\n${defs}\nInit == cmds = 0 /\\ kind = 0\nNext == cmds' = (cmds + 1) % 3 /\\ kind' = cmds\nInv == cmds < 2\n====\n`);
+  fs.writeFileSync(path.join(dir, 'VarOrder.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\n');
+  const r = spawnSync(bin, ['VarOrder.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 12);
+  assert.match(r.stdout, /State 1: <Initial predicate>\n\/\\ kind = 0\n\/\\ cmds = 0\n/);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 51: IOSerialize / IODeserialize with compression (what TLC's own trace files use). The file
+// everystate writes is read by gzip, and files compressed by zlib at each level, in two members and with
+// bytes after the last one are read as java.util.zip.GZIPInputStream reads them.
+test('IOSerialize and IODeserialize write and read gzip', async () => {
+  const fs = await import('node:fs'), os = await import('node:os'), zlib = await import('node:zlib');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-gzip-'));
+  const spec = (name: string, assume: string) => {
+    fs.writeFileSync(path.join(dir, name + '.tla'), `---- MODULE ${name} ----\nEXTENDS Naturals, Sequences, IOUtils\nV == [i \\in 1..3000 |-> [id |-> i, name |-> "abc", s |-> {i, i + 1, i % 7}, t |-> <<i % 5, "x">>]]\nASSUME ${assume}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n`);
+    fs.writeFileSync(path.join(dir, name + '.cfg'), 'INIT Init\nNEXT Next\n');
+    return spawnSync(bin, [name + '.tla'], { cwd: dir, encoding: 'utf8' });
+  };
+  assert.equal(spec('W', 'IOSerialize(V, "raw.bin", FALSE) /\\ IOSerialize(V, "own.bin", TRUE) /\\ IOSerialize(<<>>, "empty.bin", TRUE) /\\ IODeserialize("own.bin", TRUE) = V /\\ IODeserialize("empty.bin", TRUE) = <<>>').status, 0);
+  const raw = fs.readFileSync(path.join(dir, 'raw.bin'));
+  assert.deepEqual(zlib.gunzipSync(fs.readFileSync(path.join(dir, 'own.bin'))), raw);
+  for (const level of [0, 1, 9]) fs.writeFileSync(path.join(dir, `l${level}.bin`), zlib.gzipSync(raw, { level }));
+  fs.writeFileSync(path.join(dir, 'fixed.bin'), zlib.gzipSync(raw, { strategy: zlib.constants.Z_FIXED }));
+  fs.writeFileSync(path.join(dir, 'two.bin'), Buffer.concat([zlib.gzipSync(raw.subarray(0, 1000)), zlib.gzipSync(raw.subarray(1000)), Buffer.from('\0\0junk')]));
+  assert.equal(spec('R', '\\A f \\in {"l0.bin", "l1.bin", "l9.bin", "fixed.bin", "two.bin"} : IODeserialize(f, TRUE) = V').status, 0);
+  fs.writeFileSync(path.join(dir, 'cut.bin'), zlib.gzipSync(raw).subarray(0, 5000));
+  const cut = spec('Cut', 'IODeserialize("cut.bin", TRUE) = V');
+  assert.equal(cut.status, 10);
+  assert.match(cut.stdout, /IODeserialize: cut\.bin: Unexpected end of ZLIB input stream/);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 52: TLCGet("level") in an ALIAS is the position of the state in the trace (it was the depth of
+// the search for every state, so an animation wrote all its frames to one file).
+test('TLCGet("level") in an ALIAS is the position of the state in the trace', async () => {
+  const fs = await import('node:fs'), os = await import('node:os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'everystate-alias-'));
+  fs.writeFileSync(path.join(dir, 'Lvl.tla'), '---- MODULE Lvl ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x\' = x + 1\nInv == x < 3\nAl == [x |-> x, level |-> TLCGet("level")]\n====\n');
+  fs.writeFileSync(path.join(dir, 'Lvl.cfg'), 'INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n');
+  const r = spawnSync(bin, ['Lvl.tla'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(r.status, 12);
+  assert.deepEqual([...r.stdout.matchAll(/level = (\d+)/g)].map(m => +m[1]), [1, 2, 3, 4]);
+  fs.rmSync(dir, { recursive: true });
+});
+
+// Issue 63: a tool that asks the stand-in for its version, as it would ask Java, gets an answer.
+test('the java stand-in answers -version', () => {
+  const [short, long] = ['-version', '--version'].map(v => spawnSync(bin, ['java', v], { encoding: 'utf8' }));
+  assert.deepEqual([short.status, long.status], [0, 0]);
+  assert.match(short.stderr, /^openjdk version "21" \(everystate \d+\.\d+\.\d+ standing in for java\)\n$/);
+  assert.equal(long.stdout, short.stderr);
+});

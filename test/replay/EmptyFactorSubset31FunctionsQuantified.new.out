@@ -1,0 +1,10 @@
+TLC2 Version 2.19 of 08 August 2024 (everystate 0.4.1)
+Running breadth-first search Model-Checking with fp 0 and seed 0 with W with 0MB heap and 0MB offheap memory (everystate 0.4.1, Rust, HashFPSet, MemStateQueue).
+Parsing file DIR/EmptyFactorSubset31FunctionsQuantified.tla
+Semantic processing of module EmptyFactorSubset31FunctionsQuantified
+Starting... (T)
+Computing initial states...
+Error: Evaluating assumption line 7, col 8 to line 7, col 45 of module EmptyFactorSubset31FunctionsQuantified failed.
+Attempted to enumerate SUBSET of a set with 31 elements; this is too large.
+Finished in at (T)
+exit 10

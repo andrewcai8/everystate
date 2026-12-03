@@ -159,21 +159,6 @@ fn bag_add(x: i64, y: i64) -> R<i64> {
     }
     Ok(r)
 }
-/// A product / function set / record set that an empty component makes empty although another one is infinite.
-fn empty_product(x: &SetV) -> bool {
-    fn empty(y: &SetV) -> bool {
-        match &y.k {
-            SetK::Interval(lo, hi) => hi < lo,
-            SetK::Enum(e) => e.is_empty(),
-            _ => empty_product(y),
-        }
-    }
-    match &x.k {
-        SetK::Cross(ss) | SetK::RecSet(_, ss) => ss.iter().any(|s| empty(s)),
-        SetK::FcnSet(d, r) => empty(r) && !empty(d),
-        _ => false,
-    }
-}
 /// A set known to be empty without enumerating it (components are asked in order, like TLC).
 fn known_empty(x: &SetV) -> R<bool> {
     Ok(match &x.k {
@@ -269,6 +254,16 @@ fn random_set_of_subsets(ev: &Evaluator, picks: i64, p: f64, x: &SetV) -> R<Valu
         out.push(SetV::of(e.iter().filter(|_| ev.random() < p).cloned().collect()));
     }
     mk_set(out)
+}
+/// `{f[x] : x \in DOMAIN f}` for the values `vals` of f, as TLC evaluates Functions!Range and SequencesExt!ToSet
+/// (`Range(f) == { f[x] : x \in DOMAIN f }`, `ToSet(s) == { s[i] : i \in DOMAIN s }`: CommunityModules overrides
+/// neither in Java): OPCODE_soa adds every value it computes, duplicates too (`vals.addElement(val)`), so more than
+/// `SET_BOUND` values fail, whatever their number once duplicates go.
+fn values_set(vals: &[Value]) -> R<Value> {
+    if vals.len() > SET_BOUND {
+        return too_many();
+    }
+    mk_set(vals.to_vec())
 }
 fn too_many_picks(picks: i64, n: i64, op: &str) -> R<()> {
     let bits = 64 - (picks.max(0) as u64).leading_zeros() as i64;
@@ -599,20 +594,30 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     let sequences = m.done();
 
     let mut m = MB::new("FiniteSets", &[]);
-    m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(set(&a[0], "IsFiniteSet", 0)?.enumerable())));
+    m.op("IsFiniteSet", 1, |_, a| Ok(Value::Bool(set(&a[0], "IsFiniteSet", 0)?.finite())));
     m.op("Cardinality", 1, |_, a| {
+        // TLC's FiniteSets.Cardinality: the size() of an enumerable value, which counts a product, SUBSET or set
+        // of functions from its parts and fails on any part it cannot count or a count past an int, even beside
+        // an empty factor; an error comes back wrapped as one in an operator overridden by Java
         let s = set(&a[0], "Cardinality", 0)?;
-        if !s.enumerable() {
-            if empty_product(s) {
-                return Ok(Value::Int(0));
-            }
+        if matches!(s.k, SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..)) && !s.finite() {
             return fail(format!("Attempted to compute the cardinality of the infinite set {}", fmt_set(s)));
         }
-        let n = s.size()?;
-        if n > 2147483647 {
-            return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+        // (a kSubset of a finite set is counted, never enumerated, as upstream counts it: issue #49)
+        if let SetK::KSubset(..) = s.k {
+            let n = s.size()?;
+            if n > 2147483647 {
+                return fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\nOverflow when computing the number of elements in:\n{}", fmt_set(s)));
+            }
+            return Ok(Value::Int(n));
         }
-        Ok(Value::Int(n))
+        match tlc_size(s) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(e) => match *e {
+                Fail::Tla(TlaError { msg, .. }) => fail(format!("Attempted to apply the operator overridden by the Java method\npublic static tlc2.value.impl.IntValue tlc2.module.FiniteSets.Cardinality(tlc2.value.impl.Value),\nbut it produced the following error:\n{}", msg)),
+                other => Err(Box::new(other)),
+            },
+        }
     });
     let finite_sets = m.done();
 
@@ -631,6 +636,7 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         v => fail(format!("The first argument of Assert should be a boolean, but instead it is:\n{}", fmt(v))),
     });
     m.op("JavaTime", 0, |ev, _| {
+        // (a second run would read another time; a worker hands the state to the sequential search, which notes it)
         if !worker_impure("the clock") {
             note_unrepeatable();
         }
@@ -799,7 +805,12 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         Value::Str(s) => Ok(Value::Model(model_value(&string(*s)))),
         v => Ok(Value::Model(model_value(&fmt(v)))),
     });
-    m.op("TLCDefer", 1, |_, _| Ok(Value::Bool(true)));
+    // TLCDefer(expr) evaluates nothing: the simulator runs the last expression deferred for the successor
+    // it chooses (simulate.rs), and breadth-first search never runs one, as in TLC
+    m.op_lazy("TLCDefer", 1, |ev, a| {
+        *ev.deferred.borrow_mut() = Some(a[0].clone());
+        Ok(Value::Bool(true))
+    });
     m.op("PickSuccessor", 1, |_, _| Ok(Value::Bool(true)));
     m.op("TLCNoOp", 1, |_, a| Ok(a[0].clone()));
     // TLCCache(expr, closure): expr is evaluated once per (occurrence, closure value)
@@ -831,16 +842,39 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
         ev.registers.borrow_mut().insert(key, nv);
         Ok(old)
     });
-    m.op("TLCFP", 1, |_, _| Ok(Value::Int(0)));
+    // a 32-bit fingerprint of the value: equal values give equal numbers (not the numbers TLC gives, which
+    // depend on its randomly chosen polynomial)
+    m.op("TLCFP", 1, |ev, a| {
+        let mut h = Hasher::new();
+        h.value(&unlazy(ev, &a[0])?)?;
+        Ok(Value::Int(h.finish() as i32 as i64))
+    });
     m.op("Trace", 0, |ev, _| {
         ev.st_touch.set(ev.st_touch.get() + 1);
         fail("Trace is not available in this context.".into())
     });
-    m.op("CounterExample", 0, |ev, _| {
-        ev.st_touch.set(ev.st_touch.get() + 1);
-        fail("CounterExample is not available in this context.".into())
+    // Without a violation the counterexample is the empty graph, as in TLC. (After a violation a
+    // postcondition is not evaluated yet, so no other value is ever asked for.)
+    m.op("CounterExample", 0, |_, _| Ok(make_record(&[str_id("action"), str_id("state")], vec![Value::Set(empty_set()), Value::Set(empty_set())])));
+    // the states of a counterexample, a set of <<position, state>>, as the function position -> state
+    m.op("ToTrace", 1, |ev, a| {
+        let bad = || fail(format!("The argument of ToTrace should be a counterexample, but instead it is:\n{}", fmt(&a[0])));
+        let states = match unlazy(ev, &a[0])? {
+            Value::Record(r) => match r.get(str_id("state")) {
+                Some(Value::Set(s)) => s.clone(),
+                _ => return bad(),
+            },
+            _ => return bad(),
+        };
+        let mut pairs = vec![];
+        for x in states.elems()?.iter() {
+            match x {
+                Value::Tuple(t) if t.len() == 2 => pairs.push((t[0].clone(), t[1].clone())),
+                _ => return bad(),
+            }
+        }
+        make_fcn_from_pairs(pairs)
     });
-    m.op("ToTrace", 1, |_, _| fail("ToTrace is not supported.".into()));
     let tlcext = m.done();
 
     // ---- Bags ----
@@ -910,6 +944,33 @@ pub fn build_stdlib() -> HashMap<Name, Rc<ModuleInfo>> {
     });
     m.op("SubBag", 1, |_, a| {
         let (d, v) = bag_pairs(&a[0], "SubBag")?;
+        // TLC evaluates SubBag's definition in Bags.tla ("All these definitions other than SubBag are overridden
+        // by TLC"): RSB[B] adds the elements of DOMAIN B one at a time, `Combine(x, BagSet) == BagSet \cup
+        // {[y \in (DOMAIN f) \cup {x} |-> IF y = x THEN i ELSE f[y]] : f \in BagSet, i \in 1..B[x]}`, and builds
+        // the comprehension and the union a `ValueVec` at a time (OPCODE_soa's `vals.addElement(val)`,
+        // SetEnumValue.cup's `cupElems.addElement(elem)`). For a bag (every count at least 1) each of these holds
+        // fewer elements than the last union, which holds every subbag: more than `SET_BOUND` subbags fail. RSB's
+        // domain is `UNION {[S -> 1..Biggest] : S \in SUBSET DOMAIN B}`, Biggest the largest count, which TLC keeps
+        // lazy (UnionValue) but enumerates to test B's membership, and the set of sets it enumerates is first
+        // normalized, comparing (`compareTo`: `this.convertAndCache()`, and `toSetEnum()` of the other) and so
+        // building each [S -> 1..Biggest]: [DOMAIN B -> 1..Biggest], of Biggest^|DOMAIN B| functions, fails past
+        // `SET_BOUND` too, however few the subbags (SubBag([a |-> 1, b |-> 1001]), 2,004 of them, fails in TLC
+        // 1.7.4; [a |-> 1, b |-> 1000] answers). Both are counted here, before anything is built (the bag is a value,
+        // so nothing is evaluated on the way, in TLC either). RSB is defined on the functions from part of DOMAIN B
+        // to 1..Biggest, so a B with a count that is not a positive integer is not in its domain, and TLC fails
+        // applying RSB to it ("In applying the function ... the first argument is: ... which is not in its domain.").
+        if v.iter().any(|x| !matches!(x, Value::Int(c) if *c >= 1)) {
+            return fail(format!("In applying the function RSB of SubBag's definition, the first argument is:\n{}\nwhich is not in its domain.", fmt(&a[0])));
+        }
+        let (mut n, mut fcns): (u64, u64) = (1, 1);
+        let biggest = v.iter().map(bag_n).max().unwrap_or(0) as u64;
+        for x in v.iter() {
+            n = n.saturating_mul(bag_n(x).saturating_add(1) as u64);
+            fcns = fcns.saturating_mul(biggest);
+        }
+        if n > SET_BOUND as u64 || fcns > SET_BOUND as u64 {
+            return too_many();
+        }
         let mut out: Vec<Value> = vec![];
         let mut cur: Vec<(Value, i64)> = vec![];
         fn rec(d: &[Value], v: &[Value], i: usize, cur: &mut Vec<(Value, i64)>, out: &mut Vec<Value>) -> R<()> {
@@ -1464,7 +1525,7 @@ fn overrides() -> Vec<Ov> {
         rec(b, 0, k as usize, &mut idx, &mut out);
         Ok(SetV::of(out)) // same-size subsets enumerated lexicographically are in normalized order
     }));
-    v.push(("Functions", "Range", 0, false, |ev, a| mk_set(fcn_values(&unlazy(ev, &a[0])?)?.to_vec())));
+    v.push(("Functions", "Range", 0, false, |ev, a| values_set(fcn_values(&unlazy(ev, &a[0])?)?)));
     v.push(("Functions", "IsInjective", 0, true, |ev, a| {
         let vals: Vec<Value>;
         let mut done = None;
@@ -1589,7 +1650,7 @@ fn overrides() -> Vec<Ov> {
         }
         Ok(acc)
     }));
-    v.push(("SequencesExt", "ToSet", 0, false, |ev, a| mk_set(fcn_values(&unlazy(ev, &a[0])?)?.to_vec())));
+    v.push(("SequencesExt", "ToSet", 0, false, |ev, a| values_set(fcn_values(&unlazy(ev, &a[0])?)?)));
     v.push(("SequencesExt", "Reverse", 0, false, |_, a| Ok(tuple_of(seq(&a[0], "Reverse", 0)?.iter().rev().cloned().collect()))));
     v.push(("SequencesExt", "Cons", 0, false, |_, a| {
         let s = seq(&a[1], "Cons", 1)?;

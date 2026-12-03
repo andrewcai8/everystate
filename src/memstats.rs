@@ -27,9 +27,11 @@ unsafe impl GlobalAlloc for Counting {
         mimalloc::MiMalloc.realloc(p, l, new)
     }
 }
+/// Live heap bytes.
 pub fn live() -> usize {
     LIVE.load(Ordering::Relaxed).max(0) as usize
 }
+/// The most live heap bytes so far.
 pub fn peak() -> usize {
     PEAK.load(Ordering::Relaxed).max(0) as usize
 }

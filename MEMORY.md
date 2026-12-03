@@ -4,11 +4,14 @@ everystate used to hold every state it found, in full, until the search ended: 4
 state on large models. A model with 141 million states took 57 GB, and models that TLC finishes in
 a 6 GB heap ran out of memory at 15.5 GB and at 62 GB. Now a state is held only until it has been
 expanded. The states still to be expanded are held within a memory budget and spill to disk past
-it, and every state found is written, serialized, to an archive file on disk, from which a
-counterexample is printed (perf 1; before it, a counterexample some of whose states were dropped was
-printed by a new search with one worker that keeps them all, as 0.4.1 did, which doubled the time
-of a violating search). Verdicts, state counts, depth and traces are unchanged. The sections on review
-rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
+it, and a counterexample some of whose states were dropped is printed by a new search with one
+worker that keeps them all, as 0.4.1 did. Verdicts, state counts, depth and traces are unchanged.
+The sections on review rounds 1 to 3 describe a rebuild of dropped states that round 4 replaced.
+
+> On sync/upstream-2 (upstream 0.4.5 rebuilt with the fork's guarantees, steps 1 to 6): the design below is
+> back, on upstream's search on value ids, with release 2's archive (origin/main's "Perf 1" section) in front of
+> the new search. The sections below up to "Release minds-0.4.1.1" describe release 1's design; "Upstream
+> sync" at the end describes steps 1 to 3 and then steps 4 to 6.
 
 ## Where the bytes went
 
@@ -42,13 +45,6 @@ bytes.
 
 ## The design
 
-- **Fingerprint lookups (perf 1).** In flat mode the search takes the fingerprint of every successor
-  whose hashing evaluates nothing first (`value::word_ahead`: it hashes the successor unless a set in it
-  is lazy and not yet enumerated, or an interval of more than 2^16 numbers), prefetches its slots in the
-  fingerprint set, then looks them up, so the lookups overlap their cache (and TLB) misses. Any other
-  successor is fingerprinted in its turn, as 0.4.1 does: hashing a lazy set enumerates it, which runs a
-  filter's predicate (speed 1, fix 1). The workers do the same at the successors' level, and the merge
-  prefetches the slot of the entry 16 ahead.
 - **Visited states.** Each state keeps a fingerprint-set slot (fingerprint and id, linear probing,
   at most three quarters full), its parent's id and the action that reached it. Its level comes
   from the first id of each level, since ids grow with the level in a breadth-first search.
@@ -62,40 +58,23 @@ bytes.
   batch is read back when the search reaches it, and a file is dropped once none of its batches is
   held, so the disk holds about what the frontier does. The budget is `-frontier-mb N`, by default
   a quarter of the memory available to the process (MemAvailable, capped by the cgroup limit). A
-  parallel level is searched a slice at a time, at least 1 MB of consecutive states or one batch,
-  whichever is larger (perf 1; a slice was one batch, 4 KB with `-frontier-mb 0`, which gave each slice
-  to one worker), so only that much of the frontier has to be in memory.
-- **Archive (perf 1).** Once the states found pass the keep budget below, every state is also written,
-  serialized, to an unlinked temporary file (`queue::Archive`) when the search forgets it after
-  expanding it (`Checker::release`), in id order from 0: batches of about 1 MB of consecutive states,
-  each its count, the end of each state and their bytes, with 16 bytes of index in memory per batch.
-  A state the search found but never expanded is never archived, and none of a behaviour's states but
-  the last is one (a violation leaves 24 to 43 % of the states found unexpanded on the large violating
-  Minds rows). When a state is found, which variables it shares with its parent is noted beside it
-  (`Checker::shared`: by identity, as `par::ser_row` tells them, pointer compares only); when it is
-  archived, only the others are serialized, from the state itself (`Archive::push_shared`), and an
-  initial state, or one held serialized (by the workers, or by the queue past its budget), is archived
-  whole. A behaviour's archived states are read in order, each a successor of the one before, so a
-  shared variable is the very value read back for the parent. The archive is given up, and its file
-  deleted, past its budget (`EVERYSTATE_ARCHIVE_MB`, by default a quarter of the memory available,
-  since on a tmpfs the file is memory), when a state cannot be serialized (a set filter or a lazy
-  function in a variable), or when its file cannot be written. Once the search keeps every state
-  (order-dependence) it takes no more states and keeps those it has.
-- **Traces.** A behaviour is printed from the states the search found: those still held, as values
-  or in the queue, and the dropped ones read back from the archive. That is the liveness and `-dump`
-  precedent (they print from serialized states), and what 0.4.1 printed: with one worker the search
-  is 0.4.1's search, with its caches filled in the same order, and a serialized state is the same
-  value (a set filter, whose caches decide its elements, is never serialized). With workers it is
-  what 0.4.1 printed with as many workers. Only when a state of the behaviour was dropped and the
-  archive does not hold it (the archive was given up, or `EVERYSTATE_ARCHIVE_MB=0`) is the report
-  printed by a new run of the same binary (`cli::exact_run`): the first run execs
+  parallel level is searched one batch at a time, so only one batch of the frontier has to be in
+  memory.
+- **Traces.** A behaviour whose states are all still held is printed from them: they are the
+  states the search found. That is so when the search kept every state from the start (liveness,
+  `-dump`, a specification that is order-dependent from ASSUME or its initial states on, see below,
+  and the WebAssembly build, which keeps every state as 0.4.1 did) or met the violation before it
+  dropped any. Otherwise (a state on the behaviour was dropped, or workers took part in the search)
+  the report is printed by a new run of the same binary (`cli::exact_run`): the first run execs
   this program with the hidden flag `-exact-report FILE`, a process that holds only what FILE holds
   (the first run's report without the behaviour, its exit status and what it found) and runs the new
   search as its child (`-exact-child`), with one worker, every state held as a value from the start, no spill
   (`checker::KEEP_ALL`, an unlimited budget), which is how 0.4.1 holds them. Its caches (the
   definitions, the function memos, the step cache, the elements of lazy sets) start empty and fill
   as the search's own did, so what it prints is what 0.4.1 prints with one worker, by construction.
-  The new run reads the same specification
+  Evaluation is not a pure function of the state, and no rebuild inside the search's process could
+  give those caches the history they had: four reviews each found another cache that a replay of
+  the steps or an in-process rerun saw filled otherwise. The new run reads the same specification
   (it checks a hash of the configuration and the module sources, else gives up), prints nothing until
   its report, and its report (verdict, behaviour, counts, exit status; "Finished in" counts from the
   first run's start) is printed after the first run's own output (header, what the search printed,
@@ -105,8 +84,7 @@ bytes.
   line says it printed a report; anything else (a setup error once the specification was edited, a
   panic, a signal, its memory or time limit, another result) prints the first run's report with a
   line on standard error and the first run's exit status. The exec frees the first run's states.
-- **When there is no new run.** Where a new run would be needed (a dropped state the archive does not
-  hold): if the specification ran a command, wrote or appended to a file
+- **When there is no new run.** If the specification ran a command, wrote or appended to a file
   anywhere (its constants, the actions it is split into, its symmetry set, an ASSUME, a step, a
   temporal property; every evaluator's host is `host::Watched` from `model::build_model` on) or read
   the clock (`intern::unrepeatable`, which nothing clears), a new run would do it again or see
@@ -116,19 +94,9 @@ bytes.
   finds another result: the verdict and counts are printed without the behaviour and a line on
   standard error says why. That report is built from the result with no behaviour, so it evaluates
   nothing of the specification (an ALIAS was evaluated there once, and printed or ran its commands
-  twice). Never a behaviour that is not the search's own or the new run's, and never a verdict but
-  the search's.
-- **`-no-trace` (perf 1).** For a run that only needs the verdict, such as a mutant's: the report is
-  built from the result with no behaviour, as above, but with nothing on standard error, and no state
-  is archived (`queue::NO_TRACE`, which `archive_budget` reads as a budget of 0), so no new run is
-  ever needed. The output is the one without the flag less the behaviour's lines; a trace that is the
-  verdict's own subject (an initial state that violates an invariant or a property, or whose
-  evaluation failed: `cli::trace_is_subject`) is still printed within the verdict. Nothing evaluates
-  an ALIAS, so its commands do not run (AliasEffectsWorkers, LivenessAliasEffects:
-  `<Case>.notrace.out`). The search is the same search: the flag changes what is written, not what
-  is explored. The new search of `exact_run` already stops where the first one stopped, at the
-  violation, which is why it cost a whole first search; it now runs only when the archive is given
-  up, and never with `-no-trace`.
+  twice). With workers and every state held, a search that ran a command prints the behaviour the
+  workers found, from the states it holds. Never a behaviour that is not the search's own or the new
+  run's, and never a verdict but the search's.
 - **Evaluation.** Every evaluation starts at call depth 0, and a failed one no longer leaves the
   depth raised (it did, so an evaluation after an invariant failed deep in a recursion hit the
   recursion limit). Whether a state is in the model (constraints at the successor's level, action
@@ -149,18 +117,16 @@ bytes.
   of them, in an interval and in Nat, Int and STRING, and an untyped one is in none. The queue writes
   a union, intersection or UNION as it is and computes nothing on reading. Everything else a cache
   holds changes only speed.
-- **With workers**, the verdict and counts are the search's, and the behaviour is the one the workers
-  found, printed from their states, as 0.4.1 prints it with as many workers (perf 1; rounds 4 and 5
-  printed one worker's report from a new search). It can differ from one worker's in the way 0.4.1's
-  workers do: each thread has its own step cache, which finds an entry by the values a step reads, so
-  `z' = y` gives one thread `1..3` and another `{1, 2, 3}`, and a step that reads ToString(z) is taken
-  by one and not the other; and each thread caches a definition when it first evaluates it, so a
-  filter reading TLCGet("level") holds other elements. Which worker gets there first decides, so such
-  a specification can print another behaviour from one run to the next, as with 0.4.1 and TLC. Where
-  the new run still prints a report (a dropped state the archive does not hold), the report of the
-  violation is one worker's when the new run finds the same violation with the same counts at the same
-  point, and otherwise the search's own report without the behaviour, with a line on standard error.
-  With one worker both are 0.4.1's.
+- **With workers**, the verdict and counts are the search's, and what it printed up to the
+  violation (initial states, progress, the start of the temporal checking, PrintT) is its own; the
+  report of the violation is one worker's when the new run finds the same violation with the same
+  counts at the same point, and otherwise the search's own report without the behaviour, with a line
+  on standard error. A search that finds no violation reports what the workers found. Each can
+  differ from one worker's in the way 0.4.1's workers do: each thread has its own step cache, which
+  finds an entry by the values a step reads, so `z' = y` gives one thread `1..3` and another
+  `{1, 2, 3}`, and a step that reads ToString(z) is taken by one and not the other; and each thread
+  caches a definition when it first evaluates it, so a filter reading TLCGet("level") holds other
+  elements. With one worker both are 0.4.1's.
 - **Order-dependent specifications.** Once the search evaluates something whose result depends on
   the order of exploration or on the outside world (TLCSet, TLCGet of a register or statistic,
   RandomElement, JavaTime, a file read, written or tested for, a command run), every state from then
@@ -169,11 +135,9 @@ bytes.
   without running anything again.
 - **Liveness and `-dump`** need the whole graph, so they keep every state, serialized and spilled
   past the budget. They no longer rebuild every state as a value at the end of the search. Liveness
-  decodes every state once, in id order, each sharing with its parent (decoded before it) every
-  variable encoded as the parent's, as the search's own states share the variables a step leaves
-  untouched (perf 1, `Liveness::preload`): about what the states take as values with one worker, where
-  each decoded alone took several times that. Past the queue's budget it gives that up and decodes
-  states through a table sized by the budget, some of them again.
+  decodes states through a table sized by the budget. When all decoded states fit, each is decoded
+  once, as before. When they do not, memory stays within the budget and some states are decoded
+  again.
 - **Simulation and `conform`** keep their own paths (a behaviour at a time).
 - `-workers N` gives the same ids, counts, traces and graph as one worker, as before.
 
@@ -645,455 +609,6 @@ out at 60 s on both sides. `npm test`: 42 of 42, community fixtures 21 of 21, wo
 replay 70 of 70, membership 2832 of 2832. Nothing here touches the search loop but for the removal of
 the limits it polled, so the round-4 measurements stand.
 
-## Perf 1: the second search, and what else cost time
-
-Release 1 (minds-0.4.1.1) took 38 s on TLC's test model Calculator where 0.4.1 takes 18 s, and 1.65x
-0.4.1's time on the violating Minds rows at one worker (round 4's table). Calculator is not a passing
-model: x overflows TLC's 32-bit integers at depth 32, after 31,276,327 states, so it ends in an error
-with a 32-state behaviour most of whose states release 1 had dropped.
-
-### Where the time went
-
-Every commit built the same way (`cargo build --release`, Rust 1.100.1, glibc, mimalloc) and timed in
-one E2B copy per benchmark (8 vCPU, 15 GB), builds alternating, three runs each (`harness/bench.ts`:
-wall seconds, peak RSS from wait4 and the sampled process tree). The pinned 0.4.1 and release 1 musl
-binaries (v041-musl, rel1-musl) ran beside the local builds and match them. Medians of three runs in
-seconds, with the ratio to 875466d in the same mode; 082be6a, 0307572, bd3c069 and bc3b135, the
-frontier's own commits before dab87ae, were timed on Calculator and MCNanoMedium only:
-
-One worker:
-
-| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| v041-musl | 23.0 (1.08x) | 16.9 (1.00x) | 59.1 (1.01x) | 55.2 (1.02x) |  |  |  |  | 121.2 (1.00x) |
-| 875466d | 21.3 (1.00x) | 16.9 (1.00x) | 58.6 (1.00x) | 54.1 (1.00x) | 115.5 (1.00x) | 130.8 (1.00x) | 178.9 (1.00x) | 10.8 (1.00x) | 120.8 (1.00x) |
-| dbc21e4 | 21.0 (0.99x) | 16.7 (0.99x) | 58.2 (0.99x) | 54.8 (1.01x) | 112.4 (0.97x) | 131.4 (1.00x) | 179.1 (1.00x) | 10.8 (1.00x) | 120.3 (1.00x) |
-| 5aff66f | 20.7 (0.97x) | 16.9 (1.00x) | 58.3 (0.99x) | 55.3 (1.02x) | 112.3 (0.97x) | 132.4 (1.01x) | 179.6 (1.00x) | 10.4 (0.96x) | 120.2 (1.00x) |
-| 082be6a | 21.2 (1.00x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
-| 0307572 | 22.4 (1.05x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
-| bd3c069 | 22.6 (1.06x) | 16.6 (0.99x) |  |  |  |  |  |  |  |
-| bc3b135 | 21.1 (0.99x) | 16.9 (1.00x) |  |  |  |  |  |  |  |
-| dab87ae | 20.2 (0.95x) | 17.0 (1.01x) | 58.4 (1.00x) | 56.0 (1.04x) | 112.5 (0.97x) | 132.0 (1.01x) | 177.8 (0.99x) | 10.7 (0.99x) | 121.8 (1.01x) |
-| 0a94896 | 20.0 (0.94x) | 17.1 (1.01x) | 59.7 (1.02x) | 55.4 (1.02x) | 112.2 (0.97x) | 130.4 (1.00x) | 176.3 (0.99x) | 11.1 (1.02x) | 122.9 (1.02x) |
-| aca0f15 | 20.5 (0.96x) | 16.8 (0.99x) | 59.6 (1.02x) | 55.3 (1.02x) | 112.2 (0.97x) | 131.1 (1.00x) | 176.2 (0.98x) | 10.7 (0.99x) | 123.5 (1.02x) |
-| 95bf3d3 | 40.3 (1.90x) | 16.7 (0.99x) | 59.3 (1.01x) | 55.2 (1.02x) | 113.1 (0.98x) | 262.4 (2.01x) | 174.7 (0.98x) | 22.3 (2.06x) | 246.2 (2.04x) |
-| 9d3f6f8 | 38.8 (1.83x) | 16.5 (0.98x) | 59.9 (1.02x) | 55.8 (1.03x) | 112.1 (0.97x) | 262.6 (2.01x) | 178.5 (1.00x) | 21.7 (2.01x) | 244.1 (2.02x) |
-| 10b13d6 | 38.8 (1.83x) | 16.7 (0.99x) | 60.1 (1.03x) | 55.7 (1.03x) | 112.5 (0.97x) | 263.7 (2.02x) | 175.8 (0.98x) | 22.8 (2.11x) | 243.2 (2.01x) |
-| rel1-musl | 39.5 (1.86x) | 16.7 (0.99x) | 60.8 (1.04x) | 55.7 (1.03x) |  |  |  |  | 243.6 (2.02x) |
-
-With `-workers 4`:
-
-| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| v041-musl | 14.0 (1.23x) | 5.0 (1.02x) | 36.5 (1.03x) | 35.7 (1.05x) |  |  |  |  | 44.7 (1.03x) |
-| 875466d | 11.4 (1.00x) | 4.9 (1.00x) | 35.5 (1.00x) | 34.2 (1.00x) | 41.8 (1.00x) | 34.6 (1.00x) | 50.4 (1.00x) | 5.1 (1.00x) | 43.4 (1.00x) |
-| dbc21e4 | 11.3 (0.99x) | 4.9 (1.00x) | 35.3 (1.00x) | 35.4 (1.04x) | 42.0 (1.01x) | 34.5 (1.00x) | 50.6 (1.01x) | 5.1 (1.01x) | 43.2 (1.00x) |
-| 5aff66f | 12.2 (1.07x) | 4.9 (1.00x) | 35.6 (1.00x) | 35.3 (1.03x) | 42.1 (1.01x) | 34.3 (0.99x) | 49.8 (0.99x) | 5.0 (0.99x) | 42.7 (0.98x) |
-| 082be6a | 11.1 (0.97x) | 4.9 (1.00x) |  |  |  |  |  |  |  |
-| 0307572 | 11.4 (1.00x) | 5.0 (1.01x) |  |  |  |  |  |  |  |
-| bd3c069 | 11.2 (0.98x) | 4.9 (1.00x) |  |  |  |  |  |  |  |
-| bc3b135 | 10.9 (0.96x) | 5.0 (1.02x) |  |  |  |  |  |  |  |
-| dab87ae | 11.1 (0.97x) | 5.0 (1.02x) | 37.7 (1.06x) | 43.1 (1.26x) | 43.2 (1.04x) | 33.5 (0.97x) | 46.7 (0.93x) | 4.1 (0.82x) | 36.9 (0.85x) |
-| 0a94896 | 11.3 (0.99x) | 4.9 (1.01x) | 38.3 (1.08x) | 43.3 (1.27x) | 43.0 (1.03x) | 33.5 (0.97x) | 46.8 (0.93x) | 4.0 (0.79x) | 37.9 (0.87x) |
-| aca0f15 | 11.6 (1.01x) | 5.0 (1.01x) | 37.9 (1.07x) | 43.0 (1.26x) | 43.2 (1.03x) | 33.4 (0.97x) | 47.3 (0.94x) | 4.1 (0.82x) | 38.2 (0.88x) |
-| 95bf3d3 | 31.0 (2.71x) | 4.8 (0.98x) | 38.3 (1.08x) | 43.2 (1.26x) | 43.6 (1.04x) | 164.2 (4.74x) | 221.3 (4.40x) | 15.2 (2.99x) | 160.3 (3.69x) |
-| 9d3f6f8 | 31.1 (2.72x) | 4.8 (0.98x) | 38.9 (1.10x) | 46.9 (1.37x) | 43.8 (1.05x) | 164.6 (4.75x) | 224.4 (4.46x) | 15.4 (3.03x) | 159.7 (3.68x) |
-| 10b13d6 | 31.6 (2.77x) | 4.9 (1.00x) | 38.8 (1.09x) | 42.9 (1.25x) | 43.8 (1.05x) | 164.2 (4.74x) | 223.8 (4.45x) | 14.9 (2.95x) | 158.8 (3.66x) |
-| rel1-musl | 34.3 (3.00x) | 5.0 (1.02x) | 39.8 (1.12x) | 43.6 (1.27x) |  |  |  |  | 161.1 (3.71x) |
-
-With `-frontier-mb 0`, which commits before 0307572 do not have (ratio to 875466d at one worker):
-
-| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0307572 | 35.7 (1.68x) | 19.7 (1.17x) |  |  |  |  |  |  |  |
-| bd3c069 | 37.2 (1.75x) | 19.6 (1.16x) |  |  |  |  |  |  |  |
-| bc3b135 | 35.2 (1.66x) | 19.9 (1.18x) |  |  |  |  |  |  |  |
-| dab87ae | 35.9 (1.69x) | 19.6 (1.16x) | 73.2 (1.25x) | 105.2 (1.95x) | 122.6 (1.06x) | 135.5 (1.04x) | 184.6 (1.03x) | 15.6 (1.45x) | 137.6 (1.14x) |
-| 0a94896 | 39.9 (1.88x) | 19.5 (1.16x) | 72.5 (1.24x) | 103.1 (1.91x) | 124.6 (1.08x) | 135.9 (1.04x) | 185.1 (1.03x) | 15.4 (1.42x) | 140.2 (1.16x) |
-| aca0f15 | 36.9 (1.74x) | 19.5 (1.16x) | 72.5 (1.24x) | 106.0 (1.96x) | 121.4 (1.05x) | 136.9 (1.05x) | 186.5 (1.04x) | 15.2 (1.41x) | 140.9 (1.17x) |
-| 95bf3d3 | 57.1 (2.68x) | 19.7 (1.17x) | 72.5 (1.24x) | 104.1 (1.92x) | 124.7 (1.08x) | 269.0 (2.06x) | 187.6 (1.05x) | 26.7 (2.47x) | 260.4 (2.16x) |
-| 9d3f6f8 | 57.1 (2.69x) | 19.5 (1.16x) | 72.8 (1.24x) | 105.1 (1.94x) | 124.1 (1.07x) | 265.3 (2.03x) | 187.9 (1.05x) | 27.5 (2.54x) | 262.8 (2.18x) |
-| 10b13d6 | 56.8 (2.67x) | 19.4 (1.15x) | 72.4 (1.23x) | 106.1 (1.96x) | 127.2 (1.10x) | 268.7 (2.05x) | 184.0 (1.03x) | 26.6 (2.46x) | 259.8 (2.15x) |
-| rel1-musl | 62.0 (2.92x) | 19.9 (1.18x) | 73.7 (1.26x) | 102.8 (1.90x) |  |  |  |  | 263.9 (2.19x) |
-
-With `-workers 4 -frontier-mb 0` (ratio to 875466d with 4 workers):
-
-| commit | Calculator | MCNanoMedium | first_upload_link_unordered | keyless_ring_one | roll_relink_stamped | owner_day | mutant_fact_without_stamp | mutant_take_per_run | mutant_person_snapchat_no_stranded_pass |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0307572 | 12.7 (1.11x) | 21.0 (4.29x) |  |  |  |  |  |  |  |
-| bd3c069 | 13.0 (1.14x) | 21.0 (4.29x) |  |  |  |  |  |  |  |
-| bc3b135 | 14.9 (1.31x) | 21.2 (4.33x) |  |  |  |  |  |  |  |
-| dab87ae | 13.1 (1.15x) | 21.1 (4.32x) | 78.9 (2.22x) | 109.0 (3.19x) | 126.5 (3.03x) | 140.8 (4.06x) | 192.8 (3.83x) | 16.5 (3.24x) | 146.9 (3.39x) |
-| 0a94896 | 14.2 (1.24x) | 21.3 (4.34x) | 77.8 (2.19x) | 112.4 (3.29x) | 127.3 (3.05x) | 136.9 (3.95x) | 192.3 (3.82x) | 17.0 (3.35x) | 148.1 (3.41x) |
-| aca0f15 | 14.3 (1.25x) | 21.2 (4.33x) | 80.0 (2.25x) | 112.9 (3.30x) | 127.3 (3.05x) | 137.4 (3.97x) | 190.9 (3.79x) | 16.4 (3.23x) | 148.3 (3.42x) |
-| 95bf3d3 | 32.5 (2.84x) | 21.0 (4.28x) | 79.1 (2.23x) | 110.8 (3.24x) | 128.7 (3.08x) | 270.3 (7.80x) | 368.6 (7.32x) | 27.9 (5.50x) | 270.3 (6.23x) |
-| 9d3f6f8 | 32.7 (2.87x) | 21.1 (4.30x) | 79.8 (2.25x) | 109.5 (3.20x) | 126.6 (3.03x) | 267.4 (7.72x) | 372.7 (7.40x) | 27.8 (5.48x) | 272.4 (6.28x) |
-| 10b13d6 | 31.8 (2.79x) | 21.2 (4.33x) | 79.3 (2.23x) | 110.1 (3.22x) | 129.1 (3.09x) | 268.0 (7.74x) | 371.9 (7.39x) | 28.1 (5.55x) | 272.3 (6.28x) |
-| rel1-musl | 34.5 (3.02x) | 21.3 (4.34x) | 80.3 (2.26x) | 112.4 (3.29x) |  |  |  |  | 270.1 (6.22x) |
-
-Rounds 0 to 3 cost nothing at one worker. Round 4 (95bf3d3), the new search that prints a behaviour of
-dropped states (`cli::exact_run`), doubles every row whose behaviour needs a dropped state: it searches
-again, with one worker, up to the violation. With workers the total is 2.7x to 4.8x, since that new
-search has one worker; release 1 ran it after every violation the workers found. Calculator's first
-search alone (the new search switched off, `EVERYSTATE_TRACE_TIMEOUT=0`) takes what 0.4.1 takes, within
-the huge-page noise below: 18.2 against 18.0 s in one copy, 21.1 against 17.4 s in another (five and
-seven runs). Separately, round 1 (dab87ae) made keyless_ring_one, a passing row with a temporal
-property, 1.26x slower with workers: the parallel search itself takes the same 17.5 to 18.1 s on 0.4.1,
-release 1 and this branch (EVERYSTATE_PAR_DEBUG); the rest is liveness reading the workers' states
-(below).
-
-### Profiles
-
-`perf record -F 997` on the profiling builds, in E2B copies (perf from linux-tools-generic, libc6-dbg
-for libc's symbols, call graphs with `--call-graph dwarf`):
-
-- Calculator, release 1: the second search's work doubles every function of the search; nothing else
-  is new. With the archive (be5652a), 16 to 18 % of the time showed in `__memmove_evex_unaligned_erms`
-  under `Archive::push`; serializing in place moved the same samples to `row_fingerprint`. The time
-  followed transparent huge pages (madvise mode on the copies): the same build took 18 or 22 s as the
-  kernel did or did not back the 768 MB fingerprint table with huge pages (AnonHugePages read at 14 s:
-  700 to 790 MB fast, 550 to 600 MB slow). The limiter was memory latency on the fingerprint set's 92
-  million lookups, not the archive.
-- The Minds rows (owner-sync wide_frame_partial, roll_relink_catchup, send-once gpt_mail_legacy): the
-  same profile as 0.4.1 function for function, plus `ser_value` and `ser_var` (1 to 8 %) once the
-  archive serialized every state; with the archive off the large violating rows take 0.93x to 1.00x of
-  0.4.1's time.
-- keyless_ring_one with workers: liveness decoded each state many times. Decoded alone a state is
-  several times larger than the search held it (the variables a step leaves untouched are shared with
-  the parent in the search, copied in each decoded state), so the table sized by the budget held a third
-  of them.
-
-### Changes, each with its gain
-
-Medians of five runs (Calculator, MCNanoMedium) or three to five (Minds rows), the commit against the
-one before it in the same copy:
-
-| commit | change | gain |
-|---|---|---|
-| be5652a | the archive: a behaviour is printed from the states the search found, read back from disk, never from a second search; with workers, the workers' behaviour, as 0.4.1 prints it with as many workers | Calculator 46.3 -> 26.6 s at one worker, 36.2 -> 15.0 s with 4, 57.6 -> 38.9 s at `-frontier-mb 0` |
-| 8e9ee61 | a spilled batch read back whole when read in order | Calculator at `-frontier-mb 0` 38.9 -> 27.4 s |
-| 7c97596 | the workers get at least 1 MB of a level at a time | MCNanoMedium at `-workers 4 -frontier-mb 0` 22.6 -> 6.4 s; Calculator 19.6 -> 16.0 s |
-| 7b95f6a | the fingerprint-set slots of a state's successors prefetched before the lookups (it evaluated later successors' filters first: fixed in speed 1, fix 1) | Calculator 26.3 -> 19.6 s at one worker, 28.8 -> 19.6 s at `-frontier-mb 0` |
-| 97a4be6 | the same in the workers (and at the parent's level: fixed in speed 1, fix 1) | Calculator with 4 workers 15.2 -> 14.5 s |
-| 582810d | the merge prefetches the slot of the entry 16 ahead | Calculator with 4 workers 12.8 -> 10.7 s (7 runs) |
-| bbaf0c2 | the archive keeps a successor as the variables it does not share with its parent | connector-leader mutant_take_per_run 12.1 -> 11.2 s, invite-nudge late_retry_no_once 12.6 -> 12.1 s |
-| c519757 | a state archived when it is expanded, not when it is found | no measurable time; 24 to 43 % fewer states written on the large violating rows |
-| 487d7b2 | a variable and a function's domain serialized in place (the same bytes) | no measurable time at one worker; connector-leader with 4 workers 4.5 -> 4.3 s |
-| 078977a | liveness decodes every state once, sharing what a step left untouched with the parent | keyless_ring_one with 4 workers 46.4 -> 30.6 s (0.4.1: 34.9 s); extsync-v4 first_upload_link_unordered 38.5 -> 34.0 s (0.4.1: 34.8 s) |
-| 0cd18f6 | `-no-trace`: the verdict and counts without the behaviour, so no state is archived and no new search runs | the 134 violating rows 96.1 -> 93.9 s at one worker (0.4.1: 94.0 s), 35.5 -> 34.2 s with 4 (0.4.1: 38.2 s); wide_frame_partial 215.4 -> 205.5 s at one worker (0.4.1: 205.5 s) |
-
-Tried and dropped, no measurable gain: reusing the archive's batch buffers, and serializing a state into
-the archive's batch directly instead of through a buffer (both kept the 16 % of memmove samples, which
-moved elsewhere); the time was the fingerprint set's memory stalls, which the prefetch addressed.
-
-### Results
-
-The final build (078977a; 0cd18f6 adds only `-no-trace`) against 0.4.1 (875466d) and release 1
-(10b13d6): one E2B copy (8 vCPU, 15 GB) per two benchmarks, the builds in turn, five runs each
-(three for snapchat_no_stranded_pass and wide_frame_partial, whose five-run copy ran out of time),
-medians of the wall time and of the peak RSS. The Minds rows are the five slowest passing and the
-five slowest violating rows. 0.4.1 has no `-frontier-mb`: in the `-frontier-mb 0` modes its column
-is its time without the flag, holding every state in memory.
-
-| bench | mode | 0.4.1 | release 1 | fix | fix / 0.4.1 | fix / release 1 |
-|---|---|---:|---:|---:|---:|---:|
-| Calculator | w1 | 17.8 s, 3,476 MB | 40.9 s, 3,187 MB | 18.9 s, 2,216 MB | 1.07x | 0.46x |
-| Calculator | w1f0 | (17.8 s, no -frontier-mb) | 61.9 s, 3,187 MB | 22.1 s, 1,701 MB | 1.24x | 0.36x |
-| Calculator | w4 | 11.6 s, 2,848 MB | 29.8 s, 3,187 MB | 10.7 s, 2,478 MB | 0.92x | 0.36x |
-| Calculator | w4f0 | (11.6 s, no -frontier-mb) | 37.3 s, 3,187 MB | 10.8 s, 1,757 MB | 0.93x | 0.29x |
-| MCNanoMedium | w1 | 16.8 s, 616 MB | 16.7 s, 557 MB | 16.8 s, 565 MB | 1.00x | 1.00x |
-| MCNanoMedium | w1f0 | (16.8 s, no -frontier-mb) | 19.8 s, 47 MB | 20.0 s, 47 MB | 1.19x | 1.01x |
-| MCNanoMedium | w4 | 5.0 s, 410 MB | 4.8 s, 294 MB | 5.1 s, 321 MB | 1.01x | 1.04x |
-| MCNanoMedium | w4f0 | (5.0 s, no -frontier-mb) | 21.5 s, 56 MB | 6.0 s, 65 MB | 1.20x | 0.28x |
-| gpt_mail_legacy | w1 | 180.7 s, 2,101 MB | 181.9 s, 464 MB | 186.9 s, 467 MB | 1.03x | 1.03x |
-| gpt_mail_legacy | w1f0 | (180.7 s, no -frontier-mb) | 204.2 s, 120 MB | 204.9 s, 123 MB | 1.13x | 1.00x |
-| gpt_mail_legacy | w4 | 55.2 s, 1,624 MB | 54.1 s, 408 MB | 57.6 s, 426 MB | 1.04x | 1.06x |
-| gpt_mail_legacy | w4f0 | (55.2 s, no -frontier-mb) | 223.1 s, 151 MB | 73.2 s, 166 MB | 1.33x | 0.33x |
-| roll_relink_catchup | w1 | 123.7 s, 953 MB | 125.7 s, 951 MB | 124.0 s, 947 MB | 1.00x | 0.99x |
-| roll_relink_catchup | w1f0 | (123.7 s, no -frontier-mb) | 134.3 s, 219 MB | 133.2 s, 223 MB | 1.08x | 0.99x |
-| roll_relink_catchup | w4 | 45.6 s, 2,649 MB | 46.9 s, 2,755 MB | 44.9 s, 1,295 MB | 0.98x | 0.96x |
-| roll_relink_catchup | w4f0 | (45.6 s, no -frontier-mb) | 136.6 s, 250 MB | 60.9 s, 253 MB | 1.34x | 0.45x |
-| first_upload_link_unordered | w1 | 58.4 s, 1,642 MB | 59.4 s, 1,608 MB | 58.4 s, 1,625 MB | 1.00x | 0.98x |
-| first_upload_link_unordered | w1f0 | (58.4 s, no -frontier-mb) | 73.1 s, 519 MB | 71.8 s, 530 MB | 1.23x | 0.98x |
-| first_upload_link_unordered | w4 | 35.0 s, 3,404 MB | 38.2 s, 2,158 MB | 33.1 s, 2,133 MB | 0.95x | 0.87x |
-| first_upload_link_unordered | w4f0 | (35.0 s, no -frontier-mb) | 75.6 s, 544 MB | 39.8 s, 574 MB | 1.14x | 0.53x |
-| keyless_ring_one | w1 | 54.0 s, 807 MB | 55.0 s, 806 MB | 54.5 s, 809 MB | 1.01x | 0.99x |
-| keyless_ring_one | w1f0 | (54.0 s, no -frontier-mb) | 103.4 s, 437 MB | 104.6 s, 443 MB | 1.94x | 1.01x |
-| keyless_ring_one | w4 | 35.3 s, 7,394 MB | 45.2 s, 5,062 MB | 29.7 s, 2,385 MB | 0.84x | 0.66x |
-| keyless_ring_one | w4f0 | (35.3 s, no -frontier-mb) | 111.9 s, 469 MB | 73.2 s, 470 MB | 2.07x | 0.65x |
-| roll_relink_stamped | w1 | 113.2 s, 857 MB | 115.4 s, 859 MB | 113.3 s, 859 MB | 1.00x | 0.98x |
-| roll_relink_stamped | w1f0 | (113.2 s, no -frontier-mb) | 125.0 s, 185 MB | 125.3 s, 187 MB | 1.11x | 1.00x |
-| roll_relink_stamped | w4 | 42.2 s, 2,440 MB | 43.7 s, 2,530 MB | 40.9 s, 1,184 MB | 0.97x | 0.94x |
-| roll_relink_stamped | w4f0 | (42.2 s, no -frontier-mb) | 129.3 s, 218 MB | 56.5 s, 219 MB | 1.34x | 0.44x |
-| owner_day | w1 | 132.1 s, 1,401 MB | 265.5 s, 1,359 MB | 133.7 s, 433 MB | 1.01x | 0.50x |
-| owner_day | w1f0 | (132.1 s, no -frontier-mb) | 271.5 s, 1,359 MB | 136.9 s, 68 MB | 1.04x | 0.50x |
-| owner_day | w4 | 34.5 s, 756 MB | 166.3 s, 1,359 MB | 34.2 s, 325 MB | 0.99x | 0.21x |
-| owner_day | w4f0 | (34.5 s, no -frontier-mb) | 269.8 s, 1,359 MB | 36.6 s, 120 MB | 1.06x | 0.14x |
-| mutant_fact_without_stamp | w1 | 180.9 s, 1,001 MB | 181.3 s, 988 MB | 181.5 s, 990 MB | 1.00x | 1.00x |
-| mutant_fact_without_stamp | w1f0 | (180.9 s, no -frontier-mb) | 184.0 s, 250 MB | 183.1 s, 256 MB | 1.01x | 1.00x |
-| mutant_fact_without_stamp | w4 | 51.0 s, 6,181 MB | 222.6 s, 1,000 MB | 47.6 s, 1,472 MB | 0.93x | 0.21x |
-| mutant_fact_without_stamp | w4f0 | (51.0 s, no -frontier-mb) | 369.9 s, 1,001 MB | 57.6 s, 304 MB | 1.13x | 0.16x |
-| mutant_take_per_run | w1 | 10.6 s, 901 MB | 21.6 s, 866 MB | 10.9 s, 471 MB | 1.03x | 0.51x |
-| mutant_take_per_run | w1f0 | (10.6 s, no -frontier-mb) | 26.3 s, 865 MB | 14.7 s, 76 MB | 1.38x | 0.56x |
-| mutant_take_per_run | w4 | 5.0 s, 1,565 MB | 15.0 s, 866 MB | 4.4 s, 444 MB | 0.87x | 0.29x |
-| mutant_take_per_run | w4f0 | (5.0 s, no -frontier-mb) | 27.6 s, 866 MB | 5.5 s, 109 MB | 1.09x | 0.20x |
-| mutant_person_snapchat_no_stranded_pass | w1 | 121.7 s, 2,577 MB | 246.9 s, 2,549 MB | 127.1 s, 1,891 MB | 1.04x | 0.51x |
-| mutant_person_snapchat_no_stranded_pass | w1f0 | (121.7 s, no -frontier-mb) | 269.2 s, 2,549 MB | 139.8 s, 269 MB | 1.15x | 0.52x |
-| mutant_person_snapchat_no_stranded_pass | w4 | 43.6 s, 8,988 MB | 160.8 s, 2,549 MB | 38.1 s, 1,288 MB | 0.87x | 0.24x |
-| mutant_person_snapchat_no_stranded_pass | w4f0 | (43.6 s, no -frontier-mb) | 273.2 s, 2,549 MB | 48.8 s, 310 MB | 1.12x | 0.18x |
-| wide_frame_partial | w1 | 205.5 s, 2,700 MB | 412.9 s, 2,691 MB | 215.4 s, 984 MB | 1.05x | 0.52x |
-| wide_frame_partial | w1f0 | (205.5 s, no -frontier-mb) | 427.8 s, 2,691 MB | 222.0 s, 75 MB | 1.08x | 0.52x |
-| wide_frame_partial | w4 | 58.3 s, 3,352 MB | 261.6 s, 2,691 MB | 58.0 s, 458 MB | 1.00x | 0.22x |
-| wide_frame_partial | w4f0 | (58.3 s, no -frontier-mb) | 435.6 s, 2,691 MB | 84.4 s, 121 MB | 1.45x | 0.19x |
-
-`-no-trace` on the large violating rows, in the same copies (three runs):
-
-| bench | mode | 0.4.1 | release 1 | fix | fix -no-trace | fix / 0.4.1 | -no-trace / 0.4.1 | fix / release 1 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| owner_day | w1 | 132.0 s, 1,401 MB | 267.4 s, 1,359 MB | 133.9 s, 433 MB | 131.8 s, 431 MB | 1.01x | 1.00x | 0.50x |
-| owner_day | w4 | 34.5 s, 756 MB | 167.1 s, 1,359 MB | 34.4 s, 321 MB | 34.0 s, 324 MB | 1.00x | 0.98x | 0.21x |
-| mutant_take_per_run | w1 | 10.5 s, 901 MB | 21.5 s, 866 MB | 10.8 s, 471 MB | 10.4 s, 469 MB | 1.02x | 0.99x | 0.50x |
-| mutant_take_per_run | w4 | 5.0 s, 1,566 MB | 15.4 s, 859 MB | 4.2 s, 455 MB | 3.9 s, 439 MB | 0.83x | 0.77x | 0.27x |
-| mutant_person_snapchat_no_stranded_pass | w1 | 121.7 s, 2,577 MB | 246.9 s, 2,549 MB | 127.1 s, 1,891 MB | 128.2 s, 1,887 MB | 1.04x | 1.05x | 0.51x |
-| mutant_person_snapchat_no_stranded_pass | w4 | 43.6 s, 8,988 MB | 160.8 s, 2,549 MB | 38.1 s, 1,288 MB | 37.3 s, 1,293 MB | 0.87x | 0.85x | 0.24x |
-| mutant_fact_without_stamp | w1 | 186.6 s, 1,001 MB | 184.3 s, 988 MB | 180.1 s, 989 MB | 181.9 s, 990 MB | 0.97x | 0.98x | 0.98x |
-| mutant_fact_without_stamp | w4 | 52.9 s, 6,181 MB | 232.9 s, 1,001 MB | 49.2 s, 1,472 MB | 51.2 s, 1,475 MB | 0.93x | 0.97x | 0.21x |
-| wide_frame_partial | w1 | 205.5 s, 2,700 MB | 412.9 s, 2,691 MB | 215.4 s, 984 MB | 205.5 s, 979 MB | 1.05x | 1.00x | 0.52x |
-| wide_frame_partial | w4 | 58.3 s, 3,352 MB | 261.6 s, 2,691 MB | 58.0 s, 458 MB | 55.7 s, 456 MB | 1.00x | 0.96x | 0.22x |
-
-cross-owner owner_sends (passing, 27,293,164 states; Modal xlarge, runs as stated):
-
-| mode | 0.4.1 | release 1 | fix |
-|---|---:|---:|---:|
-| `-workers 4` (two runs) | 708.1 s, 36,939 MB | 694.0 s, 4,729 MB | 685.3 s, 4,248 MB (0.97x) |
-| one worker (one run) | 2,081 s, 30,679 MB | | 2,175 s, 7,782 MB (1.05x) |
-| `-workers 4 -frontier-mb 0` (one run) | | 2,912 s, 1,604 MB | 979 s, 1,678 MB |
-
-The Minds rows in all, the totals of each row's median of three runs (the 134 violating rows with
-and without `-no-trace` in one copy, the 30 larger passing rows in three):
-
-| rows | mode | 0.4.1 s | release 1 s | fix s | fix / 0.4.1 | fix / release 1 | rows over 1.2x | fix RSS / release 1 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| violating (134) | w1 | 94.0 | 157.2 | 96.1 | 1.02x | 0.61x | 0 | 0.82 |
-| violating (134) | w1f0 | 94.0 | 193.8 | 109.5 | 1.17x | 0.57x | 5 | 0.70 |
-| violating (134) | w4 | 38.2 | 127.9 | 35.5 | 0.93x | 0.28x | 0 | 0.76 |
-| violating (134) | w4f0 | 38.2 | 216.5 | 41.0 | 1.07x | 0.19x | 3 | 0.68 |
-| violating, -no-trace (134) | w1 | 94.0 | 157.2 | 93.9 | 1.00x | 0.60x | 0 | 0.82 |
-| violating, -no-trace (134) | w1f0 | 94.0 | 193.8 | 107.2 | 1.14x | 0.55x | 5 | 0.70 |
-| violating, -no-trace (134) | w4 | 38.2 | 127.9 | 34.2 | 0.90x | 0.27x | 0 | 0.76 |
-| violating, -no-trace (134) | w4f0 | 38.2 | 216.5 | 39.3 | 1.03x | 0.18x | 1 | 0.68 |
-| passing (30) | w1 | 302.9 | 309.3 | 304.4 | 1.00x | 0.98x | 0 | 1.00 |
-| passing (30) | w1f0 | 302.9 | 386.7 | 369.7 | 1.22x | 0.96x | 9 | 1.01 |
-| passing (30) | w4 | 148.3 | 147.9 | 141.3 | 0.95x | 0.96x | 0 | 0.59 |
-| passing (30) | w4f0 | 148.3 | 402.5 | 191.0 | 1.29x | 0.47x | 13 | 1.03 |
-
-In the modes 0.4.1 has, the fix is within 3% of 0.4.1's time in total at one worker (the 30 passing rows
-1.005x, the five slowest 1.013x, the 134 violating rows 1.02x, the five slowest 1.03x) and under it with
-4 workers (0.93x to 0.97x), with no row over 1.2x; with `-no-trace` the violating rows take 0.4.1's time
-(1.00x at one worker) or less (0.90x and 0.94x with 4). What is left is the archive's writes, on a row
-whose states pass the keep budget: wide_frame_partial takes 215.4 s with the archive and 205.5 s with
-`-no-trace` (0.4.1: 205.5 s), gpt_mail_legacy 185.8 s with it and 179.9 s without it
-(`EVERYSTATE_ARCHIVE_MB=0`; 0.4.1: 178.9 s, four runs), invite-nudge late_retry_no_once 1.12x.
-snapchat_no_stranded_pass is 1.04x at one worker with and without `-no-trace`, within the runs' spread
-and not explained. owner_sends takes 1.05x at one worker (one run) with a quarter of 0.4.1's memory.
-
-At `-frontier-mb 0`, every state is written to disk and read back, which 0.4.1 never does: the fix
-takes release 1's time or less on every row there, but some rows take over 1.2x of 0.4.1's time in
-memory. The largest are passing rows with a temporal property (owner-effects store_edit_replica,
-mind-mail asks_nothing_read: 2.5x to 3.1x), where liveness decodes states from disk again and
-again: the preload is bounded by the frontier budget, 0 here, so liveness falls back to release 1's
-table of 4,096 decoded states. The rest spend their time writing every state to disk and reading it
-back.
-
-Peak RSS: the totals are under release 1's or within 3% of them in every mode (passing 0.59 to 1.03 of
-release 1's, violating 0.68 to 0.82), and far under 0.4.1's with workers. Three passing rows peak higher
-than release 1 with workers, all under 0.4.1 (`-workers 4`, per commit in one copy): image-retention
-rolled_keeps_running_image_with_breaker 181 to 317 MB from 078977a (the liveness preload; 0.4.1: 497
-MB), mind-mail-held as_built 253 to 313 MB and inventory-reuse solo_no_share 235 to 257 MB from 7c97596
-(a worker's slice of at least 1 MB; 0.4.1: 406 and 269 MB).
-
-### Same results
-
-The final build (078977a; f821530 changes only the fuzzer, 0cd18f6 adds only `-no-trace`), on E2B
-copies:
-
-- `npm test` on 0cd18f6: 47 of 47 node tests (the tlc-parity grid with except-key-type's EXCEPT
-  cells among them), community fixtures 21 of 21 (FiniteSetsExtTests blocked, as listed), workers 27
-  of 27, replay 70 of 70 in each of its ten modes (the no-archive and `-no-trace` modes included),
-  membership 2832 of 2832; 078977a passed the same, replay in its six modes then.
-- `-no-trace` on the Minds rows, against 0.4.1's output less the behaviour: the 134 violating rows
-  at one worker, `-frontier-mb 0`, `-workers 4` and `-workers 4 -frontier-mb 0`, 536 of 536;
-  send-once's four largest violating rows the same four ways, 16 of 16.
-- `test/replay-fuzz.mjs`, seeds 101 and 102, 10,000 specifications each, six modes against 0.4.1:
-  0 different in 20,000; 14,832 identical in all six modes. Counted apart by the rules above: 265
-  where, with no archive, the search ran a command or wrote a file and a behaviour of dropped states
-  is not printed (0.4.1's verdict, counts and files, each effect once); with workers, 530 passing and
-  1,088 violating as 0.4.1 with 3 workers, 118 as 0.4.1 with 3 workers before one worker's report,
-  595 where one worker finds another result, 126 level-reading definitions and 5 step-cache races;
-  2,132 with TLC's verdict and counts where 0.4.1 differs, 308 with an error where TLC fails at
-  another step or comparing other values first, and 1 with 0.4.1's error but for the order of a
-  union. The first run on 078977a counted two differences, F101004647 and F102006752: step-cache
-  races over a function set (`[{0} -> {1, 2}]` against its elements) that the family rule knew only
-  for intervals. f821530 widens the rule, and the rerun has none.
-- tlaplus/Examples (149 models up to 30 s): 149 of 149 at one worker, at `-frontier-mb 0` and at
-  `-workers 4 -frontier-mb 0` against 0.4.1 at one worker, and at `-workers 4 -frontier-mb 0` against
-  0.4.1 with 4 workers.
-- TLC's test-model directory (423 configurations, 60 s): 417 identical in each of the four ways. The
-  rest are those of earlier rounds: Github710b, an unbounded model that 0.4.1 ends in a failed 2 GB
-  allocation and this build runs to the time limit; EmptySetEqAssume, where everystate fails as TLC
-  1.7.4 does and 0.4.1 answered FALSE; and four or five that both time out on.
-- Minds rows against 0.4.1, whole outputs apart from times: the 134 violating rows at one worker,
-  `-frontier-mb 0`, `-workers 4`, `-workers 4 -frontier-mb 0` and the two `-frontier-mb 0` modes with
-  no archive (the rerun), 804 of 804; send-once's four largest violating rows the same six ways, 24 of
-  24; the 30 passing rows at one worker and `-frontier-mb 0` against 0.4.1 at one worker, 60 of 60,
-  and at `-workers 4` and `-workers 4 -frontier-mb 0` against 0.4.1 with 4 workers, 60 of 60.
-
-## Speed 1, fix 1: the prefetch evaluated
-
-The review of 63db6db (Gemini, `VERIFY-speed-1-result.md`) found that 7b95f6a and 97a4be6 took every
-successor's fingerprint before the first was looked up, on the premise that a fingerprint is hashing
-only. It is not: hashing a lazy set enumerates it (`value_word` -> `composite_word` -> `SetV::elems`),
-which runs a filter's predicate. So a later successor's filter ran before an earlier successor's
-invariant, its `generated`/`distinct` counts or its error, and errors there were dropped (`.ok()`):
-
-- `TLCSet`/`TLCGet` in a later filter flipped verdicts both ways (a false pass TLC catches);
-- a zero-argument definition reading the level was cached at the parent's level;
-- `PrintT` and `IOExec` ran after the search had ended at a violation or an error, twice;
-- `SUBSET (1..25)` was enumerated where 0.4.1 stops at the violation before it (out of memory or
-  stopped, no verdict), and an interval of ten billion numbers was walked (14 s, 0.4.1: 10 ms);
-- the workers hashed at the parent's `TLCGet("level")`, before `level.set(lvl + 1)`.
-
-### The fix
-
-A successor is fingerprinted ahead of its turn only when that evaluates nothing (8783388, 66f08c4).
-`value::word_ahead` hashes a value as `value_word` does, through the same `Hasher::composite` with
-`AHEAD` set, and gives up (caching nothing for that value) where it would enumerate a lazy set whose
-elements are not computed yet, stream an interval of more than 2^16 numbers, or meet an operator or a
-lazy function. Any other successor is fingerprinted in its turn, where 0.4.1 does, after the
-successors before it, their invariants and counts. The workers set the level to the successors'
-before any of their fingerprints. The first version (8783388) walked a successor to decide, then hashed
-it, so a new composite value was traversed twice; on the violating Minds rows, where the prefetch saves
-nothing, that cost 2 to 8% (below), and 66f08c4 decides in the hashing itself.
-
-### Everything else this branch moved, batched or speculated
-
-Checked for a path to `elems()`, a filter, `TLCGet`, a host call or the counts:
-
-- 7b95f6a, the sequential prefetch, and 97a4be6, the workers': the bug, fixed.
-- 582810d, the merge's prefetch of the entry 16 ahead: reads fingerprints the workers computed (u64s).
-- 7c97596, a slice of at least 1 MB of a level for the workers: serializes states (`ser_state`, which
-  never enumerates: a filter has no serialized form and gives up) and reads spilled batches. It can hand
-  a level back to one worker earlier than before (`give_up(UNSENDABLE)` on a state it cannot
-  serialize), which evaluates nothing.
-- be5652a, bbaf0c2, c519757, the archive: serializes a state when it is released and decodes bytes on
-  readback; a behaviour printed from it evaluates its ALIAS as 0.4.1 does when it prints one.
-- 8e9ee61, a spilled batch read back once: bytes.
-- 487d7b2, serializing in place: bytes.
-- 078977a, the liveness preload: decodes states (no evaluation), sharing what a step left untouched as
-  the search shares it. Its vector was allocated before the budget check; dfec990 checks first (the
-  review's follow-up 2).
-- 0cd18f6, `-no-trace`: drops the behaviour, and with it the ALIAS 0.4.1 evaluates there (documented).
-- `hold`'s shared-variable mask: pointer comparisons.
-
-### Tests
-
-The review's repros are replay cases, in all ten modes: PrefetchWorkerLevel (P1), PrefetchTLCSetFalseFail
-(P2), PrefetchTLCSetFalsePass (P3), PrefetchDefinitionLevel (P4), PrefetchEffectsAfterViolation (P5),
-PrefetchPrintAfterViolation (P5b), PrefetchPrintAfterError (P6), PrefetchStatsCounts (P7),
-PrefetchHugeSubset (A8, 3 GB of address space, 20 s), PrefetchEffectsAfterError (L4), and
-PrefetchHugeInterval for the interval bound (5 s). All 11 fail on 63db6db and pass on the fix.
-PrefetchWorkerLevel is what 0.4.1 prints with as many workers: its one worker fingerprints at the
-parent's level and finds the violation, its workers do not (.3w.out, and .3w-mb0-noarch.out, the same).
-
-`test/replay-fuzz.mjs` has a family for it (`specPrefetch`, 1 spec in 8): a first successor that
-violates, fails, or reads a count, the level or a register, then successors whose filters print, run
-a command, set a register, read the level, a count or a level-reading definition, fail, or enumerate a
-large set (a print shows it), and sets that hash ahead. A successor holding a filter cannot be sent
-between threads, so its parent goes back to the sequential search: in 2 specs in 5 with workers, a
-level-reading successor equals an initial state at the successors' level only, so a worker finds it
-seen and keeps the state. Since the fuzzer compares every mode with 0.4.1 at one worker, a worker that
-hashes at the parent's level printed exactly that output and passed; where two runs of 0.4.1 with 3
-workers agree on another verdict than its one worker, a worker mode with one worker's verdict is now a
-difference.
-A seed now draws its family from 16 slots, not 14, so an F number from before 40dd639 (F41006414 under
-"How to reproduce", say) names another specification since.
-
-The fuzzer, `--base` 0.4.1, in E2B copies (six modes each; `--tlc` TLC 1.7.4):
-
-- red: on 63db6db, seed 201 (800 specifications) finds 15 differences, all in the new family, and the
-  11 specifications of seeds 211 and 212 where 0.4.1's workers find another result than its one worker
-  give 8 more, with workers only (the other 3 differ in counts or behaviour, not in verdict, which the
-  check leaves to the rules before it); the fix (66f08c4) finds none in either.
-- green: seeds 211 and 212, 10,000 specifications each, on 66f08c4: 0 different in 20,000; 15,444
-  identical in all six modes. The family's 2,549 specifications: 2,538 identical in all six modes, 11
-  as 0.4.1 prints them with 3 workers (all of the worker-level variant), none different.
-
-### What the safe prefetch keeps
-
-The same method as perf 1 (`harness/bench.ts`, one E2B copy per set, the builds in turn): 0.4.1
-(875466d), 63db6db (every successor ahead), the fix (66f08c4) and the fix with no successor ahead
-(66f08c4 with `row_fingerprint_ahead` answering None). Medians, seconds; the gain kept is (no prefetch
-- fix) / (no prefetch - 63db6db).
-
-Calculator, seven runs each (a noisy copy: 0.4.1 took 20.6 to 27.9 s at one worker):
-
-| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | gain kept |
-|---|---:|---:|---:|---:|---:|---:|
-| w1 | 24.0 | 20.5 | 21.6 | 27.3 | 0.90x | 84% |
-| w1f0 | (24.0, no -frontier-mb) | 23.4 | 22.8 | 31.5 | 0.95x | 107% |
-| w4 | 12.1 | 10.2 | 10.4 | 11.0 | 0.86x | 70% |
-| w4f0 | (12.1, no -frontier-mb) | 10.8 | 10.7 | 11.5 | 0.89x | 113% |
-
-In another copy, the first version (dfec990, five runs): 0.4.1 17.9 s, 63db6db 16.7 s, the fix 17.6 s,
-no prefetch 21.3 s at one worker (80%); 11.8, 10.4, 10.6 and 11.9 s with 4 workers (86%). At one worker
-the fix took about 1 s more than 63db6db in each of three copies (medians 17.6 against 16.7, 19.9
-against 18.0, 21.6 against 20.5 s), in the two copies of dfec990 in their fastest runs too (17.4 to 18.5
-s against 16.4 to 16.9 s); with 4 workers there is no gap. Not explained: on the profiling builds the
-two take the same time within the spread (18.4 to 20.2 s against 18.8 to 21.1 s, three runs each) and
-the same profile, `Checker::search` 35.4% against 35.2%, `row_fingerprint` 2.92% against
-`row_fingerprint_ahead` 2.85%, so the gate is not where it goes; E2B gives `perf stat` no hardware
-counters. Calculator has one integer variable: every successor is fingerprinted ahead with either build.
-
-The 134 violating Minds rows, the totals of each row's median of three runs:
-
-| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | rows over 1.2x 0.4.1 |
-|---|---:|---:|---:|---:|---:|---:|
-| w1 | 93.4 | 95.1 | 94.5 | 95.6 | 1.01x | 0 |
-| w1f0 | (93.4) | 109.1 | 109.3 | 111.1 | 1.17x | 7 (63db6db: the same rows) |
-| w4 | 37.4 | 34.9 | 34.3 | 35.1 | 0.92x | 0 |
-| w4f0 | (37.4) | 40.5 | 40.0 | 41.7 | 1.07x | 1 |
-
-The 30 larger passing rows, the same way (three copies):
-
-| mode | 0.4.1 | 63db6db | fix | no prefetch | fix / 0.4.1 | rows over 1.2x 0.4.1 |
-|---|---:|---:|---:|---:|---:|---:|
-| w1 | 303.2 | 303.1 | 303.1 | 308.2 | 1.00x | 0 |
-| w1f0 | (303.2) | 368.4 | 368.2 | 367.5 | 1.21x | 12 (63db6db: the same rows) |
-| w4 | 147.4 | 139.9 | 141.9 | 143.0 | 0.96x | 0 |
-| w4f0 | (147.4) | 184.3 | 183.2 | 185.9 | 1.24x | 10 |
-
-On the Minds rows the prefetch saves nothing to speak of (63db6db, the fix and no prefetch within 2% of
-each other in every mode): their fingerprint sets stay in the caches, where Calculator's 768 MB table
-misses on almost every lookup. The first version (8783388, measured as dfec990), which walked a
-successor to decide and then hashed it, cost 2 to 8% on the larger violating rows (96.4 s against 98.7 s
-in total at one worker; connector-leader mutant_take_per_run 11.03 -> 11.70 s, invited-friend
-nudge_ask_window 2.04 -> 2.20 s, runs not overlapping); 66f08c4 takes 63db6db's time on them (10.85
-against 10.82 s, 2.03 against 2.08 s). Peak RSS: the same as 63db6db's within 1% in every mode. The rows
-over 1.2x of 0.4.1 at `-frontier-mb 0` are those of perf 1, over on 63db6db too.
-
-### Same results
-
-- `npm test` on 66f08c4: 47 of 47 node tests, community 21 of 21 (FiniteSetsExtTests blocked, as
-  listed), workers 27 of 27, replay 81 of 81 in each of its ten modes, membership 2832 of 2832.
-  dfec990 passed the same.
-- Minds rows against 0.4.1, whole outputs apart from times (`rows-diff.ts`), on dfec990: the 134
-  violating rows at one worker, `-frontier-mb 0`, `-workers 4`, `-workers 4 -frontier-mb 0` and the two
-  `-frontier-mb 0` modes with no archive, 804 of 804; the 30 passing rows at one worker and
-  `-frontier-mb 0` against 0.4.1 at one worker, 60 of 60, and with 4 workers against 0.4.1 with 4
-  workers, 60 of 60; send-once's four largest violating rows the same six ways, 24 of 24. 66f08c4 the
-  same: 804 of 804, 60 of 60, 60 of 60 and 24 of 24.
-- The fuzzer, above.
-
 ## How to reproduce
 
 ```sh
@@ -1139,3 +654,715 @@ The merge's checks, on E2B copies against 0.4.1 at one worker:
   EmptySetEqAssume, a model for TLC 1.8 (it imports TLCExt). There, everystate now fails on
   `{<<>>} = [{} -> Nat]` as TLC 1.7.4 does, where 0.4.1 answered FALSE; except-key-type alone does
   the same.
+
+## Upstream sync, steps 1 to 3 (branch sync/upstream)
+
+The fork moves onto upstream's search on value ids (mattzcarey/everystate b0fe0ff, 0.4.4) and rebuilds
+release 1's guarantees on it as a stack of commits, not a merge (UPSTREAM-1-PLAN: 48 conflicting hunks in
+checker.rs, par.rs, liveness.rs and cli.rs, where the state storage of both designs lives). Steps 1 to 3 are
+on this branch; 4 to 6 (the memory budget and spill, the archive, the queue in the parallel search) bring
+back what the sections above describe and are not here yet: this branch keeps every state, as upstream does,
+and has no -frontier-mb, archive or second search.
+
+1. Base: upstream as it is, the fork's release workflow (release-minds.yml; release.yml and version.yml
+   run only on mattzcarey/everystate) and its tools in the modes upstream has (`--modes`, 1w and 3w;
+   membership's spilled cells run with 3 workers instead).
+2. Parity, three commits:
+   - Upstream hashed every successor of a state before checking the first (`id_fingerprints`), so a lazy
+     set among them was enumerated early: a filter printed, ran a command, set a register, read the level
+     or the counts, or a huge SUBSET was built, past a violation. perf/speed-1's prefetch cases caught it
+     (10 of 11 failed on b0fe0ff). `value::word_ahead` hashes ahead only what evaluates nothing; the rest is
+     fingerprinted in its turn, at the parent's level and after it is counted, as 0.4.1 and TLC do.
+   - Release 1's value.rs, eval.rs, compile.rs and parser.rs diff from 0.4.1 applies with no conflict. The
+     step cache reads locations through SetV::contains and compare (an error is no match) and stores only
+     successful evaluations, so it cannot answer where the evaluation now fails: the grids give the same
+     counts with EVERYSTATE_STEP_CACHE=always and off.
+   - Printing: TLC prints SUBSET S as its elements when S has fewer than 7, and a set of functions,
+     records or tuples of fewer than 2000 elements; a larger one as written; an empty interval as {}; and
+     fails ToString, Print and PrintT on a set it cannot count or enumerate (SUBSET Nat, [a : Nat],
+     Nat \cup {1}, a filter of Nat), printing it as written in a behaviour or a message. Measured with
+     TLC 1.7.4 on every kind (the probe table is in the fork PR). A print counts a set's parts in the
+     order 0.4.1 printed them, so a filter among them runs where printing it always ran, and enumerates
+     nothing past TLC's bound (PrintHugeSet, in 3 GB of address space).
+   Later: upstream's flat workers fingerprinted a successor at its own level, as 0.4.1's workers did, so a
+   filter reading the level gave them another verdict than one worker and TLC with the step cache off;
+   they now fingerprint at the parent's level (f7aeae5).
+3. Seams: -no-trace (as perf/speed-1, on upstream's report, with its finite temporal counterexample and
+   the deadlock that completes one), and `host::Watched` from build_model on, with the clock noted, for
+   the steps that drop states to read (a unit test pins it; nothing reads it yet).
+
+Gates, on E2B copies (8 vCPU), at f7aeae5/d4d4050:
+- Step 1 (ef8957a): npm test 0 (node 123 of 123, community 21 of 21, workers 27 of 27); cargo test --release
+  5 of 5.
+- Step 2: every grid at 0 different and 0 unsound against TLC 1.7.4, the same with EVERYSTATE_STEP_CACHE as is,
+  always and off: values 18,915 same and 1,119 refusals; except-key-type 14,377 and 935; precedence 2,159 of
+  2,159; grouping 7 of 7; whole models 11 and 7; PrecUnion passes; membership 2,826 and 6 (2,832 of 2,832 as
+  recorded, at one worker and with 3 workers). Upstream had 978, 3,083 and 823 unsound cells there. The 19
+  wrong-verdict and 6 workers-only specifications of phase 1 are replay cases at TLC's verdict
+  (test/replay-tlc.mjs: verdict, counts, every behaviour state and every printed line as TLC's, the same with 3
+  workers). The printing probe: this build prints as TLC on 56 of 62 kinds, 0.4.1 and upstream on 25 (the
+  other 6: the empty function, and five states holding Nat, Int, STRING or Seq(S), which both refuse but
+  everystate's error behaviour shows).
+- replay-fuzz --tlc, seeds 201, 202, 203, 204, 5,000 each, 1 and 3 workers, against 0.4.1: 129 not explained by
+  its rules. With TLC 1.7.4 run on each (TLC without ALIAS, which 1.7.4 does not have): every one prints lazy
+  sets as TLC does where 0.4.1 did not; 125 have 0.4.1's verdict and counts in both modes. By cause: 76
+  TLCSet("exit", TRUE) (TLC stops before checking that step's successor and reports no error; everystate, as
+  0.4.1, reports its violation; three of them reach that step only now that ToString of a SUBSET and of the
+  same set written out agree, as in TLC), 31 extend IOUtils (not in TLC 1.7.4), 11 TLC's verdict with other
+  counts, 8 a level-reading filter in an action property, 2 refusals, 1 the level-reading definition race.
+- Step 3: test/replay.mjs, 110 cases in 1w, 3w, 1w-notrace and 3w-notrace, with the step cache as is, always
+  and off; npm test 0 (node 128 of 128); cargo test --release 6 of 6. release-minds.yml, dispatched on the
+  branch, builds and smoke-tests the four platforms.
+- The Minds corpus (3,428 rows at monorepo main f0ef76dea48, as phase 1 ran it: 20 E2B copies, 0.4.1, upstream
+  b0fe0ff and this branch at fad2d89 alternating per row, 600 s at 4 workers, 900 s at one, killed past 14 GB;
+  f7aeae5 changes only how a level-reading filter is fingerprinted by the workers, which no Minds row has):
+  no wrong verdict in any build. At 4 workers 0.4.1, upstream and this branch answer 3,277, 3,302 and 3,355
+  rows (the 53 more are connector-frames, which only this branch parses; out of memory 61, 38, 38; timeouts
+  37, 35, 35); at one worker 3,178, 3,196 and 3,248 of the rows each ran. Every passing row has the same
+  counts in all three; every violating row this branch's and upstream's (56 differ from 0.4.1: upstream's
+  temporal checks during the search). Time on the rows all three answer, sum of medians: at 4 workers
+  26,090 / 22,273 / 22,187 s (this branch 0.85x 0.4.1, 1.00x upstream; passing 0.90x and 1.00x, violating
+  0.54x and 0.99x); at one worker 12,332 / 10,671 / 10,587 s (0.86x, 0.99x). Peak RSS against upstream: median
+  1.00 at 4 workers (0.96 to 1.02) and at one (0.90 to 1.11). No row is slower than upstream by more than 10%
+  at 4 workers; at one worker one was in single runs (invite-nudge abandon_releases, 1.18x), and five runs
+  each put it at 1.03x (10.92 against 10.64 s, both with one run near 12.5 s).
+
+What upstream's own new paths do with effects (checked, pinned by LivenessPeriodicEffects and
+SafetyShapedEffects): the temporal checks during the search (-lncheck default, first at 65,536 expanded
+states) evaluate each predicate once a state and each fairness step once, as 0.4.1 does at the end, but at
+the check that first needs it, so what they print comes between what the search prints. A safety-shaped
+property's finite counterexample stops the search (TLC 2026's behaviour: TLC 1.7.4 has no such stop and
+reports a liveness violation, exit 13, at a wall-clock check); its tableau nodes evaluate their predicates
+on each state paired with them, so a predicate can run twice at a state, as TLC's search pairs them. A step
+written as a change (S \cup {e}) is never recorded for the step cache when it has an effect, so its fallback
+to a full evaluation repeats none.
+
+Known differences from TLC 1.7.4 left as they were (in 0.4.1, release 1 and upstream alike):
+- the empty function: TLC prints `[x \in {} |-> e]` and the elements of `[{} -> S]` as `<< >>`, the
+  empty tuple as `<<>>`; everystate holds both as the empty tuple and prints `<<>>`;
+- PrintT and Print of a long value: TLC pretty-prints it over several lines, everystate on one;
+- replay cases whose expected outputs are 0.4.1's and where TLC errors or gives another verdict
+  (test/replay-tlc.mjs lists them): TLCGet("generated") is undefined in TLC 1.7.4; ALIAS is not a 1.7.4
+  configuration key; TLC fails on numbers past 2^31 (`TLC can't handle a number this big`); a CONSTRAINT or
+  an Init that is FALSE with a temporal property is an error in TLC; four cases do not parse in TLC
+  1.7.4's SANY; PrefetchDefinitionLevel (TLC: violated) and StopRequestRerun (TLC: no error).
+- a state holding a set of more than 1,000,000 elements is an error in TLC ("Attempted to construct a set
+  with too many elements"), which everystate fingerprints and answers on;
+- TLCSet("exit", TRUE): TLC counts the successor of the step that set it, checks no invariant on it and stops
+  with no error; everystate checks it (a violation where TLC reports none);
+- a set filter reading TLCGet("level") is evaluated at the level where it is enumerated; TLC's reads the level
+  of the state that made it (an action property, a VIEW), and a constant definition holding one is cached per
+  thread at the level where the thread first evaluates it (TLC evaluates constants once at the start).
+
+## Upstream sync, review round 1
+
+The review of the sync at ef6e0d8 (fork PR #2) proved three faults, one of them upstream's (93212bf), and
+two gaps that 0.4.1 and upstream have too. Each fix is a commit of its own, so the steps stacked on this
+branch rebase onto them one at a time.
+
+- A print's errors (0b34eb8). 08e2500 noted a print's first error in a thread-local flag, which a ToString
+  or PrintT that a set filter ran during the print cleared, so the print answered where TLC, 0.4.1 and
+  upstream fail; after a failed count it fell back to the written form by evaluating the parts again (a
+  filter's PrintT or IOExec ran twice), and went on past a fatal error. The formatter returns a Result:
+  ToString, Print and PrintT fail at the first error and evaluate nothing after it; a behaviour, -json, an
+  ALIAS, a dot graph or a message print the set as written, and a filter whose enumeration or membership
+  test failed (`FilterSet::failed`) is printed as written there, not evaluated again.
+- A print's counts (aae5313). 08e2500 counted products with saturating arithmetic: (SUBSET (1..25)) \X {}
+  came to 0 and [SUBSET (1..25) -> {1}] to 1, and the print enumerated them through elems(), which built the
+  huge factor before it met the empty one. A print now counts a set as TLC's Value.size() does, from its
+  parts in the order written, never by enumerating SUBSET, a product or a set of functions: SUBSET of 31
+  elements or more, and a product or set of functions inside another whose count passes an int, are TLC's
+  overflow error; at the top of the print, a product whose running count passes an int prints as written
+  (TLC's toString stops multiplying there: (1..100000 \X 1..100000 \X {}), where 08e2500 printed {}). A
+  set counted empty prints as {} (SUBSET of one as {{}}, the functions on an empty domain as the empty
+  function) with nothing enumerated. Printing a set of functions as its elements builds its domain: past
+  1,000,000 elements it prints as written in a behaviour and fails ToString, where TLC 1.7.4 runs out of 2 GB
+  of heap (it then prints no behaviour at all). And elems() of a product, a record set or a set of functions
+  answers from a factor known to be empty without enumerating the others, where every factor before it is
+  quiet (enumerating it can neither fail nor evaluate the specification), as TLC's enumerator stops at the
+  first factor with no element (taken back in review round 2: it answered where TLC fails). Probed with TLC
+  1.7.4 on 90 shapes (empty, singleton, huge and overflowing
+  factors, before and after each other, with filters and Nat): each as TLC prints it, but for the empty
+  function (TLC's << >>) and the sets of functions on 2^25 sets or more, where TLC runs out of memory.
+- Settle (b17eafc). Upstream's settle enumerated SUBSET, a product, a record set or a set of functions
+  whenever a filter was a part of it, which hung or failed as too large under a VIEW that leaves the variable
+  out (TLC and 0.4.1 pass). Only the filters are enumerated now, and the set around them is rebuilt around
+  their elements; a union, intersection, difference or UNION with a filter in it is still enumerated whole,
+  and a set that cannot be enumerated is left as it is, as upstream does. Settle still evaluates a filter's
+  predicate when the value is assigned, where TLC waits until something reads it (upstream's design, kept).
+- The step cache's memberships (a13f35a). `e \in var` and BagIn(e, var) recorded the same location and
+  member_of answered it for a set, a function, a tuple or a record alike, so 1 \in {1, 2} cached answered
+  for x = <<10, 20>>, whose \in fails. A location is now In or BagIn, found only in a value of its
+  operation's kind, by the test the operation itself makes.
+- Prints are effects (18ba4ce): `Watched::print` notes Print, PrintT and AssertEq on the main thread as
+  order-dependent and unrepeatable, as a command is, for step 4's second search.
+- Follow-ups taken: a step the step cache records as a change settles what it puts in, and settle reaches a
+  function's keys, a bag's elements (8c525c4, which settled what a change takes out too until round 2; with the
+  cache on, a filter put in by EXCEPT, \cup or (+) read a blank next state); a successor whose fingerprint at
+  the parent's level fails is reported, not fingerprinted again at the next level (where a level-reading filter
+  could pass and every effect ran twice), and a search that is not flat (a CONSTRAINT, an action constraint or
+  property, a VIEW, a SYMMETRY) fingerprints its successors at the parent's level too, as the flat search, the
+  workers and TLC do (1a84482; its second half, the parent's level for a search that is not flat, is
+  reverted in round 2).
+- Left: upstream's temporal checks during the search evaluate a passing safety-shaped property's predicates
+  there and again in the final check (each as often as TLC's tableau pairs them, but a third time for an
+  effect); BagIn of a function whose values are not counts answers where TLC fails; settle evaluates a
+  filter when it is assigned.
+
+Tests: 41 replay cases (PrintError*, PrintEmptyHuge*, PrintSingletonHuge*, PrintCountOverflow*,
+PrintSeqEmptyHugeInMessage, EnumerateEmptyHugeProduct, Settle*, StepCache*, FingerprintError*,
+ConstraintFingerprintLevel), each failing on ef6e0d8 (but SettleFilterInProduct, which pins upstream's #3
+for a factor; the StepCacheMember* cases with the cache on or always) and passing in 1w, 3w, 1w-notrace and 3w-notrace with
+the step cache as is, always and off, and each TLC's verdict, counts and printed lines by
+test/replay-tlc.mjs where TLC 1.7.4 can run it; a step cache test (always against off and the tree-walker);
+the host's unit test. test/replay-fuzz.mjs has four new families (printEmpty, printError, settleView,
+memberKind) with two oracles beside 0.4.1 (a difference in the printing families is TLC's only where what
+the specification printed is TLC's too; memberKind must give one output with the step cache as is, off and
+always), and three causes the last rounds sorted by hand are rules: 0.4.1's output but for printed values,
+the precedence conflict SANY reports in a specification TLC cannot run, a level-reading filter.
+
+Gates, on E2B copies (8 vCPU), at f5cd252:
+- npm test's suites with EVERYSTATE_STEP_CACHE as is, always and off: node 129 of 129, community 21 of 21,
+  workers 27 of 27, replay 151 of 151, membership 2,832 of 2,832; cargo test 6 of 6 (here).
+- The grids against TLC 1.7.4's recorded verdicts, in each of the three cache settings: values 18,915 same
+  and 1,119 refusals, except-key-type 14,377 and 935, precedence 2,159 of 2,159, grouping 7 of 7, whole
+  models 11 and 7, PrecUnion passes, membership 2,826 and 6; 0 different and 0 unsound everywhere.
+- replay-fuzz --tlc, seeds 601 and 602, 5,000 each, 1 and 3 workers, against 0.4.1: 0 different (601: 2,937
+  identical, 1,705 TLC's verdict and counts where 0.4.1 differs, 92 an error where TLC fails, 138 with
+  workers as 0.4.1's workers, 3 the level-reading definitions' race, 80 0.4.1's but for printed values, 43
+  the precedence conflict SANY reports, 1 a level-reading filter, 1 that 0.4.1 timed out on; 602: 2,897,
+  1,733, 84, 157, 4, 77, 48). At cbb2c05, before the three rules, the same seeds gave 130 and 127
+  differences: 124 extend IOUtils and are 0.4.1's but for printed values, 91 are that precedence
+  conflict (SANY 1.7.4 reports it on each, read with its commands as constants), 29 set TLCSet("exit",
+  TRUE) and are 0.4.1's but for printed values, 9 have a level-reading filter, and 4 are 0.4.1's verdict
+  and counts, TLC's verdict and distinct states with more generated states in TLC's count (3), or a
+  refusal where everystate, as 0.4.1, sorts a union of sets and tuples TLC only enumerates (1). The old
+  rules had counted many of the IOUtils ones as errors where TLC fails, from TLC's own parse error.
+- The new families alone, seed 501, 80 specifications: ef6e0d8 differs on 25 (settleView 10, printEmpty 6,
+  printError 5, memberKind 4 by the cache oracle), this branch on none. Seed 603, 2,000 of
+  them at 1 and 3 workers with --tlc: ef6e0d8 differs on 560 (settleView 293, memberKind 183 by the cache
+  oracle, printEmpty 47, printError 37), this branch on none (1,022 as 0.4.1, 918 TLC's verdict and counts,
+  60 an error where TLC fails).
+- The Minds corpus (the 3,428 rows at monorepo main f0ef76dea48, as before; 20 E2B copies, one run each of
+  0.4.1 and this branch at 4 workers, 600 s, killed past 14 GB): no wrong verdict in either. This branch
+  answers 3,356 rows and 0.4.1 3,275 (53 more are connector-frames, which only the sync parses; 28 more 0.4.1
+  ran out of memory or time on); every row both answer has the same verdict, with 0.4.1's counts on all but
+  56 violating rows (upstream's temporal checks during the search, as at ef6e0d8). Against ef6e0d8, from a
+  run of 0.4.1, ef6e0d8 and cbb2c05 in 19 other copies (3,257 rows): the same verdict and counts on all 3,190
+  rows both answer; person-join/same_split passed here in 484 s and timed out at 600 s for both of those in
+  their copy. Time was not compared: no search path changed but a scan of a product's factors when one is
+  enumerated and a level set around one fingerprint.
+
+## Upstream sync, review round 2
+
+The second review (of ff01563) proved that four of round 1's fixes decided an answer without the evaluation
+TLC makes, and a fifth refused a print TLC makes. The rule this round: evaluate what TLC 1.7.4 evaluates, in
+its order, read from its code (tla2tools v1.7.4: SetOfTuplesValue, SetOfRcdsValue, SetOfFcnsValue,
+SubsetValue, SetPredValue, the set operators' toString and size(), FiniteSets.Cardinality) and probed with
+TLC; where that order cannot be shown, no shortcut. Each fix is a commit of its own.
+
+- Delta settle (0650d6f). 8c525c4 settled what a change recorded for the step cache takes out (\, (-)) as
+  well as what it puts in, so x' = x \ {{a \in SUBSET (1..20) : x = {}}} built a million sets with the cache
+  on where TLC and the cache off compare nothing. Only what goes into the next state is settled.
+- The level (311face reverts 1a84482; a88a6d4 brings back its first half). Fingerprinting the successors of a
+  search that is not flat at the parent's level gave a depth-2 state the initial states' level 1, so a VIEW
+  reading TLCGet("level") merged them with one worker and missed violations 3 workers, TLC and 0.4.1 find. The
+  reported fingerprint error stands alone: it changes only the flat search, where every successor is in the
+  model and nothing is evaluated between its two points. The level gap it meant to close (a CONSTRAINT's
+  successor fingerprinted one level later than in the flat search) is left as 0.4.1 has it.
+- Enumeration (438f4a1 takes out the shortcut; 06d1c32 and 532d6ae follow TLC's enumerators). aae5313 answered
+  from an empty factor without enumerating the factors before it, so Nat \X {} and friends, a failing or
+  effectful filter beside an empty factor, and [SUBSET (1..31) -> {}] answered where TLC fails. Now: a product
+  or record set takes each factor's first element in turn and stops at one with none (`SetV::has_first`, exact
+  for intervals, SUBSET, products and sets of functions, the whole enumeration for any other set, which
+  evaluates all TLC does and more); SUBSET S counts S first (TLC's size(), with its overflow) and gives {{}}
+  for an empty S; [D -> R] enumerates D, then R only if D has an element, and asks of R on an empty D only
+  that it be an enumerable kind (TLC's `instanceof Enumerable`: not Nat, Int, Real, STRING, Seq or Any). On 15
+  order probes the branch gives TLC's verdict on all 15 and its printed lines on 13 (ef6e0d8: 7 and 3); the
+  two left are effect counts (a filter before an empty factor prints once per element where TLC stops at its
+  first; TLC takes a range's first element again for each domain element).
+- Cardinality (e7139a5). It counted with saturating arithmetic, so a product with an empty factor beside
+  SUBSET (1..31), Nat or a count past an int answered 0 where TLC's size() fails (8 of 14 probed shapes; 0.4.1
+  too). It counts through `value::tlc_size` now (the count a print and SUBSET's enumerator make), its errors
+  wrapped as TLC wraps an overridden operator's.
+- Print width (2e35a36). `wide_domain` refused a print whenever any set of functions in it had a domain past
+  1,000,000 elements; it now walks only the domains the enumeration builds, in its order.
+- Print effects (859077e). Printing SUBSET, \cup, \cap, \ or UNION around a filter that failed counted the
+  set again and so ran the filter's PrintT or command once per level (and again after its fingerprint failed).
+  `holds_failed` sees a failed filter through any set around it; a shown print (behaviour, -json, ALIAS, dot
+  graph, message) prints such a set as written and evaluates nothing of it twice. ToString, Print and PrintT
+  are unchanged (they stop at the first error and evaluate as TLC does). TLC's own print repeats such an
+  effect 3 or 4 times; here it runs once.
+
+Known and left (each in ef6e0d8 too, found by the fuzzer and sorted by hand, see the gates):
+- equality or comparison with a set this build cannot enumerate by its parts ({} = [({} \X Nat) -> {1}]) is
+  refused where TLC enumerates it in its order and answers (release 1's rule; a refusal, never an answer);
+- TLCSet("exit", TRUE): TLC stops at that step with no error, everystate checks the successor's invariant (a
+  violation where TLC reports none), now met more often because ToString of a lazy set and of its elements
+  agree, as in TLC; the empty function still prints <<>> where TLC prints << >>;
+- a union, intersection or difference holding a failing filter fails when it is assigned (upstream's settle),
+  one step before TLC's fingerprint, and an ALIAS holding one shows upstream's _ALIASEvalError;
+- upstream's temporal checks during the search stop at another count than 0.4.1 on violating specifications;
+- a filter before an empty factor is enumerated whole where TLC takes its first element (its effect runs once
+  per element, TLC's once), as in ef6e0d8 and 0.4.1.
+
+Tests: 42 new replay cases (192 in all: StepCacheDelta*Removal, ViewLevel*, EmptyFactor*, EnumerateInTlcOrder,
+EnumerateSubsetCountOverflow, EnumerateEmptyDomain*, Cardinality*, PrintEmptyDomainHugeRange*,
+PrintSubsetEmptyHugeFunctions*, PrintFailedFilterIn*, PrintFingerprintFailedFilter*), each failing on ff01563
+and passing in 1w, 3w, 1w-notrace and 3w-notrace with the step cache on, always and off; FingerprintError*
+kept with the reported error alone; ConstraintFingerprintLevel left with the level change.
+test/replay-fuzz.mjs has four families (emptyFactor, levelView, deltaRemoval, printFailed), an address-space
+limit per specification, an oracle that a failed filter's effect runs once, a refusal rule, a TLC copy of a
+specification that runs commands, and --prior for differences the build before the round has too.
+
+Gates, on E2B copies (8 vCPU) with the release build at 8b80132 (src as at 7e2bb0b):
+- npm test's suites with EVERYSTATE_STEP_CACHE as is, always and off: node 129 of 129, community 21 of 21,
+  workers 27 of 27, replay 192 of 192, membership 2,832 of 2,832; cargo test 6 of 6 (here).
+- The grids against TLC 1.7.4's recorded verdicts, in each cache setting, as round 1: values 18,915 same and
+  1,119 refusals, except-key-type 14,377 and 935, precedence 2,159 of 2,159, grouping 7 of 7, whole models 11
+  and 7, PrecUnion passes, membership 2,826 and 6; 0 different and 0 unsound everywhere.
+- replay-tlc on all 192 cases: the new ones are TLC's but for TLC's 0-based level in a VIEW (ViewLevel*), the
+  << >> of the empty function, no behaviour after TLC's unexpected exception (FingerprintError*,
+  PrintFingerprintFailedFilter) and TLC's print running a failed filter 3 or 4 times (PrintFailedFilterIn*).
+- The four new families, seed 810, 400 specifications at 1 and 3 workers with --tlc and --prior ef6e0d8:
+  ff01563 differs on 125 (69 a failed filter's effect run 2 to 9 times, 29 the step cache's output against the
+  cache off, 8 the workers' verdict against one worker's, 19 another verdict or output); this branch on none
+  (73 TLC's verdict and counts, 73 each effect once, 2 refusals).
+- replay-fuzz --tlc --prior ef6e0d8, seeds 811, 812, 813 and 814, 2,500 each (10,000), every family, 1 and 3
+  workers: 0 different. 5,875 identical, 3,011 TLC's verdict and counts where 0.4.1 differs, 495 each effect
+  of a failed filter once, 260 workers as 0.4.1's workers or a level-reading definition's race, 143 an error
+  where TLC fails, 96 0.4.1's but for printed values, 55 the precedence conflict SANY reports, 38 0.4.1 timed
+  out; 24 refusals (23 release 1's refused equality with a set it cannot enumerate by its parts, 1 a function
+  compared with a set; ef6e0d8 prints the same on each) and 3 that ef6e0d8 prints too (TLCSet("exit", TRUE): a
+  violation after the exit TLC does not report). A first run lost 7 of TLC's verdicts to parallel TLCs
+  unpacking their modules into one /tmp (the copy's wrapper now gives each its own java.io.tmpdir).
+- The Minds corpus (the 3,428 rows at monorepo main f0ef76dea48, as before; 20 E2B copies, one run each of 0.4.1
+  and this branch at 4 workers, 600 s, killed past 14 GB): no wrong verdict in either. This branch answers 3,356
+  rows and 0.4.1 3,277 (53 more are connector-frames, which only the sync parses; 26 more 0.4.1 ran out of
+  memory or time on); every row both answer has the same verdict, every passing row the same counts, and 56
+  violating rows other counts, all temporal properties (upstream's checks during the search, as in round 1).
+  Time was not a gate (single runs: 22,036 s against 0.4.1's 26,028 on the rows both answer).
+
+## Upstream sync, steps 4 to 6, and the catch-up (branch sync/upstream-2)
+
+Steps 4 to 6 of UPSTREAM-1-PLAN on top of steps 1 to 3, the whole stack rebased first onto upstream `main` e019e61
+(0.4.5), so that every gate ran once, on the final base. Release 1's bounded memory and release 2's archive are back,
+written on upstream's search on value ids; every state the search found is still printable from the states
+themselves, never from a replay.
+
+The heads measured before each rebuild, which the sections below cite (6ad469e, 1e82892, 67a3f3d, 16739cd), are
+kept on the fork as `archive/sync-upstream-2-g1` and `archive/sync-upstream-2-g4`.
+
+### The catch-up (e019e61)
+
+Upstream added since b0fe0ff: 0adb04e (filters whose predicate reads the state through a LET, an argument or an
+instance are no longer taken for constants; an initial state is checked as soon as it is found, with workers too
+when Init or a check may have an effect; TLCDefer; a set of records, tuples or functions of more than 50 million
+elements fails before it is built; config scopes; SANY; variable order), 1a4bad0 (SVG operators, gzip in
+IOSerialize, finite k-subsets, CounterExample of a clean run, -noTE), da85581 (an opt-in SQLite state store,
+`-store sqlite:FILE`, behind a cargo feature our release does not enable, and the serialization moved from par.rs
+to codec.rs), and a WebAssembly rebuild, the 0.4.5 version and the Homebrew formula. The rebase conflicted in three
+places, each kept both sides (value.rs: `enum_size` beside `known_elems`; cli.rs and README: `-store` beside
+`-no-trace`); the wasm commit was dropped and rebuilt at the end. What it changed in our tests: one replay case,
+WorkersInitLevelDefinition, whose workers now report the initial state one worker reports (TLC's verdict), since
+0adb04e checks initial states as they are found when a check reads the level; its 3-worker outputs went.
+Nothing else in replay, membership, the grids or the fuzzer moved.
+
+Upstream `main` moved on after this rebuild, to d29a5f4 (0.4.6): release archives with an executable binary
+(894fd5a), SANY's precedence conflicts reported (afd0b10), a wasm rebuild, and 47446a9 (#79), which releases a
+state once it is expanded and finds a counterexample's states again by taking its steps. That is step 4 done
+another way, against this fork's rule that a behaviour comes from the states the search found; this branch's
+archive does what #79's replay does. Taking it is a merge of two designs of the same code (checker.rs, par.rs,
+compile.rs), left as the next step rather than folded in after every gate here had run.
+
+### PR #2's review fixes (f5cd252, a829dbc, then 88d658d)
+
+sync/upstream gained ten commits from PR #2's first review round (0b34eb8 to f5cd252: a print error stops the
+print, a printed set counted as TLC counts it, settled filters, the step cache's membership locations, an
+effect noted for a line printed on the main thread, a successor whose fingerprint fails reported) and fifteen
+from its second (ff01563 to a829dbc: a product, SUBSET and a set of functions enumerated in TLC's order and
+from nothing but evaluation, Cardinality as TLC's size(), a failed filter printed as written, the
+fingerprint-level part of 1a84482 reverted). The stack was rebuilt on each in turn: their code and test
+commits on top of steps 1 to 3 (their wasm commits rebuilt at the end), then steps 4 to 6. The third round's
+first fix (88d658d: an interval past an int fails to count, as TLC's IntervalValue.size() does) came after the
+gates had run and is applied on top, with its gates run again. What met on the new base:
+
+- Round 2 enumerates a product's factors one first element at a time and a set of functions' domain first,
+  where upstream 0.4.5 sized every part before building (`enum_size`), evaluating parts TLC never reaches
+  (`{} \X Nat` failed). The rebuild takes round 2's order and keeps upstream's guard against building more
+  than 50,000,000 elements, from the parts already enumerated (fb5bd24 restores it for a set of functions,
+  dropped outside the conflict: `\E f \in [1..40 -> BOOLEAN] : TRUE` otherwise asked for 17.6 TB).
+- Cardinality: round 2's count through `tlc_size` (TLC's size()), not upstream's shortcut for an empty
+  product, which answers where TLC fails.
+
+- aae5313 made `count` fail with TLC's overflow error once a product passes an int, and the set bound read
+  it, so [1..40 -> BOOLEAN] or (1..100000) \X (1..100000) held in a state slipped past the bound (to
+  upstream's 50,000,000-element error, or a hang). TLC 1.7.4 refuses them as too many elements (probed); the
+  bound now reads `SetV::size()`, which saturates.
+- 38 of the review's replay cases (17 of round 1, 21 of round 2) fail to evaluate an assumption. b0fe0ff
+  exits 255 there; upstream 0.4.5 exits 10, as TLC 1.7.4 does, so their outputs carry exit 10 here and differ
+  from PR #2's in that line only.
+- 18ba4ce notes a line printed on the main thread as an effect: order-dependent, which keeps every state
+  (`release`), and unrepeatable, which refuses the new search. ChangedJson's `ASSUME PrintT` now keeps every
+  state, so its behaviour is printed from them with no archive too (its dropped output went). No Minds
+  specification prints or runs an effect. A print changes no value a later step reads, so it could make the
+  run unrepeatable only and keep the memory bounded: a follow-up for the review's semantics, not changed here.
+- With prints unrepeatable, the archive giving up on a state it cannot serialize (a lazy set with a
+  predicate it holds, which two disjuncts assigning the same filter leave in the first successor) left 20
+  replay-fuzz specifications without a behaviour at -frontier-mb 0. The archive now keeps such a state as it
+  is (`HELD`), and those 20 print what one worker prints.
+
+### Step 4: memory
+
+- **The window.** `Checker::states` is a window over ids `base ..` (a VecDeque); a state leaves once it is expanded
+  (`release`), unless every state is kept (a recorded graph, a state store, an order-dependent evaluation,
+  `KEEP_ALL`) or the states held take less than a sixteenth of the budget (at most 256 MB: a small search keeps
+  everything and prints from it). The level of a state comes from the first id of each level (`level_start`), the
+  outdegrees from a histogram: a visited state costs its fingerprint-set slot, parent and action.
+- **The queue.** release 1's `queue.rs` (batches of consecutive states, spilled to unlinked temporary files past
+  `-frontier-mb`, a quarter of the available memory by default, read back in order), with u32 offsets and batches
+  shrunk when closed. The search on value ids holds each state as its row of ids there (4 bytes a variable), so a
+  frontier spills as rows; values that cannot be interned are kept beside it (`IdStore`) until their state leaves.
+  The search on values holds a state as a value, serialized in the queue once those held would pass the budget
+  (`hold`).
+- **The value table.** Measured first, on the largest rows at one worker with every state kept (cargo feature
+  `memstats`, `EVERYSTATE_MEM_STATS=1`, E2B copies; out/m1 to m4): it is at most 14.7 MB, under 1 byte per state —
+  connector-leader holder_account_lease 0.3 MB (2,038 values) at 36.4M states, invited-friend split_kept 14.7 MB at
+  16.9M, post_withholds_ack 2.6 MB at 15.5M, keyword_row_lost and sends_off 1.8 MB at 8–11M, cross-owner owner_sends
+  0.1 MB at 20.5M, and on the VIEW rows of send-once, which run on values, nothing. What took the memory was the
+  states (118 to 283 bytes of ids, about 730 as values), the fingerprint set (26 to 48 bytes) and the per-state
+  vectors (26 to 44): every state kept ran out of 15 GB of address space at 15 to 22 million states on six of the nine
+  rows. So the table's budget is a quarter of the available memory (`EVERYSTATE_TABLE_MB`), which these rows never
+  reach; it guards a model with many distinct values. Past it, at the start of a level, the table moves to a new
+  epoch that holds only what the states held refer to (`Checker::compact`): in id mode every held row is renumbered
+  (`hashcons::Moved` interns each value again, keeping its node), on values the held states keep their values. Every
+  cache of ids starts again: the step cache (`Plans::clear_cache`) and a skeleton's constant sets, whose values are
+  evaluated once and whose ids are taken again per epoch (`compile::Dom::Const`). Nothing is evaluated.
+  EVERYSTATE_TABLE_MB=0 compacts at every level (a test mode).
+- **The fingerprint set.** Upstream's `FpSet` (a u64 key and a u32 id a slot) grew at half full: at 36 million
+  states 1,536 MB, and 2,304 MB while it grows, the largest part of the peak once the states are dropped.
+  It grows at three quarters now, as release 1's does (`past_load`): connector-leader holder_account_lease at
+  4 workers went from 95.0 s and 2,965 MiB to 97.7 s and 1,869 MiB, and at -frontier-mb 0 from 2,722 to
+  1,511 MiB (release 1 1,448, release 2 1,508); invited-friend split_kept from 3,947 to 2,854 MiB, at
+  -frontier-mb 0 from 2,932 to 1,723 (release 2 1,594), in the same time. The rest of that peak is the parent
+  and action vectors (8 bytes a state) and, with workers, each worker's own table of values.
+- **Liveness and -dump** keep every state, as bytes past the budget and, with workers, the workers' bytes; nothing
+  rebuilds them all as values any more (upstream did, at the end and before every periodic check, which ran the
+  liveness rows out of memory at 4 workers). Liveness reads a state through `state_at` and keeps what it read
+  (`liveness::States`): every state decoded once, sharing with its parent the variables encoded the same, while they
+  fit the budget (release 2's preload), else the states read last in a table sized by it.
+- **A behaviour to a dropped state** is printed, where the archive does not hold it, by release 1's new search
+  (`cli::exact_run`, `host::Gate`, `host::Capture`), with every rule of review round 5.
+
+### Step 5: the archive
+
+release 2's archive (perf/speed-1 be5652a, bbaf0c2, c519757, and 85a89b2's gating): once the states stop being all
+kept, a state is written to an unlinked temporary file when it is released after being expanded, in id order, as
+only the variables it does not share with its parent: by identity on values, by id in id mode (equal ids are one
+node), whole where it is held serialized or numbered. `trace_to` reads a dropped state back from it, each a
+successor of the one before, so a behaviour is the very states the search found. A state that cannot be serialized
+(a lazy set with a predicate it holds) is kept in memory as it is (`HELD`) instead of giving the archive up: release 2
+gave up there, and once a line printed is an effect (18ba4ce) the new search that would then print the behaviour is
+refused. A state the workers numbered is archived as a DELTA too: the merge notes which numbers it shares with its
+parent, numbered in the slice it expands (equal numbers are equal encodings), and only the others' encodings are
+written. Archived whole, they cost 12 to 17% of a long passing row at 4 workers; as deltas, 2 to 7% (3 runs each,
+medians, f5cd252 / whole / delta / delta with -no-trace): connector-leader holder_account_lease 86.0 / 99.6 / 94.2 /
+87.9 s, invited-friend carrier 121.6 / 136.2 / 126.7 / 122.1 s, replied_then_kept 120.3 / 136.6 / 125.2 / 123.3 s,
+at a quarter of f5cd252's memory. On inventory-reuse fenced_as_built at 3 workers the archive's work went from 568
+to 181 ms and its file from 237 to 120 MB. The new search runs only when the archive gave up (`EVERYSTATE_ARCHIVE_MB`, a quarter of the available memory
+by default, or a file that cannot be written). `-no-trace` archives nothing. `-frontier-mb` is back in the usage,
+and test/replay.mjs, test/replay-fuzz.mjs and test/membership.mjs run their spilled modes again by default.
+
+### Step 6: the parallel search
+
+The workers' states go to the checker's queue as they are merged: serialized, or, in id mode, as the numbers of
+their values (`hold_numbered`; `Dict` moved to the checker so that `state_at` decodes them). `Par::store` and the
+whole-level frontier batch are gone; a level is searched a slice at a time (`Par::slice`: at least 1 MB or a batch
+of the queue, copied whole), upstream's `level_ids` (claims and `Firsts` per slice, in slice order, so the first
+occurrence of a fingerprint is still the one the sequential search meets first) or `Par::level` for a model that is
+not flat, and the states expanded are released and archived after each slice. The numbers of values are bounded as
+the table is: at a level boundary past the budget, the numbered states held are serialized (`Checker::renumber`)
+and a new `Dict` starts; a worker forgets the numbers of another numbering (`Dict::gen`), and past its share of the
+budget starts its table of values, its encodings and its step cache again between two jobs.
+
+### A set of more than 1,000,000 elements
+
+TLC 1.7.4 builds an enumerated set an element at a time in a `ValueVec`, whose `ensureCapacity` throws once its
+capacity is at `TLCGlobals.setBound` (1,000,000), read from the jar's bytecode: building a set of more elements
+fails with `Attempted to construct a set with too many elements (>1000000).`, wherever it happens. Probed on 75
+specifications (Init, a step, an invariant):
+
+| fails in TLC 1.7.4 | passes |
+|---|---|
+| a set comprehension of more than 1,000,000 elements, duplicates counted (`{i % 2 : i \in 1..1000001}`) | SUBSET (1..20) (1,048,576) held in a state, Cardinality, `\E`, CHOOSE, `=`, `\in`, ToString |
+| a filter keeping more than 1,000,000 | Cardinality of a product of 1,001,000 |
+| `\cup`, `\cap`, `\`, UNION of enumerated sets past it (`(1..1000001) \cup {0}`, `(1..1000002) \ {1}`) | an interval of 1,000,001 held; `(1..1000001) \ {1}` |
+| a set of functions, records or tuples past it held in a state, or compared with another set (`=`, `\in` a set of sets) | two products with the same factors compared; `\E`, `\subseteq` over one past it |
+| a function holding such a set | a function with a domain of 1,000,001 |
+
+everystate answered on all 36 such probes. As built first (d08c6f5, 29ce74a), it counted a set of functions,
+records or tuples ahead of building it, which PR #3's review blocked: the count sized a range before its domain,
+multiplied past an empty factor, and enumerated filters and Nat TLC never reaches (see the next section).
+
+The bound now applies where TLC meets it and nowhere ahead, as each element joins the set being built
+(`SetV::build_count`, with `value::SET_BOUND`'s comment quoting `ValueVec.ensureCapacity`): a comprehension
+(each value, duplicates too, after it is computed), a filter, `\cup`, `\cap` and `\` of an explicit set, UNION of
+explicit sets (each element once, as `UnionValue.union`'s `if (!result.member(elem)) resElems.addElement(elem)`),
+`\cup` of an interval past the bound whatever the other side (IntervalValue.cup adds the interval first), and
+TLC's `toSetEnum` of a set of tuples, records or functions, a filter, or a lazy `\cup`, `\cap`, `\` or UNION: the
+first three element by element as made, a filter by its kept elements before its predicate meets another, the
+lazy unions side after side with their duplicates (SetCupValue and UnionValue add every element their
+enumerator gives). TLC converts a set that way to fingerprint, compare (`equals`, `compareTo`) or count it
+(`size()`, so Cardinality of a filter or lazy union), on the domain of a set of functions it enumerates
+(`domain.toSetEnum()`), on the base of SUBSET (`set.toSetEnum()`), and to print a lazy set (printed as written
+where that fails); `converted_elems` is each of those. The enumeration is e176b1f's, in TLC's order, unchanged:
+an empty factor or domain still ends it. A set past the bound where TLC computes a state or its successors is
+reported without the behaviour, as TLC reports the exception; where TLC checks an invariant or an action
+property it prints the behaviour (`Checker::check_error`).
+
+### PR #3's review: the set bound where TLC checks it (fix round 1)
+
+PR #3's review blocked the count ahead (`converted_elems` reading `SetV::size()`), the equality fast path, UNION
+and mk_set counting duplicates, and the step cache's `delta_word`, which added a 1,000,001st element without the
+bound on a cache hit (B1, B3, B4). Fixes, each a commit with replay cases built from the review's repros:
+
+- 9e8f3c1: `set_eq` follows TLC's SetOfTuplesValue, SetOfRcdsValue and SetOfFcnsValue.equals before anything
+  else: emptiness first (`has_first`, each factor's first element in turn), then the parts in order, neither set
+  built (E1 to E8). Followed exactly, [{} -> {1}] = [{} -> {2}] and [{1} -> {}] = [{2} -> {}] are FALSE (TLC's
+  SetOfFcnsValue.equals compares domains then ranges with no test of emptiness), [a : Nat] = [a : Nat] fails
+  (TLC's emptiness test enumerates Nat) and ({} \X Nat) = ({} \X Nat) is TRUE, each as TLC 1.7.4 (0.4.1,
+  e176b1f and ba2df21 had the other answer). 14 cases (SetEq*).
+- 7de06da: the bound at construction above, the count ahead gone. 29 cases (SetBound*), including the A, L3,
+  L16, RS9, U1, U2 and U4 repros and seven probes where every earlier build answered and TLC fails (a lazy
+  `\cup` with duplicates held, compared or counted; Cardinality and the domain of a set of functions of a filter
+  keeping 2^20 sets; a lazy `\` or `\cap` past the bound printed as written).
+- 8ace096: `delta_word` refuses an addition past the bound as `set_one` does, so the successor is built and fails.
+- 198dcd3: the behaviour is dropped only where TLC drops it, and dropping it no longer marks it lost (C1, C2: no
+  warning and no second search with no archive).
+- ac8e548: test/replay-fuzz.mjs families `setBound`, `lazyEq` and `boundCache`, held to TLC's verdict (see its
+  header).
+
+Left as they were (e176b1f's, outside the bound): a filter factor before an empty factor is enumerated whole where
+TLC takes its first element; a filter factor inside a product is enumerated once where TLC enumerates it again for
+each element of the factors before it (so it prints once per element, not once per combination); `{} = ({} \X
+Nat)` and other comparisons of an explicit set with a set this build calls non-enumerable refuse where TLC answers;
+an action property's failed evaluation is worded as an unexpected exception, with one state left on the queue
+where TLC has none; `[a : SUBSET (1..40)]` held fails with this build's "too large" message where TLC's says too
+many elements; `\E f \in [1..40 -> BOOLEAN] : TRUE` meets upstream's bound of 50,000,000 where TLC iterates.
+The first of these is what the fuzzer still finds where the bound stops TLC early: a filter factor of a product
+enumerated whole before TLC's emptiness test or domain conversion fails, so its later elements' predicates run
+(prints) where TLC's never reach them, as e176b1f's do whenever it enumerates such a product.
+
+Gates of fix round 1 (E2B copies, 8 vCPU, the release build of 74931c9; the fuzzer as of 4ad8f0b):
+
+- `cargo test --profile profiling`: 13 of 13. npm test exit 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests
+  blocked, as listed), workers 27 of 27, replay 253 of 253 in all ten modes, membership 2,832 of 2,832.
+- Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type 14,377
+  and 935, precedence 2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0
+  unsound in each, as before. Replay 253 of 253 in all ten modes with each cache setting and with
+  EVERYSTATE_TABLE_MB=0. test/replay-tlc.mjs: 177 cases as TLC (132 before; the 50 new cases are 45 as TLC, 3 that
+  run commands TLC 1.7.4 cannot, SetBoundDomainBeforeRange printing the range once per element where TLC prints it per
+  combination, and SetBoundActionPropertyBehaviour's queue count, which e176b1f prints too).
+- The 50 new replay cases fail on ba2df21 but for SetBoundNoBehaviour, whose output was right (its run started a
+  second search: 3 execve under strace, 1 now); e176b1f passes the 27 that ba2df21 regressed and fails the 23 the
+  bound and TLC's equality add.
+- test/replay-fuzz.mjs --tlc --prior e176b1f,ba2df21 at 1 and 3 workers, default and -frontier-mb 0 (modes 1w, mb0,
+  3w, 3w-mb0): seeds 511 to 514, 2,500 each, every family, and seed 520, 2,000 of setBound, lazyEq and boundCache:
+  12,000 specifications. Every one held to TLC's verdict has TLC's kind of verdict in every mode and TLC's counts;
+  225 print otherwise than TLC, each as e176b1f prints (193 counted as differing from TLC as e176b1f does, 32 as TLC's
+  verdict with e176b1f's prints), the filter enumeration above. 7 are ba2df21's own output (the build before this
+  round). 4 no rule explains: 3 a level-reading definition with 3 workers, whose output varies from run to run
+  among the same outcomes under ba2df21 (6 to 8 runs each), and F520002083, the filter enumeration above, where
+  this build prints one line TLC does not and e176b1f and ba2df21 three. On ba2df21, seed 530 (800 specifications
+  of setBound, lazyEq, boundCache and emptyFactor, prior e176b1f): 75 differences, 37 of them the step cache answering
+  where it is off fails, the rest verdicts and prints the count ahead and the equality got wrong.
+- The Minds corpus (40 E2B copies, phase 1's harness, builds alternating per row: the release build of 73d0db3,
+  ba2df21's code, against this round's head): 3,428 rows, 6,692 rows and modes, each with the same verdict, states,
+  generated count and trace length under both (1,992 pass, 4,652 violate, 46 time out and 2 run out of memory under
+  both). Sums of medians where both answer: 1.003 of ba2df21's at one worker, 1.002 at 4 (passing 1.001 and 1.003,
+  violating 1.006 and 0.986). 46 rows of 1 s or more were over 1.05x, most from one run each; rerun as a panel (3
+  runs per build, alternating, both modes) their median was 1.004, and the three still over 1.05x took 1.015, 1.000
+  and 1.000 at one worker and 0.965 to 0.986 at 4 with 7 runs each; owner-effects/mind_live (365 s) 1.020 at 4 and
+  0.980 at one. Peak RSS where both use 100 MiB or more: median 1.000; the 7 rows over 1.1x in one run were at 1.012
+  or less in the panel but owner-effects/store_clock_bell at one worker, whose runs peak at 142 or 181 MiB under
+  either build.
+
+### PR #3's second review: fix round 2
+
+The second review (c3a504a) found two places where the bound at construction answered where TLC 1.7.4 fails, a
+cache it ignored, and huge factors built whole. Fixes, each a commit with replay cases built from the review's
+repros (each such case fails on c3a504a and has TLC's kind of verdict):
+
+- c8adc6d, ea71dc5 (UNION): TLC combines UNION at once only when the set and every element of it are explicit sets
+  (UnionValue.union: `canCombine = (val instanceof SetEnumValue)`, then each element); otherwise a UnionValue, built
+  with every element of every set its enumerator meets, duplicates too, and that enumerator walks the set's own
+  (`this.Enum = ((Enumerable)set).elements()`), so a set an unconverted lazy \cup holds on both sides comes twice.
+  UNION (SUBSET (1..18)) of a filter or of a lazy \cup (C_UN1, P_UN2, P_UN3, P_UN4, P_UN11), and the fuzzer's UNION
+  ((SUBSET (1..16)) \cup (SUBSET (2..17))) (1,048,576 elements, 802,816 from distinct sets), now fail as in TLC
+  (`value::enumerated`). 7 cases.
+- c54aba7, 07a3b5d, c12c829 (mk_set's callers): each against what TLC runs for it. SubBag is Bags.tla's definition
+  (TLC overrides every other operator of the module), which builds every subbag through comprehensions and unions a
+  ValueVec at a time, and first enumerates RSB's domain `UNION {[S -> 1..Biggest] : S \in SUBSET DOMAIN B}`,
+  normalizing it, which builds each [S -> 1..Biggest]: it fails past 1,000,000 subbags and past 1,000,000 functions
+  in [DOMAIN B -> 1..Biggest] (SubBag([a |-> 1, b |-> 1001]), 2,004 subbags, fails in TLC), and on a count that is
+  not a positive integer (B is not in RSB's domain). Range and ToSet are CommunityModules' comprehensions (`{f[x] : x
+  \in DOMAIN f}`, no Java override): more than 1,000,000 values fail. The others build into a ValueVec of their size
+  (a set literal, Permutations, SetToSeqs, RandomSubset, RandomSetOfSubsets, SimplePath, Suffixes, AllSubSeqs,
+  IODeserialize, a permutation of a set) or are bounded where they are built (a comprehension), as before. 12 cases.
+- 32729d6 (a converted union): once TLC converts a SetCupValue or UnionValue (`convertAndCache`, which fingerPrint,
+  size and permute call), its enumerator gives that built set's elements (`return this.cupSet.elements()`), so a
+  larger union of one counted or fingerprinted holds its distinct elements (F1, F2, C_BC3c). The cache does not say
+  so, as this build also caches a set it enumerates (\E), which TLC does not convert: `SetV::converted` is set where
+  TLC fingerprints or counts the set, not by a comparison (TLC keeps only the left side's conversion), not where this
+  build hashes what TLC does not fingerprint (a recursive function's memo, a simulation's index, conformance). The
+  codec writes it (T_CUP_CONVERTED, T_UNION_CONVERTED), so a spilled state or one handed to a worker keeps it, as
+  TLC's state queue writes the built set (`cupSet.write(vos)`): F2 answers in every mode. A set taken as unconverted
+  is counted with its duplicates, which can only refuse (the fuzzer's `cachedLazy` refusals are this: `S = S`,
+  `S # {}` and `{S, S}`, which convert S in TLC, before a larger union of it). 4 cases.
+- 207d7b1 (not in the review): `word_ahead` took a lazy set's word from the elements an enumeration cached, so a
+  successor holding a product of 1,001,000 tuples, or SUBSET (1..19) \cup SUBSET (1..19), after \E over it was kept
+  where TLC fails fingerprinting it; e176b1f, ba2df21 and c3a504a answered at one worker. It now does so only where
+  the cache is what TLC builds (no more than SET_BOUND elements, and a union TLC converted). 2 cases.
+- a65399a (huge factors): building a set of tuples, records or functions under the bound built each factor and the
+  range whole, unbounded, so a factor of 49,999,000 tuples ran out of memory (F3) and one of 100,000,000 met
+  upstream's bound and printed the behaviour (C_BC20), where TLC's enumerator walks the factor and fails at the
+  outer set's 1,000,001st element. With every factor non-empty the set holds at least as many elements as any
+  factor, so each is built under the same limit. 3 cases in 3 GB of address space.
+- a4296e5 (identity): `set_eq` and `compare` took the same value as equal at once, where TLC's equals and compareTo of
+  a set of tuples, records or functions, a filter or a lazy union, intersection, difference or UNION have no test of
+  identity (P_EQ5, P_EQ6, P_EQ7, P_EQ24). The shortcut stays for the kinds TLC compares with themselves without
+  building them (explicit sets, intervals, Nat and the like, Seq, Any); SUBSET S and [S -> T] answer through their
+  kind's rules, as in TLC. 6 cases. SetV grew from 88 to 96 bytes (112 with its Rc, mimalloc's same size class as
+  104): no change in peak memory.
+- b518aba, a513839, 6050f95 (tests): test/replay-fuzz.mjs families `unionLazy`, `bagRange`, `cachedLazy`, `hugeFactor`
+  and `rangeToSet` (drawn only when named), and the count of specifications that answer in some mode where TLC fails
+  (`ANSWERS-WHERE-TLC-FAILS`), whatever else explains them. replay-fuzz and replay-tlc now kill a TLC run past its
+  timeout as a process group: `sh -c` (dash) ran the command as its child, which kept the output open, so a run
+  TLC took long on never ended (five-hour cloud copies died that way and returned nothing).
+- 5feb98e, fb7eefd (the review's pre-existing items, which its specifications must not leave answering): a
+  difference or intersection of an unconverted lazy \cup is built from its enumerator, which walks the \cup with its
+  duplicates (`walked`, and its cache is not taken for that count, `walks_duplicates`), so P_BC13 and P_BC14 fail as
+  in TLC; and a set of functions is printed after its domain is built where TLC builds it a ValueVec at a time, so
+  ToString([((1..1000) \X (1..1001)) -> {}]) fails as in TLC (P_CV17). 5 cases.
+
+Left as they were (follow-ups): a too-many error from an operator TLC calls through a Java override (Cardinality,
+ToString, PrintT) inside Next is reported without the behaviour TLC prints (the review's 4th finding), and \cup does
+not start its right side's enumeration before its left side fails (the 6th); both end in an error, which the runner
+sends to TLC. An explicit set (and a tuple, record or function holding one) compared with itself still answers at
+once where TLC compares its elements, which can fail ({[a : Nat]} = itself): kept for speed. A comparison does not
+mark a lazy union converted (TLC keeps the left side's), so `S = S` or `{S, S}` before a larger union of S refuses
+where TLC answers. A filter, product or comprehension over an unconverted lazy \cup still enumerates its distinct
+elements where TLC's enumerator gives the duplicates (the products bounded by their factors' counts since a65399a).
+FiniteSetsExt's kSubset of a finite set is held as an explicit set or counted (Cardinality(kSubset(10, 1..30)) answers,
+A28), where TLC 1.7.4 running the module's TLA+ definition (no CommunityModules jar) builds a filter of SUBSET and
+fails; with the jar's KSubsetValue it may count as this build does (not run here); likewise \cup and UNION of a small
+kSubset count its elements once. A level-reading definition evaluated for a temporal property (F901002839: TLC fails,
+"TLCGet(level) was undefined") or under a VIEW (F901002750) gives this build's verdict, as in every earlier build.
+
+Gates (E2B copies, 8 vCPU; 4b798eb, the final code):
+
+- npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27 of
+  27, membership 2,832 of 2,832. Replay 290 cases (37 new) in every mode with EVERYSTATE_STEP_CACHE as is, always and
+  off, and with EVERYSTATE_TABLE_MB=0. 29 of the 37 fail on c3a504a; the other 8 hold what must not change (a set at
+  the bound, an enumeration that converts nothing, SetEqSameWithoutBuilding, and a range TLC walks).
+- Grids in each cache setting: values 18,915 same and 1,119 refusals, except-key-type 14,377 and 935, precedence
+  2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0 unsound.
+- test/replay-tlc.mjs: 191 as TLC, and no older case moved. Of the 37 new cases 14 are as TLC; 18 differ only in the
+  behaviour printed with an error on the initial state, which TLC's output as the runner reads it does not hold (15
+  older cases differ so too); SetBoundUnionSubsetHeld only in a counts line TLC does not print; and the four Range and
+  ToSet cases TLC does not finish in the runner's two minutes (let run, it reaches their kind of verdict).
+- The review's specifications (634 under u3r2-verify, u3-verify and u2c-verify/repros2) against TLC 1.7.4 in every
+  mode: each repro of the five items has TLC's kind of verdict. 23 answer where TLC fails, each the same on c3a504a
+  and ba2df21: 16 configurations with an ALIAS TLC 1.7.4 rejects and 5 specifications that extend IOUtils, which TLC
+  runs here without the CommunityModules jar (run without the ALIAS or the IOUtils operator, each has TLC's verdict
+  and counts but for the follow-ups below), A28 (kSubset) and F901002839 (a level-reading definition a temporal
+  property evaluates; TLC throws). TLC does not finish in 15 to 100 minutes on P_MK4 to P_MK6, P_UN7, F4, A29 and
+  C_BC2b, where this build fails as TLC's code does, nor on F920002854 (a deadlock at 3 states here; its set of
+  524,288 elements is under the bound).
+- test/replay-fuzz.mjs --tlc (TLC 1.7.4) --prior ba2df21, 1 and 3 workers, default and -frontier-mb 0. On c3a504a,
+  seed 540, 600 specifications of `unionLazy`, `bagRange`, `cachedLazy` and `hugeFactor`: 171 answer where TLC fails
+  (128 SubBag, 43 UNION), and 80 `cachedLazy` refuse: 25 where S is counted or held in a state, each of which 4b798eb
+  answers with TLC's verdict and counts (one worker), and 55 where a comparison converts it. On 4b798eb, seeds 541 to
+  544 (1,250 each, every family) and 545 (1,000 of `unionLazy`, `bagRange`, `cachedLazy`, `hugeFactor`, `setBound`,
+  `lazyEq`, `boundCache`): 0 answer where TLC fails. 3,336 are identical in all four modes and 2,193 have TLC's
+  verdict and counts where 0.4.1 differs; 46 differ from TLC: 44 refuse, each a `cachedLazy` comparison (S = S,
+  {S, S}, S # {}) before a larger union of S, and 2 print a failed filter's effects otherwise than TLC, as c3a504a
+  does; 11 more refuse under the older rules; 104 differ from TLC as ba2df21 does. `rangeToSet`, seed 546 (24, on
+  3e511e4; later commits do not touch it): 0 answer where TLC fails; TLC took 29 to 34 minutes on each.
+
+The Minds corpus (E2B copies, 8 vCPU, 14 GB, 600 s at 4 workers and 900 s at one, builds alternating per row;
+c3a504a's source as a release build against 4b798eb): 3,428 rows, 6,690 rows and modes, each with the same verdict,
+states, generated count and trace length under both (1,991 pass, 4,651 violate, 46 time out and 2 run out of memory
+under both). Sums of medians where both answer: 1.002 of c3a504a's at one worker and 1.000 at 4 (passing 1.002 and
+0.999, violating 1.004 and 1.007). Peak RSS where both use 100 MiB or more (1,392 rows and modes): median 1.000. 55
+rows and modes of 1 s or more were over 1.05x in their corpus runs, most from one run each; rerun as a panel (3 runs
+per build, alternating, both modes: 140 rows and modes) their median was 1.000 and the sums 4,838.8 s and 4,839.7 s,
+and the three still over 1.05x took 1.030 (person-join/as_designed_pages, 74 s at 4 workers), 1.010 and 1.008 with 7
+runs each. 8 rows and modes were over 1.1x in peak RSS in the corpus: owner-sync/three_commits times out under both
+(its peak is how far it got); 4 were at 0.995 to 1.010 in the panel; owner-effects/store_clock_bell at one worker
+peaks at 142 or 181 MiB under either build (0.790 in the panel); and owner-effects/v4_repair_one_scan_never_lapses
+(199 or 249 MiB) and owner-effects/keyless_lost_ring_no_grace (113 or 133 MiB) at one worker peak at either level
+under either build: with 15 runs per build, the first reaches the higher level in 11 under each build and the second
+in 9 under c3a504a and 7 here, so neither moved.
+
+### Gates of fix round 1 (E2B copies, 8 vCPU; 73d0db3, that round's final code)
+
+- npm test 0: node 156 pass of 160 (4 skipped), community 22 (FiniteSetsExtTests blocked, as listed), workers 27
+  of 27, replay 203 cases in all ten modes, membership 2,832 of 2,832. cargo test --release 13 of 13.
+  test/store.test.ts with `--features sqlite`: 7 of 7 (upstream's store keeps every state, `hold_elsewhere`).
+- Grids with EVERYSTATE_STEP_CACHE as is, always and off: values 18,915 same and 1,119 refusals, except-key-type
+  14,377 and 935, precedence 2,159, grouping 7, whole models 89 and 7 of 96, membership 2,826 and 6: 0 different and 0
+  unsound in each. Replay 203 of 203 in all ten modes with each cache setting and with EVERYSTATE_TABLE_MB=0 (a new
+  epoch, numbering and worker tables at every level).
+- test/replay-tlc.mjs: 132 cases as TLC; e176b1f (sync/upstream after PR #2's review rounds), run the same way on
+  its own cases, 126. The only differences are this branch's six new cases, each as TLC.
+- test/replay-fuzz.mjs --tlc, six modes, seeds 301 to 304, 5,000 each (the generator as the review rounds left it):
+  11,330 identical in all six modes, 6,189 with TLC's verdict and counts where 0.4.1 differs, 152 errors where TLC
+  fails too, 222 differing only in printed values, 806 printing only with each effect of a failed filter once, 114
+  precedence conflicts SANY reports, 46 refusals where TLC answers, 465 effects with no archive (each effect once),
+  239 worker cases as its rules allow, 45 timed out under 0.4.1, and 392 outside its rules, each classified with
+  TLC run on it: 346 have 0.4.1's verdict and counts in every mode (a lazy set or an interval printed as TLC prints
+  it 237, a level-reading definition 74, TLCSet("exit") 34, an ALIAS's TLCGet("level") 1), 4 have TLC's in every
+  mode, and 42 give another verdict in some mode: 41 level-reading definitions and TLCSet("exit") whose verdict
+  with workers varies from run to run, each outcome one 0.4.1 or e176b1f gives too (2 to 60 runs each with 3
+  workers), and F301005687, which passes under sync/upstream and here where TLC reports `Invariant Inv is violated`
+  and 0.4.1 a deadlock (a zero-argument definition holding a filter that reads the level, which TLC evaluates once):
+  a follow-up for the parity layer. No behaviour is lost with an archive (on 1e82892, before the archive kept what
+  it cannot serialize, 20 were), and the one-worker modes agree on every specification.
+- The set bound counts a set only after what TLC's enumeration evaluates, in its order: eleven shapes with printing
+  and failing domains, ranges and factors (compared, held, in a set of sets) print and fail as e176b1f does, and
+  as TLC 1.7.4 does but where e176b1f differs from it; three are replay cases (SetBoundOrder*).
+- The set bound's probes rerun on the final binary (73 of the first 75, and the 12 past an int): 82 of 85 as
+  TLC 1.7.4; TLC finishes 2 of the others in no 90 s, and `\E` over 2^40 functions is the follow-up above.
+- release-minds.yml dispatched on the branch (67a3f3d, 16739cd, ed7719d, 6d6422e; the binary of 73d0db3 is
+  6d6422e's): the four platforms build and pass the smoke test.
+
+### The Minds corpus
+
+E2B copies, 8 vCPU, 14 GB, 600 s at 4 workers and 900 s at one, phase 1's harness, builds alternating per row; 3,428
+rows. Corpus 1 ran 0.4.1, upstream e019e61, release 1, release 2 (85a89b2), sync/upstream ef6e0d8 and 6ad469e (this
+branch before its rebuilds); corpus 4 ran e176b1f (sync/upstream after PR #2's review rounds) and the final binary
+(73d0db3). Between them, corpus 2 (f5cd252, 67a3f3d, 6ad469e), corpus 3 (a829dbc, 56d2dd6) and a speed run of the
+297 rows of 10 s or more (f5cd252, 67a3f3d, 16739cd) measured the fingerprint set's load and the archive's deltas.
+
+- **Verdicts and counts.** No build gives a wrong verdict. This branch and e176b1f agree on every verdict and on the
+  counts of every row both answer (3,356 at 4 workers, 3,261 at one); violating rows stop at other counts than 0.4.1
+  and release 1 and 2 (55 to 71 rows), as under upstream and every sync/upstream (upstream checks an initial state as
+  it is found). At 4 workers this branch answers 3,380 rows, release 2 3,368, release 1 and e176b1f 3,356, upstream
+  3,302, 0.4.1 3,275; its 2 rows out of memory run out under every build.
+- **Time** (rows every build answered, sums of medians). At 4 workers 1.01 of e176b1f's (passing 1.02, violating
+  0.93), 0.69 of release 1's, 0.90 of release 2's; at one worker 1.02, 0.90 and 0.96. What is over sync/upstream is
+  the window, the queue and the archive: with -no-trace a long passing row runs at 1.00 to 1.025 of it.
+- **Peak RSS.** At 4 workers, median 0.45 of e176b1f (no row over 1.2), 0.60 of release 1 (15 of 370 rows over 1.2),
+  0.98 of release 2; at one worker 0.97 and 0.65.
+- **The memory gate.** Of the 63 rows that 0.4.1, upstream or sync/upstream run out of memory on at 4 workers, release
+  1 answers 30, release 2 38 and this branch 48: all of release 1's and 18 where release 1 times out or runs out of
+  memory. 18 of the 30 finish within release 1's peak RSS. The other 12 are temporal-property rows at 1.08 to 1.40
+  of release 1's RSS in 0.41 to 1.04 of its time: liveness decodes every state once and keeps it while the states fit
+  the frontier budget, as release 2 does. `-frontier-mb` trades that away (67a3f3d: latch_born 287 s 6,278 MiB by
+  default, 305 s 2,755 MiB at 1024, release 1 307 s 4,504 MiB; v4_sweep_one_live 189 s 9,325 MiB, 456 s 3,452 MiB,
+  release 1 267 s 8,199 MiB); no setting beats release 1 on both, so the default stays release 2's.
+- **-frontier-mb 0 on the largest rows** (the final binary, 4 workers): on the 36 to 45 million-state rows 1,491 to
+  1,692 MiB, against release 2's 1,450 to 1,610 and release 1's 1,451 on the one it finishes within 1,200 s, at
+  release 2's speed; on the 2 to 4 million-state rows 113 to 238 MiB at one worker (release 1 106 to 211) and 175 to
+  328 at 4 (release 1 135 to 228), where each worker interns the states it expands in its own table.

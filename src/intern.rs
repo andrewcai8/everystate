@@ -140,7 +140,7 @@ pub fn worker_impure(what: &'static str) -> bool {
 }
 /// Whether the main thread evaluated something whose result depends on the order of exploration since
 /// `clear_order_dependent`: evaluating the same expression in the same state again may then give another
-/// result, so the checker keeps the states it would otherwise rebuild (see `Checker::release`).
+/// result, so a search that drops states must keep the ones it would otherwise rebuild.
 pub fn order_dependent() -> bool {
     ORDER_DEPENDENT.with(|c| c.get())
 }
@@ -151,13 +151,17 @@ pub fn clear_order_dependent() {
     ORDER_DEPENDENT.with(|c| c.set(false));
 }
 /// Set once the run has done something that a second run of the specification would do again or could
-/// not do the same way: run a command, write a file, read the clock (see `cli::exact_run`).
+/// not do the same way: run a command, write a file, read the clock (see `host::Watched`).
 static UNREPEATABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn note_unrepeatable() {
     UNREPEATABLE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn unrepeatable() -> bool {
     UNREPEATABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(test)]
+pub fn clear_unrepeatable() {
+    UNREPEATABLE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 /// The first reason recorded by `worker_impure` on this thread since the last call.
 pub fn take_impure() -> Option<&'static str> {

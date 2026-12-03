@@ -24,15 +24,17 @@ pub enum Value {
     Thunk(Rc<Lazy>),
 }
 
-/// A sequence / tuple. `h` caches the fingerprint hash of the value (0 = not computed yet).
+/// A sequence / tuple. `h` caches the fingerprint hash of the value (0 = not computed yet); `canon`
+/// marks a value interned by `hashcons` (0 = not interned; see `hashcons::Canon`).
 pub struct TupleV {
     pub e: Vec<Value>,
     pub h: Cell<u64>,
+    pub canon: Cell<u64>,
 }
 impl TupleV {
     #[inline]
     pub fn rc(e: Vec<Value>) -> Rc<TupleV> {
-        Rc::new(TupleV { e, h: Cell::new(0) })
+        Rc::new(TupleV { e, h: Cell::new(0), canon: Cell::new(0) })
     }
 }
 impl std::ops::Deref for TupleV {
@@ -47,11 +49,12 @@ pub struct RecordV {
     pub names: Rc<Vec<StrId>>, // sorted by string id
     pub vals: Vec<Value>,
     pub h: Cell<u64>,
+    pub canon: Cell<u64>,
 }
 impl RecordV {
     #[inline]
     pub fn new(names: Rc<Vec<StrId>>, vals: Vec<Value>) -> RecordV {
-        RecordV { names, vals, h: Cell::new(0) }
+        RecordV { names, vals, h: Cell::new(0), canon: Cell::new(0) }
     }
     #[inline]
     pub fn get(&self, name: StrId) -> Option<&Value> {
@@ -62,11 +65,12 @@ pub struct FcnV {
     pub dom: Rc<Vec<Value>>, // sorted, deduplicated
     pub vals: Vec<Value>,
     pub h: Cell<u64>,
+    pub canon: Cell<u64>,
 }
 impl FcnV {
     #[inline]
     pub fn new(dom: Rc<Vec<Value>>, vals: Vec<Value>) -> FcnV {
-        FcnV { dom, vals, h: Cell::new(0) }
+        FcnV { dom, vals, h: Cell::new(0), canon: Cell::new(0) }
     }
 }
 
@@ -84,6 +88,9 @@ pub struct FilterSet {
     pub ctx: Option<Rc<Ctx>>,
     pub cur: StateRef,
     pub nxt: Option<StateRef>,
+    /// an enumeration or a membership test of this set failed: a behaviour or a message prints it as written
+    /// rather than evaluate its predicate again
+    pub failed: Cell<bool>,
 }
 
 pub enum SetK {
@@ -110,6 +117,14 @@ pub struct SetV {
     cache: OnceCell<Vec<Value>>,
     shape: OnceCell<FcnShape>,
     h: Cell<u64>,
+    pub canon: Cell<u64>,
+    /// A lazy union or UNION that TLC has converted and cached (`convertAndCache`, which its fingerPrint,
+    /// size and permute call), so that enumerating it gives its distinct elements: SetCupValue.elements()
+    /// is `if (this.cupSet == null || this.cupSet == SetEnumValue.DummyEnum) return new Enumerator(); return
+    /// this.cupSet.elements();`, and UnionValue.elements() the same with `realSet`. The cache alone does not
+    /// say so: this build also caches a set it enumerates, where TLC's enumerator gives every element of
+    /// each side, duplicates too (`mark_converted`).
+    converted: Cell<bool>,
 }
 
 thread_local! {
@@ -125,7 +140,16 @@ pub fn empty_set() -> Rc<SetV> {
 
 impl SetV {
     pub fn new(k: SetK) -> SetV {
-        SetV { k, cache: OnceCell::new(), shape: OnceCell::new(), h: Cell::new(0) }
+        SetV { k, cache: OnceCell::new(), shape: OnceCell::new(), h: Cell::new(0), canon: Cell::new(0), converted: Cell::new(false) }
+    }
+    /// Whether TLC has converted this lazy union or UNION (`converted`).
+    pub fn is_converted(&self) -> bool {
+        self.converted.get()
+    }
+    /// A lazy union or UNION read back (`codec`) as converted, as it was when it was written.
+    pub fn converted_from_codec(self) -> SetV {
+        self.converted.set(matches!(self.k, SetK::Cup(..) | SetK::Union(_)));
+        self
     }
     pub fn of(elems: Vec<Value>) -> Value {
         Value::Set(Rc::new(SetV::new(SetK::Enum(elems))))
@@ -142,6 +166,14 @@ impl SetV {
     #[inline]
     pub fn reducible(&self) -> bool {
         matches!(self.k, SetK::Enum(_) | SetK::Interval(..))
+    }
+    /// Is the set finite? An enumerable set is, and so is the set of k-subsets of a finite set, which
+    /// is kept as it is and never enumerated.
+    pub fn finite(&self) -> bool {
+        match &self.k {
+            SetK::KSubset(_, b) => self.enumerable() || b.finite(),
+            _ => self.enumerable(),
+        }
     }
     pub fn enumerable(&self) -> bool {
         match &self.k {
@@ -195,9 +227,6 @@ impl SetV {
             }
             _ => self.elems()?.len() as i64,
         })
-    }
-    fn is_derived(&self) -> bool {
-        matches!(self.k, SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) | SetK::Filter(_))
     }
     pub fn contains(&self, v: &Value) -> R<bool> {
         match &self.k {
@@ -374,17 +403,12 @@ impl SetV {
             // a filter answers from its elements once they are known, as TLC's does once converted
             SetK::Filter(f) => match self.cache.get() {
                 Some(c) => Ok(bsearch(c, v)?.is_some()),
-                None => Ok(f.s.contains(v)? && ev().filter_test(f, v)?),
+                None => {
+                    let r = f.s.contains(v).and_then(|b| Ok(b && ev().filter_test(f, v)?));
+                    f.failed.set(f.failed.get() || r.is_err());
+                    r
+                }
             },
-        }
-    }
-
-    /// The elements `elems` returns without computing anything: those of an explicit set, or the ones
-    /// already computed.
-    pub fn known_elems(&self) -> Option<&[Value]> {
-        match &self.k {
-            SetK::Enum(e) => Some(e),
-            _ => self.cache.get().map(|c| c.as_slice()),
         }
     }
 
@@ -396,18 +420,100 @@ impl SetV {
         if let Some(c) = self.cache.get() {
             return Ok(c);
         }
-        let v = self.compute()?;
+        let v = self.compute(None)?;
         let _ = self.cache.set(v);
         Ok(self.cache.get().unwrap())
     }
 
-    fn compute(&self) -> R<Vec<Value>> {
+    /// How many elements join the enumerated set TLC 1.7.4 builds when it enumerates this set into one, its
+    /// elements then in the cache: TLC builds it a `ValueVec` at a time (`toSetEnum` of a set of tuples,
+    /// records or functions, a filter, a lazy union, intersection or difference, or UNION), and
+    /// `ValueVec.ensureCapacity` throws "Attempted to construct a set with too many elements (>1000000)." once
+    /// the vector is full at `SET_BOUND`, so the element after the `limit`th fails here, having evaluated what
+    /// TLC's enumeration evaluates up to it, in its order, and nothing after it. A lazy union counts each side's
+    /// elements in turn and UNION each set's (`SetCupValue` and `UnionValue` add every element their enumerator
+    /// gives, duplicates too), with what is left of `limit`; one TLC has converted gives its distinct elements
+    /// (`converted`).
+    fn build_count(&self, limit: usize) -> R<usize> {
+        let n = match &self.k {
+            SetK::Enum(e) => e.len(),
+            // (TLC's enumerator of an interval gives its numbers, with nothing to evaluate)
+            SetK::Interval(lo, hi) => usize::try_from((*hi as i128 - *lo as i128 + 1).max(0)).unwrap_or(usize::MAX),
+            // (`cupSet.elements()`, `realSet.elements()`: read back from a state with nothing to evaluate, as
+            // only sets with no filter in them are written)
+            SetK::Cup(..) | SetK::Union(_) if self.converted.get() => self.elems()?.len(),
+            SetK::Cup(a, b) => {
+                // SetCupValue.Enumerator: the left side's elements, then the right side's
+                if !(a.enumerable() && b.enumerable()) {
+                    return self.not_enum();
+                }
+                let na = a.build_count(limit)?;
+                let n = na + b.build_count(limit - na)?;
+                self.elems()?;
+                n
+            }
+            SetK::Union(ss) => {
+                // UnionValue.Enumerator: each set's elements in turn
+                if !self.enumerable() {
+                    return self.not_enum();
+                }
+                let mut n = 0;
+                for x in ss {
+                    n += x.build_count(limit - n)?;
+                }
+                self.elems()?;
+                n
+            }
+            // (an intersection or difference walking an unconverted union is built again: its cache, from an
+            // enumeration, holds each element once, where TLC's enumerator gives a shared one twice, `walked`)
+            _ => match self.cache.get() {
+                Some(c) if !walks_duplicates(self) => c.len(),
+                _ => {
+                    let v = self.compute(Some(limit))?;
+                    let n = v.len();
+                    let _ = self.cache.set(v);
+                    n
+                }
+            },
+        };
+        if n > limit {
+            return too_many();
+        }
+        Ok(n)
+    }
+
+    /// The elements when they are known without computing them (an explicit set, or one enumerated already).
+    pub fn known_elems(&self) -> Option<&[Value]> {
+        match &self.k {
+            SetK::Enum(e) => Some(e),
+            _ => self.cache.get().map(|c| &c[..]),
+        }
+    }
+
+    /// The elements, as TLC's enumerator gives them. With a `limit` (`build_count`), as TLC builds them into an
+    /// enumerated set: the element after the `limit`th fails (`too_many`) as soon as it is made, before anything
+    /// TLC evaluates after it, and upstream's bound on an enumeration of 50,000,000 elements gives way to TLC's.
+    fn compute(&self, limit: Option<usize>) -> R<Vec<Value>> {
+        // (`full` before an element is added: TLC's `ValueVec.addElement` throws there)
+        let full = |out: &Vec<Value>| if limit == Some(out.len()) { too_many() } else { Ok(()) };
+        // (no more room than the elements that can join)
+        let room = |total: f64| limit.map_or(total, |l| total.min(l as f64 + 1.0)) as usize;
         match &self.k {
             SetK::Enum(_) => unreachable!(),
             SetK::Interval(lo, hi) => Ok((*lo..=*hi).map(Value::Int).collect()),
             SetK::Subset(base) => {
-                let b = base.elems()?;
+                // (TLC's SubsetValue.elementsNormalized: the base's count first, then its elements unless it has
+                // none, so SUBSET of an empty set of functions builds none of them)
+                if tlc_size(base)? == 0 {
+                    return Ok(vec![Value::Set(empty_set())]);
+                }
+                // (`set.toSetEnum()`: the base is built as an enumerated set)
+                let b = converted_elems(base)?;
                 let n = b.len();
+                // (2^n subsets, each made with nothing to evaluate)
+                if limit.is_some_and(|l| n >= 63 || 1u64 << n > l as u64) {
+                    return too_many();
+                }
                 if n > 26 {
                     return eval_err(format!("Attempted to enumerate SUBSET of a set with {} elements; this is too large.", n));
                 }
@@ -433,21 +539,31 @@ impl SetV {
                 Ok(out)
             }
             SetK::FcnSet(dom, rng) => {
-                let d = dom.elems()?;
-                let r = rng.elems()?;
+                // (TLC's SetOfFcnsValue enumerator: the domain first, built as an enumerated set
+                // (`domain.toSetEnum()`), then, for each of its elements, the range; on an empty domain the range is
+                // only required to be enumerable)
+                let d = converted_elems(dom)?;
+                if d.is_empty() {
+                    range_enumerable(rng)?;
+                    return Ok(vec![empty_tuple()]);
+                }
+                let r = part(rng, limit)?;
                 let n = d.len();
                 if r.is_empty() {
-                    return Ok(if n == 0 { vec![empty_tuple()] } else { vec![] });
+                    return Ok(vec![]);
                 }
                 let total = (r.len() as f64).powi(n as i32);
-                if total > 5e7 {
+                // (upstream's bound on what is built: TLC iterates such a set without building it)
+                if limit.is_none() && total > 5e7 {
                     return eval_err(format!("Attempted to enumerate a set of functions with {} elements; this is too large.", total));
                 }
-                let mut out = Vec::with_capacity(total as usize);
+                let mut out = Vec::with_capacity(room(total));
                 let mut idx = vec![0usize; n];
                 let shape = dom.fcn_shape()?;
                 loop {
-                    out.push(shape.make(idx.iter().map(|&i| r[i].clone()).collect()));
+                    let f = shape.make(idx.iter().map(|&i| r[i].clone()).collect());
+                    full(&out)?;
+                    out.push(f);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -465,18 +581,30 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::RecSet(names, sets) => {
+                // (TLC's enumerator of a product takes each factor's first element in turn and stops at one that
+                // has none, before it enumerates the rest)
+                if !self.has_first()? {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
-                    es.push(s.elems()?);
+                    es.push(part(s, limit)?);
                 }
-                let mut out = Vec::new();
+                // (upstream's bound on what is built: TLC iterates such a set without building it)
+                let total: f64 = es.iter().map(|e| e.len() as f64).product();
+                if limit.is_none() && total > 5e7 {
+                    return eval_err(format!("Attempted to enumerate a set of records with {} elements; this is too large.", total));
+                }
+                let mut out = Vec::with_capacity(room(total));
                 if es.iter().any(|e| e.is_empty()) {
                     return Ok(out);
                 }
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
-                    out.push(Value::Record(Rc::new(RecordV::new(names.clone(), idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect()))));
+                    let r = Value::Record(Rc::new(RecordV::new(names.clone(), idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect())));
+                    full(&out)?;
+                    out.push(r);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -494,18 +622,30 @@ impl SetV {
                 Ok(out) // odometer order over normalized components is already the normalized order
             }
             SetK::Cross(sets) => {
+                // (TLC's enumerator of a product takes each factor's first element in turn and stops at one that
+                // has none, before it enumerates the rest)
+                if !self.has_first()? {
+                    return Ok(Vec::new());
+                }
                 let mut es = Vec::with_capacity(sets.len());
                 for s in sets {
-                    es.push(s.elems()?);
+                    es.push(part(s, limit)?);
                 }
-                let mut out = Vec::new();
+                // (upstream's bound on what is built: TLC iterates such a set without building it)
+                let total: f64 = es.iter().map(|e| e.len() as f64).product();
+                if limit.is_none() && total > 5e7 {
+                    return eval_err(format!("Attempted to enumerate a Cartesian product with {} elements; this is too large.", total));
+                }
+                let mut out = Vec::with_capacity(room(total));
                 if es.iter().any(|e| e.is_empty()) {
                     return Ok(out);
                 }
                 let n = es.len();
                 let mut idx = vec![0usize; n];
                 loop {
-                    out.push(Value::Tuple(TupleV::rc(idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect())));
+                    let t = Value::Tuple(TupleV::rc(idx.iter().enumerate().map(|(k, &i)| es[k][i].clone()).collect()));
+                    full(&out)?;
+                    out.push(t);
                     let mut k = n as isize - 1;
                     while k >= 0 {
                         idx[k as usize] += 1;
@@ -543,8 +683,9 @@ impl SetV {
                     return self.not_enum();
                 };
                 let mut out = Vec::new();
-                for e in x.elems()? {
+                for e in walked(x, limit)?.iter() {
                     if y.contains(e)? {
+                        full(&out)?;
                         out.push(e.clone());
                     }
                 }
@@ -555,8 +696,9 @@ impl SetV {
                     return self.not_enum();
                 }
                 let mut out = Vec::new();
-                for e in a.elems()? {
+                for e in walked(a, limit)?.iter() {
                     if !b.contains(e)? {
+                        full(&out)?;
                         out.push(e.clone());
                     }
                 }
@@ -576,8 +718,42 @@ impl SetV {
                 if !f.s.enumerable() {
                     return self.not_enum();
                 }
-                sort_dedup(ev().filter_elems(f)?)
+                let r = ev().filter_elems(f, limit).and_then(sort_dedup);
+                f.failed.set(f.failed.get() || r.is_err());
+                r
             }
+        }
+    }
+    /// Whether the set has an element, found as TLC's enumerator finds its first one (`elements().nextElement()`):
+    /// what TLC evaluates there is evaluated, in its order. A set whose first element TLC finds otherwise is
+    /// enumerated whole, which evaluates all TLC does there and more.
+    fn has_first(&self) -> R<bool> {
+        if let Some(e) = self.known_elems() {
+            return Ok(!e.is_empty());
+        }
+        match &self.k {
+            SetK::Interval(lo, hi) => Ok(lo <= hi),
+            // the base's count, then its elements (built as an enumerated set) unless it has none; the first
+            // subset is {}
+            SetK::Subset(b) => {
+                if tlc_size(b)? > 0 {
+                    converted_elems(b)?;
+                }
+                Ok(true)
+            }
+            SetK::Cross(ss) | SetK::RecSet(_, ss) => {
+                for x in ss {
+                    if !x.has_first()? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // the domain's elements (built as an enumerated set), then the range's first element if the domain has
+            // one
+            SetK::FcnSet(d, r) if converted_elems(d)?.is_empty() => range_enumerable(r).map(|_| true),
+            SetK::FcnSet(_, r) => r.has_first(),
+            _ => Ok(!self.elems()?.is_empty()),
         }
     }
     fn not_enum<X>(&self) -> R<X> {
@@ -592,6 +768,51 @@ impl SetV {
             SetK::Union(_) => "UNION ...".to_string(),
             _ => fmt_set(self),
         }
+    }
+}
+
+/// The elements of a factor of a set of tuples or records, or of the range of a set of functions, as `compute`
+/// builds the set: with a `limit` (TLC building it into an enumerated set), bounded too. TLC's enumerator walks
+/// each factor (`this.enums[i] = ((Enumerable)sets[i]).elements()`) and the range (`((Enumerable)range).elements()`)
+/// without building it, giving every element it gives, and every factor has an element by then (`has_first`;
+/// a set of functions with an empty domain has returned), so the set holds at least as many elements as any
+/// factor, or the range: one past `limit` fails (`build_count`) before it is built whole, as TLC fails
+/// building the set. Without a limit (an enumeration, which TLC does without building), as it was.
+fn part(s: &SetV, limit: Option<usize>) -> R<&[Value]> {
+    if let Some(l) = limit {
+        s.build_count(l)?;
+    }
+    s.elems()
+}
+
+/// The elements an intersection or difference walks on its enumerated side (`compute`): building it (a `limit`, TLC's
+/// toSetEnum), as that side's enumerator gives them, duplicates too (SetCapValue's and SetDiffValue's enumerators walk
+/// `((Enumerable)set1).elements()`, and an unconverted lazy union gives a shared element twice, `enumerated`), so each
+/// kept one is added each time, as TLC adds it; enumerating it (no limit), its elements.
+fn walks_duplicates(s: &SetV) -> bool {
+    let unconverted = |x: &SetV| matches!(x.k, SetK::Cup(..) | SetK::Union(_)) && !x.converted.get();
+    match &s.k {
+        SetK::Cap(a, b) => unconverted(if a.enumerable() { a } else { b }),
+        SetK::Diff(a, _) => unconverted(a),
+        _ => false,
+    }
+}
+fn walked(s: &SetV, limit: Option<usize>) -> R<std::borrow::Cow<'_, [Value]>> {
+    Ok(match (&s.k, limit) {
+        (SetK::Cup(..) | SetK::Union(_), Some(_)) if !s.converted.get() => std::borrow::Cow::Owned(enumerated(s)?),
+        _ => std::borrow::Cow::Borrowed(s.elems()?),
+    })
+}
+
+/// What TLC's enumerator of [D -> R] asks of the range when the domain is empty: no element, only that TLC holds
+/// it as an enumerable kind of set (`instanceof Enumerable`), which every kind is but Nat, Int, Real, STRING, Seq
+/// and Any. (kSubset is held lazy only where it cannot be enumerated, and refused here.)
+fn range_enumerable(r: &SetV) -> R<()> {
+    match &r.k {
+        SetK::Inf(_) | SetK::Seq(_) | SetK::Any | SetK::KSubset(..) if !r.enumerable() => {
+            eval_err(format!("Attempted to enumerate a set of the form [D -> R], but the range R:\n{}\ncannot be enumerated.", fmt_set(r)))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -678,7 +899,7 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
                 let (u, o) = if matches!(x.k, SetK::Inf(_)) { (x, y) } else { (y, x) };
                 return eval_err(format!("Attempted to compare overridden value {} with non-overridden value:\n{}", fmt_set(u), fmt_set(o)));
             }
-            if Rc::ptr_eq(x, y) {
+            if Rc::ptr_eq(x, y) && same_answers(x) {
                 return Ok(Ordering::Equal);
             }
             // TLC (KSubsetValue.compareTo): k-subsets of the same infinite base are ordered by k
@@ -689,7 +910,7 @@ pub fn compare(a: &Value, b: &Value) -> R<Ordering> {
                     }
                 }
             }
-            let (x, y) = (x.elems()?, y.elems()?);
+            let (x, y) = (converted_elems(x)?, converted_elems(y)?);
             if x.len() != y.len() {
                 return Ok(x.len().cmp(&y.len()));
             }
@@ -896,13 +1117,67 @@ pub fn val_eq(a: &Value, b: &Value) -> R<bool> {
     }
 }
 
+/// Whether TLC compares a set with itself without building or enumerating it (an explicit set, an interval, Nat
+/// and the like, Seq(S), Any), so that the same value here can answer at once; the other kinds it compares as it
+/// compares any two of their kind (`SetOfRcdsValue.equals`, `SetCupValue.compareTo`: `this.convertAndCache()`),
+/// with no test of identity, so that `LET S == [a : Nat] IN S = S` fails, as do a union past `SET_BOUND` compared
+/// with itself and `{S, S}` of a product past it.
+fn same_answers(s: &SetV) -> bool {
+    matches!(s.k, SetK::Enum(_) | SetK::Interval(..) | SetK::Inf(_) | SetK::Seq(_) | SetK::Any)
+}
+
 pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
-    if Rc::ptr_eq(a, b) {
+    if Rc::ptr_eq(a, b) && same_answers(a) {
         return Ok(true);
     }
     if let (SetK::Interval(l1, h1), SetK::Interval(l2, h2)) = (&a.k, &b.k) {
         let (s1, s2) = ((h1 - l1 + 1).max(0), (h2 - l2 + 1).max(0));
         return Ok(s1 == s2 && (s1 == 0 || l1 == l2));
+    }
+    // SUBSET A = SUBSET B exactly when A = B: no need to build either (they may be too large to)
+    if let (SetK::Subset(x), SetK::Subset(y)) = (&a.k, &b.k) {
+        return set_eq(x, y);
+    }
+    // Two sets of the same kind, as TLC 1.7.4 compares them, building neither:
+    //   SetOfTuplesValue.equals: `boolean isEmpty1 = this.isEmpty(); if (isEmpty1) return tvs.isEmpty();
+    //     if (tvs.isEmpty()) return isEmpty1; if (this.sets.length != tvs.sets.length) return false;` then
+    //     `if (!this.sets[i].equals(tvs.sets[i])) return false;` for each factor in turn;
+    //   SetOfRcdsValue.equals: the same, then `if (!this.names[i].equals(rcds.names[i]) ||
+    //     !this.values[i].equals(rcds.values[i])) return false;` for each field in turn;
+    //   SetOfFcnsValue.equals: `return (this.domain.equals(fcns.domain) && this.range.equals(fcns.range));`,
+    //     with no emptiness test, so [{} -> {1}] # [{} -> {2}] in TLC.
+    // (`isEmpty` is `elements().nextElement() == null`: each factor's first element in turn, `has_first`.)
+    match (&a.k, &b.k) {
+        (SetK::Cross(p), SetK::Cross(q)) => {
+            if !a.has_first()? {
+                return Ok(!b.has_first()?);
+            }
+            if !b.has_first()? || p.len() != q.len() {
+                return Ok(false);
+            }
+            for (x, y) in p.iter().zip(q.iter()) {
+                if !set_eq(x, y)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        (SetK::RecSet(n1, p), SetK::RecSet(n2, q)) => {
+            if !a.has_first()? {
+                return Ok(!b.has_first()?);
+            }
+            if !b.has_first()? || n1.len() != n2.len() {
+                return Ok(false);
+            }
+            for i in 0..n1.len() {
+                if n1[i] != n2[i] || !set_eq(&p[i], &q[i])? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        (SetK::FcnSet(d1, r1), SetK::FcnSet(d2, r2)) => return Ok(set_eq(d1, d2)? && set_eq(r1, r2)?),
+        _ => {}
     }
     let (ea, eb) = (a.enumerable(), b.enumerable());
     if !ea || !eb {
@@ -918,28 +1193,15 @@ pub fn set_eq(a: &Rc<SetV>, b: &Rc<SetV>) -> R<bool> {
                 return Ok(k1 == k2 && set_eq(b1, b2)?);
             }
         }
-        // sets of records over the same fields with equal component sets
-        if let (SetK::RecSet(n1, s1), SetK::RecSet(n2, s2)) = (&a.k, &b.k) {
-            if n1 == n2 {
-                let mut all = true;
-                for (x, y) in s1.iter().zip(s2.iter()) {
-                    if !set_eq(x, y)? {
-                        all = false;
-                        break;
-                    }
-                }
-                if all {
-                    return Ok(true);
-                }
-            }
-        }
         if ea != eb {
             // TLC enumerates both sides, so `{1} = Nat` fails
             return eval_err(format!("Attempted to check equality of the finite set {} with the non-enumerable set {}", fmt_set(if ea { a } else { b }), fmt_set(if ea { b } else { a })));
         }
         return eval_err("Attempted to check equality of two non-enumerable sets.".into());
     }
-    let (x, y) = (a.elems()?, b.elems()?);
+    // otherwise TLC builds the left side (`convertAndCache`), then the right (SetEnumValue.equals:
+    // `((Value)obj).toSetEnum()`)
+    let (x, y) = (converted_elems(a)?, converted_elems(b)?);
     if x.len() != y.len() {
         return Ok(false);
     }
@@ -1027,8 +1289,102 @@ pub fn sort_dedup(mut a: Vec<Value>) -> R<Vec<Value>> {
     }
     Ok(out)
 }
+/// The set of `elems` (whoever builds them bounds them as TLC does: see `SET_BOUND`).
 pub fn mk_set(elems: Vec<Value>) -> R<Value> {
     Ok(SetV::of(sort_dedup(elems)?))
+}
+
+/// TLC's bound on a set it builds (TLCGlobals.setBound). TLC 1.7.4 builds an enumerated set a `ValueVec` at a
+/// time, and `ValueVec.addElement` grows it through `ensureCapacity`, which throws once the vector is full at the
+/// bound: `if (elementData.length >= TLCGlobals.setBound) throw new WrongInvocationException("Attempted to
+/// construct a set with too many elements (>" + TLCGlobals.setBound + ").")`. So building a set fails at the
+/// element after the 1,000,000th that joins it, wherever TLC builds one that way, and nowhere else: a set
+/// comprehension (`{e : x \in S}` adds every value, duplicates too), a filter of an explicit set, `\cup`, `\cap`
+/// and `\` of an explicit set, UNION of explicit sets (each element once), and `toSetEnum` of a set of tuples,
+/// records or functions, a filter, a lazy union (each side's elements, duplicates too), intersection or
+/// difference, or UNION (every element of every set), which TLC calls to fingerprint, compare (`equals`,
+/// `compareTo`) or count (`size`) such a set, and on the domain of a set of functions and the base of SUBSET it
+/// enumerates (`converted_elems`). An interval and SUBSET S are built into an array of their size (`new
+/// Value[size()]`, `new ValueVec(this.size())`), which never grows, and an enumeration (`\E`, CHOOSE, a
+/// comprehension's domain) builds nothing.
+pub const SET_BOUND: usize = 1_000_000;
+const TOO_MANY: &str = "Attempted to construct a set with too many elements (>1000000).";
+/// TLC's error past `SET_BOUND`.
+#[cold]
+pub fn too_many<T>() -> R<T> {
+    eval_err(TOO_MANY.into())
+}
+/// Whether an error's message is that one.
+pub fn is_too_many(msg: &str) -> bool {
+    msg.contains(TOO_MANY)
+}
+/// The elements of `s` where TLC turns it into an enumerated set (`toSetEnum`) to fingerprint, compare or count
+/// it: a set of tuples, records or functions, a filter, or a lazy union, intersection, difference or UNION is
+/// built as TLC builds it, failing at the element after `SET_BOUND` (`SetV::build_count`). Any other set is taken
+/// as it is (an explicit set is built already; TLC builds an interval or SUBSET S into an array of its size).
+pub fn converted_elems(s: &SetV) -> R<&[Value]> {
+    if bounded(s) {
+        s.build_count(SET_BOUND)?;
+    }
+    s.elems()
+}
+/// Whether TLC builds the set a `ValueVec` at a time to convert it, so that `SET_BOUND` applies.
+fn bounded(s: &SetV) -> bool {
+    matches!(s.k, SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) | SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_))
+}
+
+thread_local! {
+    /// Set while values are hashed where TLC does not fingerprint them (`unconverted`).
+    static UNCONVERTED: Cell<bool> = const { Cell::new(false) };
+}
+/// `converted_elems` where TLC converts the set and keeps what it built (`convertAndCache`): to fingerprint it
+/// (`value_word`) or count it (`tlc_size`). A lazy union or UNION is then converted (`SetV::converted`).
+/// TLC's other conversions keep nothing (`toSetEnum()`: the domain of a set of functions, the base of SUBSET,
+/// a print), and neither do its comparisons here, where only the left side is kept (SetCupValue.equals:
+/// `this.convertAndCache(); return this.cupSet.equals(obj);`, which converts `obj` with `toSetEnum()`): a set
+/// taken as unconverted is counted with its duplicates, which fails where TLC may not, never the other way.
+fn convert_and_cache(s: &SetV) -> R<&[Value]> {
+    let e = converted_elems(s)?;
+    if matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !UNCONVERTED.with(|c| c.get()) {
+        s.converted.set(true);
+    }
+    Ok(e)
+}
+/// `f`, hashing values where TLC does not fingerprint them (a recursive function's memo, the index a simulation
+/// keeps of its states): a lazy union or UNION it hashes is not taken as converted.
+pub fn unconverted<T>(f: impl FnOnce() -> T) -> T {
+    let was = UNCONVERTED.with(|c| c.replace(true));
+    let r = f();
+    UNCONVERTED.with(|c| c.set(was));
+    r
+}
+/// The elements TLC's enumerator of `s` gives (`elements()`), duplicates too: a lazy union or UNION TLC has not
+/// converted gives each side's or set's elements in turn (SetCupValue.Enumerator, UnionValue.Enumerator: `this.enum1`
+/// then `this.enum2`, each set's `elements()` in turn), so a set two sides share comes twice; any other set its
+/// elements. UNION of such a set enumerates it so (UnionValue.Enumerator: `this.Enum = ((Enumerable)set).elements()`),
+/// and adds every element of each set it meets, again for a set it meets again.
+pub fn enumerated(s: &SetV) -> R<Vec<Value>> {
+    match &s.k {
+        SetK::Cup(a, b) if !s.converted.get() => {
+            if !(a.enumerable() && b.enumerable()) {
+                return s.not_enum();
+            }
+            let mut v = enumerated(a)?;
+            v.extend(enumerated(b)?);
+            Ok(v)
+        }
+        SetK::Union(ss) if !s.converted.get() => {
+            if !s.enumerable() {
+                return s.not_enum();
+            }
+            let mut v = Vec::new();
+            for x in ss {
+                v.extend(enumerated(x)?);
+            }
+            Ok(v)
+        }
+        _ => Ok(s.elems()?.to_vec()),
+    }
 }
 
 // ---- functions ----
@@ -1203,12 +1559,56 @@ impl Hasher {
         h
     }
 }
-/// The 64-bit word that stands for a value in a hash: a tagged scalar, or the (cached) hash of a composite.
-/// It depends only on the content of the value.
+// The words of composite values are sums (mod 2^64) of one term per element, so that the word of a
+// value changed in a few places is the old word with those terms replaced (`stepcache::delta_word`):
+// - a function (tuple, record or function, whichever its domain makes it: the word does not depend on
+//   which) is `fn_tag(n)` plus `entry_term(word of k, word of f[k])` for each k in its domain;
+// - a set is `set_tag(n)` plus `elem_term(word of e)` for each element e.
+#[inline]
+fn mix_word(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+#[inline]
+pub fn fn_tag(n: usize) -> u64 {
+    mix_word(0x0F17_C710_0000_0008 ^ ((n as u64) << 8))
+}
+#[inline]
+pub fn set_tag(n: usize) -> u64 {
+    mix_word(0x05E7_5E75_0000_0007 ^ ((n as u64) << 8))
+}
+/// The folded 128-bit product of `a` and `b` (as wyhash mixes two words): one multiplication.
+#[inline]
+fn mum(a: u64, b: u64) -> u64 {
+    let m = (a as u128).wrapping_mul(b as u128);
+    (m as u64) ^ ((m >> 64) as u64)
+}
+#[inline]
+pub fn entry_term(wk: u64, wv: u64) -> u64 {
+    mum(wk ^ 0xA076_1D64_78BD_642F, wv ^ 0xE703_7ED1_A0B4_28DB)
+}
+#[inline]
+pub fn elem_term(we: u64) -> u64 {
+    mum(we ^ 0x8EBC_6AF0_9C88_C6E3, 0x5899_65CC_7537_4CC3)
+}
+/// The words of an integer and a string (as `value_word` has them).
+#[inline]
+pub fn int_word(i: i64) -> u64 {
+    1 ^ ((i as u64) << 4)
+}
+#[inline]
+pub fn str_word(s: StrId) -> u64 {
+    str_hash(s).rotate_left(5) ^ 4
+}
+/// The 64-bit word that stands for a value in a hash: a tagged scalar, or the (cached) word of a
+/// composite (see `fn_tag`). It depends only on the content of the value.
 #[inline]
 pub fn value_word(v: &Value) -> R<u64> {
     Ok(match v {
-        Value::Int(i) => 1 ^ ((*i as u64) << 4),
+        Value::Int(i) => int_word(*i),
         Value::Bool(b) => {
             if *b {
                 3
@@ -1216,7 +1616,7 @@ pub fn value_word(v: &Value) -> R<u64> {
                 2
             }
         }
-        Value::Str(s) => str_hash(*s).rotate_left(5) ^ 4,
+        Value::Str(s) => str_word(*s),
         Value::Model(m) => str_hash(*m).rotate_left(11) ^ 9,
         Value::Tuple(t) => {
             let c = t.h.get();
@@ -1245,62 +1645,91 @@ pub fn value_word(v: &Value) -> R<u64> {
         _ => composite_word(v)?,
     })
 }
-/// The longest interval whose word `word_ahead` computes ahead of its turn. An interval's word streams
-/// its elements, so a longer one is hashed only when the search gets to it, as 0.4.1 hashes it.
+/// The longest interval whose word `word_ahead` computes: an interval's word streams its elements, so a
+/// longer one is hashed only in its turn, as 0.4.1 hashes it.
 const AHEAD_INTERVAL: i64 = 1 << 16;
-
-/// `value_word(v)` when computing it evaluates nothing, so that it can be computed ahead of its turn; None
-/// when it needs the elements of a lazy set not computed yet (enumerating them can run a filter's
-/// predicate, a TLCGet, a TLCSet or a command, fail, or take long), streams an interval of more than
-/// `AHEAD_INTERVAL` elements, or meets an operator or a lazy function (an error `value_word` reports in its
-/// turn). It caches the words it computes as `value_word` does.
+/// `value_word(v)` where computing it evaluates nothing, so that it can be computed ahead of its turn (a
+/// successor fingerprinted before the successors ahead of it are checked); None where it would enumerate
+/// a lazy set whose elements are not computed yet (which can run a filter's predicate, a TLCGet, a TLCSet
+/// or a command, fail, or take long), stream an interval of more than `AHEAD_INTERVAL` numbers, or meet an
+/// operator or a lazy function (an error `value_word` reports in its turn). The words it computes are
+/// `value_word`'s, cached as `value_word` caches them; a value it gives up on keeps no word.
 pub fn word_ahead(v: &Value) -> Option<u64> {
     match v {
-        Value::Tuple(_) | Value::Record(_) | Value::Fcn(_) | Value::Set(_) => {
-            let mut hh = Hasher::new();
-            matches!(hh.composite::<true>(v), Ok(true)).then_some(hh.h)
-        }
         Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::Model(_) => value_word(v).ok(),
+        Value::Tuple(t) => cached_or(&t.h, || {
+            let mut w = fn_tag(t.len());
+            for (i, x) in t.iter().enumerate() {
+                w = w.wrapping_add(entry_term(int_word(i as i64 + 1), word_ahead(x)?));
+            }
+            Some(w)
+        }),
+        Value::Record(r) => cached_or(&r.h, || {
+            let mut w = fn_tag(r.names.len());
+            for i in 0..r.names.len() {
+                w = w.wrapping_add(entry_term(str_word(r.names[i]), word_ahead(&r.vals[i])?));
+            }
+            Some(w)
+        }),
+        Value::Fcn(f) => cached_or(&f.h, || {
+            let mut w = fn_tag(f.dom.len());
+            for i in 0..f.dom.len() {
+                w = w.wrapping_add(entry_term(word_ahead(&f.dom[i])?, word_ahead(&f.vals[i])?));
+            }
+            Some(w)
+        }),
+        Value::Set(s) => cached_or(&s.h, || match &s.k {
+            SetK::Interval(lo, hi) if hi.saturating_sub(*lo) >= AHEAD_INTERVAL => None,
+            SetK::Interval(..) => value_word(v).ok(),
+            _ => {
+                let e = s.known_elems()?;
+                // (a lazy set's elements cached by an enumeration are not what TLC builds to fingerprint it:
+                // a union or UNION it has not converted is built with its duplicates, and any of these past
+                // `SET_BOUND` fails, which `value_word` reports in its turn)
+                if !matches!(s.k, SetK::Enum(_)) && (bounded(s) && e.len() > SET_BOUND || matches!(s.k, SetK::Cup(..) | SetK::Union(_)) && !s.converted.get() || walks_duplicates(s)) {
+                    return None;
+                }
+                let mut w = set_tag(e.len());
+                for x in e {
+                    w = w.wrapping_add(elem_term(word_ahead(x)?));
+                }
+                Some(w)
+            }
+        }),
         Value::Undef | Value::Closure(_) | Value::DefRef(_) | Value::LazyFcn(_) | Value::Thunk(_) => None,
     }
 }
-
+/// A composite's cached word, or the one `f` computes, then cached.
+#[inline]
+fn cached_or(h: &Cell<u64>, f: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    match h.get() {
+        0 => {
+            let w = f()?;
+            h.set(w);
+            Some(w)
+        }
+        c => Some(c),
+    }
+}
 #[inline(never)]
 fn composite_word(v: &Value) -> R<u64> {
     let mut hh = Hasher::new();
-    hh.composite::<false>(v)?;
+    hh.composite(v)?;
     Ok(hh.h)
 }
 impl Hasher {
-    /// Adds the word of a part of a composite value; with `AHEAD`, `word_ahead`'s (false when it has none).
-    #[inline]
-    fn part<const AHEAD: bool>(&mut self, v: &Value) -> R<bool> {
-        if AHEAD {
-            match word_ahead(v) {
-                Some(w) => self.add(w),
-                None => return Ok(false),
-            }
-        } else {
-            self.add(value_word(v)?);
-        }
-        Ok(true)
-    }
     /// Hashes a composite value once (the result is cached in the value) and leaves its word in `self.h`.
-    /// With `AHEAD`, false where `word_ahead` has no word, and then nothing is cached for this value.
-    fn composite<const AHEAD: bool>(&mut self, v: &Value) -> R<bool> {
+    fn composite(&mut self, v: &Value) -> R<()> {
         self.h = 0;
         match v {
             Value::Tuple(t) => {
                 let mut c = t.h.get();
                 if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(5 ^ ((t.len() as u64) << 4));
-                    for x in t.iter() {
-                        if !h.part::<AHEAD>(x)? {
-                            return Ok(false);
-                        }
+                    let mut w = fn_tag(t.len());
+                    for (i, x) in t.iter().enumerate() {
+                        w = w.wrapping_add(entry_term(int_word(i as i64 + 1), value_word(x)?));
                     }
-                    c = h.finish();
+                    c = w;
                     t.h.set(c);
                 }
                 self.h = c;
@@ -1308,15 +1737,11 @@ impl Hasher {
             Value::Record(r) => {
                 let mut c = r.h.get();
                 if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(6 ^ ((r.names.len() as u64) << 4));
+                    let mut w = fn_tag(r.names.len());
                     for i in 0..r.names.len() {
-                        h.add(str_hash(r.names[i]));
-                        if !h.part::<AHEAD>(&r.vals[i])? {
-                            return Ok(false);
-                        }
+                        w = w.wrapping_add(entry_term(str_word(r.names[i]), value_word(&r.vals[i])?));
                     }
-                    c = h.finish();
+                    c = w;
                     r.h.set(c);
                 }
                 self.h = c;
@@ -1324,34 +1749,24 @@ impl Hasher {
             Value::Set(s) => {
                 let mut c = s.h.get();
                 if c == 0 {
-                    let mut h = Hasher::new();
+                    let mut w;
                     if let SetK::Interval(lo, hi) = &s.k {
-                        if AHEAD && hi.saturating_sub(*lo) >= AHEAD_INTERVAL {
-                            return Ok(false);
-                        }
-                        // same stream as the enumerated set, without materializing it
+                        // the same as the enumerated set, without materializing it
                         let n = (hi - lo + 1).max(0);
-                        h.add(7 ^ ((n as u64) << 4));
+                        w = set_tag(n as usize);
                         for i in *lo..=*hi {
-                            h.add(1 ^ ((i as u64) << 4));
+                            w = w.wrapping_add(elem_term(int_word(i)));
                         }
                     } else {
-                        let e = if AHEAD {
-                            match s.known_elems() {
-                                Some(e) => e,
-                                None => return Ok(false),
-                            }
-                        } else {
-                            s.elems()?
-                        };
-                        h.add(7 ^ ((e.len() as u64) << 4));
+                        // (SetCupValue.fingerPrint and the like: `this.convertAndCache(); return
+                        // this.cupSet.fingerPrint(fp);`)
+                        let e = convert_and_cache(s)?;
+                        w = set_tag(e.len());
                         for x in e {
-                            if !h.part::<AHEAD>(x)? {
-                                return Ok(false);
-                            }
+                            w = w.wrapping_add(elem_term(value_word(x)?));
                         }
                     }
-                    c = h.finish();
+                    c = w;
                     s.h.set(c);
                 }
                 self.h = c;
@@ -1359,22 +1774,18 @@ impl Hasher {
             Value::Fcn(f) => {
                 let mut c = f.h.get();
                 if c == 0 {
-                    let mut h = Hasher::new();
-                    h.add(8 ^ ((f.dom.len() as u64) << 4));
+                    let mut w = fn_tag(f.dom.len());
                     for i in 0..f.dom.len() {
-                        if !h.part::<AHEAD>(&f.dom[i])? || !h.part::<AHEAD>(&f.vals[i])? {
-                            return Ok(false);
-                        }
+                        w = w.wrapping_add(entry_term(value_word(&f.dom[i])?, value_word(&f.vals[i])?));
                     }
-                    c = h.finish();
+                    c = w;
                     f.h.set(c);
                 }
                 self.h = c;
             }
-            _ if AHEAD => return Ok(false),
             _ => return eval_err("Attempted to fingerprint a non-value (operator or lazy function).".into()),
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -1394,24 +1805,31 @@ fn fmt_str(s: &str, o: &mut String) {
     }
     o.push('"');
 }
+/// TLC's test for a field name (FcnRcdValue.isName): letters, digits and `_` with at least one letter, and
+/// not the start of a fairness operator. A function whose keys are all such strings prints as a record.
 fn is_ident(s: &str) -> bool {
-    s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && s.bytes().any(|c| c.is_ascii_alphabetic())
+    s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_alphabetic())
+        && !(s.chars().count() > 3 && (s.starts_with("WF_") || s.starts_with("SF_")))
 }
 
-thread_local! {
-    static FMT_ERR: std::cell::RefCell<Option<Box<Fail>>> = const { std::cell::RefCell::new(None) };
+/// What a print does where TLC's print fails (TLC's `swallow`): a set it cannot count or enumerate, or an error
+/// in evaluating a part of one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pr {
+    /// ToString, Print and PrintT: the print fails with the first error and evaluates nothing after it.
+    Strict,
+    /// A behaviour, -json, an ALIAS, a dot graph or a message: the set prints as it is written, as TLC swallows
+    /// the error there, and a set filter that failed is not evaluated again.
+    Shown,
 }
-/// Like `fmt`, but reports an error raised while enumerating a lazy set that has to be printed
-/// (the TypeScript `fmt` throws in that case).
+/// The value as ToString, Print and PrintT print it, or the first error where TLC's print fails there.
 pub fn fmt_checked(v: &Value) -> R<String> {
-    FMT_ERR.with(|c| *c.borrow_mut() = None);
-    let s = fmt(v);
-    match FMT_ERR.with(|c| c.borrow_mut().take()) {
-        Some(e) => Err(e),
-        None => Ok(s),
-    }
+    let mut o = String::new();
+    w_value(v, &mut o, Pr::Strict)?;
+    Ok(o)
 }
-
+/// The value as a behaviour or a message prints it.
 pub fn fmt(v: &Value) -> String {
     let mut o = String::new();
     fmt_into(v, &mut o);
@@ -1419,36 +1837,288 @@ pub fn fmt(v: &Value) -> String {
 }
 pub fn fmt_set(s: &SetV) -> String {
     let mut o = String::new();
-    fmt_set_into(s, &mut o);
+    let _ = w_set(s, &mut o, Pr::Shown); // (a print that is shown fails nowhere)
     o
 }
-fn join(items: &[Value], sep: &str, o: &mut String) {
+pub fn fmt_into(v: &Value, o: &mut String) {
+    let _ = w_value(v, o, Pr::Shown); // (a print that is shown fails nowhere)
+}
+fn w_join(items: &[Value], sep: &str, o: &mut String, p: Pr) -> R<()> {
     for (i, x) in items.iter().enumerate() {
         if i > 0 {
             o.push_str(sep);
         }
-        fmt_into(x, o);
+        w_value(x, o, p)?;
+    }
+    Ok(())
+}
+fn w_elems(e: &[Value], o: &mut String, p: Pr) -> R<()> {
+    o.push('{');
+    w_join(e, ", ", o, p)?;
+    o.push('}');
+    Ok(())
+}
+/// What a print does with an error: a strict one fails with it, a shown one goes on (with the set as written).
+fn met(e: Box<Fail>, p: Pr) -> R<()> {
+    match p {
+        Pr::Strict => Err(e),
+        Pr::Shown => Ok(()),
     }
 }
-fn fmt_set_into(s: &SetV, o: &mut String) {
+/// TLC prints SUBSET S as its elements when S has fewer than 7, and a set of functions, records or tuples of
+/// fewer than 2000 elements as its elements (SubsetValue, SetOfFcnsValue, SetOfRcdsValue and
+/// SetOfTuplesValue.toString); a larger one as it is written.
+const PRINT_SUBSET_BASE: i64 = 7;
+const PRINT_ENUM_BOUND: i64 = 2000;
+/// TLC counts in an int.
+const TLC_INT_MAX: i64 = i32::MAX as i64;
+/// The largest domain of the functions a print writes out. TLC builds the domain to print a set of functions
+/// as its elements, and runs out of memory there on SUBSET (1..25) (33,554,432 sets) with 2 GB; past this
+/// bound the set prints as written, and ToString, Print and PrintT fail.
+const PRINT_DOMAIN_BOUND: i64 = 1_000_000;
+/// How many elements TLC counts in `s` (its Value.size(), which a print, Cardinality and SUBSET's enumerator
+/// ask): from its parts' counts, in the order they are written, never by enumerating SUBSET, a product or a set
+/// of functions (a union, intersection, difference, UNION or filter is enumerated, as TLC's is, so a filter
+/// among the parts is evaluated where TLC evaluates it). An error where TLC's fails: a part it cannot count,
+/// worded as TLC's, or a count past an int (TLC's overflow).
+pub fn tlc_size(s: &SetV) -> R<i64> {
     match &s.k {
-        SetK::Enum(e) => {
-            o.push('{');
-            join(e, ", ", o);
-            o.push('}');
+        SetK::Enum(e) => Ok(e.len() as i64),
+        // TLC's IntervalValue.size(): an interval whose count is past an int fails, whatever asks.
+        SetK::Interval(lo, hi) if hi < lo => Ok(0),
+        SetK::Interval(lo, hi) => match (*hi as i128) - (*lo as i128) + 1 {
+            n if n > TLC_INT_MAX as i128 => Err(eval_fail(format!(
+                "Size of interval value exceeds the maximum representable size (32bits): {lo}..{hi}."
+            ))),
+            n => Ok(n as i64),
+        },
+        SetK::Subset(b) => match tlc_size(b)? {
+            n if n >= 31 => Err(overflow(s)),
+            n => Ok(1 << n),
+        },
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            let mut n: i64 = 1;
+            for x in ss {
+                n *= tlc_size(x)?;
+                if n > TLC_INT_MAX {
+                    return Err(overflow(s));
+                }
+            }
+            Ok(n)
+        }
+        SetK::FcnSet(d, r) => {
+            let (d, r) = (tlc_size(d)?, tlc_size(r)?);
+            fcn_count(d, r).ok_or_else(|| overflow(s))
+        }
+        // (the size() of SetPredValue, SetCupValue, SetCapValue, SetDiffValue and UnionValue builds the set:
+        // `this.convertAndCache(); return this.cupSet.size();`)
+        SetK::Filter(_) | SetK::Cup(..) | SetK::Cap(..) | SetK::Diff(..) | SetK::Union(_) if s.enumerable() => Ok(convert_and_cache(s)?.len() as i64),
+        _ if s.enumerable() => s.size(),
+        _ => Err(not_enumerable(s)),
+    }
+}
+/// The number of functions from a domain of `d` elements into a range of `r`, if TLC can count it in an int.
+fn fcn_count(d: i64, r: i64) -> Option<i64> {
+    match (d, r) {
+        (0, _) => Some(1),
+        (_, 0) | (_, 1) => Some(r),
+        _ => r.checked_pow(u32::try_from(d).ok()?).filter(|n| *n <= TLC_INT_MAX),
+    }
+}
+/// What TLC compares with its bound before printing `s` as its elements (for SUBSET S, the count of S): None
+/// where the count of a product or a set of functions passes an int, which TLC prints as written (its toString
+/// stops multiplying there, so the factors after it are not counted).
+fn print_count(s: &SetV) -> R<Option<i64>> {
+    match &s.k {
+        SetK::Subset(b) => tlc_size(b).map(Some),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            let mut n: i64 = 1;
+            for x in ss {
+                n *= tlc_size(x)?;
+                if n > TLC_INT_MAX {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(n))
+        }
+        SetK::FcnSet(d, r) => {
+            let (d, r) = (tlc_size(d)?, tlc_size(r)?);
+            Ok(fcn_count(d, r))
+        }
+        _ => tlc_size(s).map(Some),
+    }
+}
+/// The count of the first domain past PRINT_DOMAIN_BOUND among the sets of functions that printing `s` as its
+/// elements builds, in the order its enumeration builds them (TLC's, `SetV::compute`): SUBSET of an empty set
+/// builds nothing of it, a product stops at its first empty factor, and a set of functions builds its domain,
+/// then its range only if the domain has an element.
+fn wide_domain(s: &SetV) -> R<Option<i64>> {
+    match &s.k {
+        SetK::Subset(b) if tlc_size(b)? == 0 => Ok(None),
+        SetK::Subset(b) => wide_domain(b),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => {
+            for x in ss {
+                if let Some(n) = wide_domain(x)? {
+                    return Ok(Some(n));
+                }
+                if tlc_size(x)? == 0 {
+                    return Ok(None);
+                }
+            }
+            Ok(None)
+        }
+        SetK::FcnSet(d, r) => {
+            let n = tlc_size(d)?;
+            if n > PRINT_DOMAIN_BOUND {
+                return Ok(Some(n));
+            }
+            if let Some(w) = wide_domain(d)? {
+                return Ok(Some(w));
+            }
+            match n {
+                0 => Ok(None),
+                _ => wide_domain(r),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+/// The set as it is written, for a message about it.
+fn written(s: &SetV) -> String {
+    let mut o = String::new();
+    let _ = w_written(s, &mut o, Pr::Shown); // (a print that is shown fails nowhere)
+    o
+}
+fn eval_fail(msg: String) -> Box<Fail> {
+    Box::new(Fail::Tla(TlaError { msg, loc: None, module: None, kind: "eval" }))
+}
+/// TLC's error where it counts a set past an int.
+fn overflow(s: &SetV) -> Box<Fail> {
+    eval_fail(format!("Overflow when computing the number of elements in:\n{}", written(s)))
+}
+/// TLC's error where printing a set has to enumerate a part it cannot.
+fn not_enumerable(s: &SetV) -> Box<Fail> {
+    let msg = match &s.k {
+        SetK::Filter(f) => format!("Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable", fmt_set(&f.s)),
+        SetK::Cup(a, b) => format!("Attempted to enumerate S \\cup T when S:\n{}\nand T:\n{}\nare not both enumerable", fmt_set(a), fmt_set(b)),
+        SetK::Cap(a, b) => format!("Attempted to enumerate S \\cap T when neither S:\n{}\nnor T:\n{}", fmt_set(a), fmt_set(b)),
+        SetK::Diff(a, _) => format!("Attempted to enumerate S \\ T when S:\n{}\nis not enumerable.", fmt_set(a)),
+        SetK::Union(ss) => match ss.iter().find(|x| !x.enumerable()) {
+            Some(x) => return not_enumerable(x),
+            None => format!("Attempted to enumerate {}", s.desc()),
+        },
+        SetK::KSubset(_, b) if b.enumerable() => "Attempted to construct a set with too many elements (>1000000).".to_string(),
+        SetK::KSubset(_, b) => return not_enumerable(b),
+        _ => format!("Attempted to compute the number of elements in the overridden value {}.", fmt_set(s)),
+    };
+    eval_fail(msg)
+}
+/// Whether a set filter in `s` failed when it was enumerated or tested (`FilterSet::failed`), so that printing
+/// `s` as TLC does, from its count and its elements, would evaluate that filter again. A behaviour or a message
+/// prints such a set as it is written, and evaluates nothing of it twice.
+fn holds_failed(s: &SetV) -> bool {
+    match &s.k {
+        // (counted from their parts' counts whatever is known of their elements)
+        SetK::Subset(b) | SetK::Seq(b) | SetK::KSubset(_, b) => holds_failed(b),
+        SetK::FcnSet(d, r) => holds_failed(d) || holds_failed(r),
+        SetK::RecSet(_, ss) | SetK::Cross(ss) => ss.iter().any(|x| holds_failed(x)),
+        // (counted and printed from their elements once these are known)
+        _ if s.known_elems().is_some() => false,
+        SetK::Cup(a, b) | SetK::Cap(a, b) | SetK::Diff(a, b) => holds_failed(a) || holds_failed(b),
+        SetK::Union(ss) => ss.iter().any(|x| holds_failed(x)),
+        SetK::Filter(f) => f.failed.get() || holds_failed(&f.s),
+        SetK::Enum(_) | SetK::Interval(..) | SetK::Inf(_) | SetK::Any => false,
+    }
+}
+fn w_set(s: &SetV, o: &mut String, p: Pr) -> R<()> {
+    if p == Pr::Shown && holds_failed(s) {
+        return w_written(s, o, p);
+    }
+    match &s.k {
+        SetK::Enum(e) => w_elems(e, o, p),
+        // (TLC prints an empty interval as the empty set)
+        SetK::Interval(lo, hi) if hi < lo => {
+            o.push_str("{}");
+            Ok(())
         }
         SetK::Interval(lo, hi) => {
             o.push_str(&format!("{}..{}", lo, hi));
+            Ok(())
         }
+        SetK::Subset(_) | SetK::FcnSet(..) | SetK::RecSet(..) | SetK::Cross(_) => {
+            let bound = if matches!(s.k, SetK::Subset(_)) { PRINT_SUBSET_BASE } else { PRINT_ENUM_BOUND };
+            match print_count(s) {
+                Ok(Some(n)) if n < bound => return w_counted(s, n, o, p),
+                Ok(_) => {}
+                Err(e) => met(e, p)?,
+            }
+            w_written(s, o, p)
+        }
+        // kept lazy only where it cannot be enumerated (FiniteSetsExt's kSubset, as TLC 1.7.4 runs the module's
+        // definition, a filter of SUBSET S, which TLC cannot enumerate there either)
+        SetK::KSubset(k, _) if *k != 0 => {
+            met(not_enumerable(s), p)?;
+            w_written(s, o, p)
+        }
+        _ => w_written(s, o, p),
+    }
+}
+/// A set TLC prints as its elements, of which its count is `n` (for SUBSET S, the count of S). What needs no
+/// enumeration is printed without one: an empty set, SUBSET of one, the functions on an empty domain.
+fn w_counted(s: &SetV, n: i64, o: &mut String, p: Pr) -> R<()> {
+    // (TLC prints such a set from `this.toSetEnum()`, whose enumerator of [D -> R] first builds the domain,
+    // `domain.toSetEnum()`, whatever the range: a domain it builds a ValueVec at a time fails past `SET_BOUND` there,
+    // even with no functions. One it builds into an array of its size, SUBSET S or an interval, has no bound, and
+    // printing [SUBSET (1..25) -> {}] runs TLC out of memory where this build prints {} without building it.)
+    if let SetK::FcnSet(d, _) = &s.k {
+        if let Err(e) = if bounded(d) { converted_elems(d).map(|_| ()) } else { Ok(()) } {
+            met(e, p)?;
+            return w_written(s, o, p);
+        }
+    }
+    match &s.k {
+        SetK::Subset(_) if n == 0 => {
+            o.push_str("{{}}");
+            return Ok(());
+        }
+        _ if n == 0 => {
+            o.push_str("{}");
+            return Ok(());
+        }
+        SetK::FcnSet(d, _) if tlc_size(d)? == 0 => {
+            o.push('{');
+            w_value(&empty_tuple(), o, p)?;
+            o.push('}');
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some(d) = wide_domain(s)? {
+        let e = eval_fail(format!("Attempted to print {} as its elements, which have a domain of {} elements; this is too large.", written(s), d));
+        met(e, p)?;
+        return w_written(s, o, p);
+    }
+    match s.elems() {
+        Ok(e) => w_elems(e, o, p),
+        Err(e) => {
+            met(e, p)?;
+            w_written(s, o, p)
+        }
+    }
+}
+/// A set as it is written: what TLC prints for a lazy set it does not enumerate.
+fn w_written(s: &SetV, o: &mut String, p: Pr) -> R<()> {
+    match &s.k {
+        SetK::Enum(_) | SetK::Interval(..) => return w_set(s, o, p),
         SetK::Subset(b) => {
             o.push_str("SUBSET ");
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
         }
         SetK::FcnSet(d, r) => {
             o.push('[');
-            fmt_set_into(d, o);
+            w_set(d, o, p)?;
             o.push_str(" -> ");
-            fmt_set_into(r, o);
+            w_set(r, o, p)?;
             o.push(']');
         }
         SetK::RecSet(names, sets) => {
@@ -1459,7 +2129,7 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
                 }
                 o.push_str(&str_of(names[i]));
                 o.push_str(": ");
-                fmt_set_into(&sets[i], o);
+                w_set(&sets[i], o, p)?;
             }
             o.push(']');
         }
@@ -1469,13 +2139,13 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
                 if i > 0 {
                     o.push_str(" \\X ");
                 }
-                fmt_set_into(x, o);
+                w_set(x, o, p)?;
             }
             o.push(')');
         }
         SetK::Seq(b) => {
             o.push_str("Seq(");
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
             o.push(')');
         }
         SetK::Inf(k) => o.push_str(match k {
@@ -1488,31 +2158,29 @@ fn fmt_set_into(s: &SetV, o: &mut String) {
         SetK::KSubset(0, _) => o.push_str("{{}}"),
         SetK::KSubset(k, b) => {
             o.push_str(&format!("kSubset({}, ", k));
-            fmt_set_into(b, o);
+            w_set(b, o, p)?;
             o.push(')');
         }
         _ => {
-            if s.is_derived() && s.enumerable() {
-                match s.elems() {
-                    Ok(e) => {
-                        o.push('{');
-                        join(e, ", ", o);
-                        o.push('}');
-                        return;
+            // a union, intersection, difference, UNION or filter: its elements, as TLC prints it (`Value val =
+            // this.toSetEnum(); return val.toString(...)`, built as TLC builds it), or where TLC cannot enumerate or
+            // build it, a failure (shown, one holding a filter that failed is not evaluated again)
+            if !(p == Pr::Shown && holds_failed(s)) {
+                if s.enumerable() {
+                    match converted_elems(s) {
+                        Ok(e) => return w_elems(e, o, p),
+                        Err(e) => met(e, p)?,
                     }
-                    Err(e) => FMT_ERR.with(|c| {
-                        let mut c = c.borrow_mut();
-                        if c.is_none() {
-                            *c = Some(e);
-                        }
-                    }),
+                } else {
+                    met(not_enumerable(s), p)?;
                 }
             }
             o.push_str(&s.desc());
         }
     }
+    Ok(())
 }
-pub fn fmt_into(v: &Value, o: &mut String) {
+fn w_value(v: &Value, o: &mut String, p: Pr) -> R<()> {
     match v {
         Value::Undef => o.push_str("<undefined>"),
         Value::Int(i) => o.push_str(&i.to_string()),
@@ -1521,25 +2189,27 @@ pub fn fmt_into(v: &Value, o: &mut String) {
         Value::Model(m) => o.push_str(&str_of(*m)),
         Value::Tuple(t) => {
             o.push_str("<<");
-            join(t, ", ", o);
+            w_join(t, ", ", o, p)?;
             o.push_str(">>");
         }
         Value::Record(r) => {
-            o.push('[');
-            for i in 0..r.names.len() {
+            // [a |-> 1] only when every key is a name; otherwise ("72" :> 1 @@ ...), as TLC prints it
+            let names: Vec<_> = r.names.iter().map(|n| str_of(*n)).collect();
+            let rec = names.iter().all(|n| is_ident(n));
+            o.push(if rec { '[' } else { '(' });
+            for (i, n) in names.iter().enumerate() {
                 if i > 0 {
-                    o.push_str(", ");
+                    o.push_str(if rec { ", " } else { " @@ " });
                 }
-                let n = str_of(r.names[i]);
-                if is_ident(&n) {
-                    o.push_str(&n);
+                if rec {
+                    o.push_str(n);
                 } else {
-                    fmt_str(&n, o);
+                    fmt_str(n, o);
                 }
-                o.push_str(" |-> ");
-                fmt_into(&r.vals[i], o);
+                o.push_str(if rec { " |-> " } else { " :> " });
+                w_value(&r.vals[i], o, p)?;
             }
-            o.push(']');
+            o.push(if rec { ']' } else { ')' });
         }
         Value::Fcn(f) => {
             o.push('(');
@@ -1547,16 +2217,17 @@ pub fn fmt_into(v: &Value, o: &mut String) {
                 if i > 0 {
                     o.push_str(" @@ ");
                 }
-                fmt_into(&f.dom[i], o);
+                w_value(&f.dom[i], o, p)?;
                 o.push_str(" :> ");
-                fmt_into(&f.vals[i], o);
+                w_value(&f.vals[i], o, p)?;
             }
             o.push(')');
         }
-        Value::Set(s) => fmt_set_into(s, o),
+        Value::Set(s) => w_set(s, o, p)?,
         Value::Closure(c) => o.push_str(&format!("<operator {}>", c.name)),
         Value::DefRef(d) => o.push_str(&format!("<operator {}>", d.def.name)),
         Value::LazyFcn(_) => o.push_str("<lazy function>"),
         Value::Thunk(_) => o.push_str("<operator>"),
     }
+    Ok(())
 }

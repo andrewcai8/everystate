@@ -63,12 +63,14 @@ fn mk_junc(and: bool, items: Vec<L>) -> L {
     Rc::new(if and { LE::And(out, l) } else { LE::Or(out, l) })
 }
 
+#[derive(Clone)]
 enum AtomKind {
     Expr(N),
     /// <<A>>_v built from WF_v(A) / SF_v(A)
     Angle(N, N),
     EnabledAngle(N, N),
 }
+#[derive(Clone)]
 struct Atom {
     kind: AtomKind,
     ctx: C,
@@ -115,14 +117,28 @@ pub struct Liveness<'a, 'b> {
     e_to: Vec<u32>,
     e_act: Vec<i32>,
     e_state: Option<Vec<Option<StateRef>>>,
-    state_cache: HashMap<usize, Vec<u8>>,
-    edge_cache: HashMap<usize, Vec<u8>>,
-    /// the states read, by id modulo its length (see `state`)
-    states: Vec<Option<(usize, StateRef)>>,
-    /// every state, decoded once, when they fit (see `preload`)
-    all: Vec<StateRef>,
+    /// values of the state-level and the action-level atoms, by atom id, then by state or edge number:
+    /// 0 = not evaluated, 1 = false, 2 = true; an atom never evaluated has an empty table
+    state_cache: Vec<Vec<u8>>,
+    edge_cache: Vec<Vec<u8>>,
+    /// the states read (see `state`)
+    states: States,
     groups: Option<Vec<Group>>,
     pub tautology: bool,
+}
+
+/// The states a check reads, decoded (the search holds most of them serialized, see `Checker::state_at`):
+/// every state of the graph, each decoded once and sharing what its parent's encoding shares (`all`),
+/// while they fit in the queue's memory budget; past it, the states read last, by id modulo the table's
+/// length (`table`), sized by that budget. Kept from one check of a growing graph to the next.
+#[derive(Default)]
+struct States {
+    all: Vec<StateRef>,
+    /// the bytes `all` decoded, about
+    used: usize,
+    /// `all` was given up (the states do not fit, or some were dropped)
+    off: bool,
+    table: Vec<Option<(usize, StateRef)>>,
 }
 
 impl<'a, 'b> Liveness<'a, 'b> {
@@ -138,13 +154,101 @@ impl<'a, 'b> Liveness<'a, 'b> {
             e_to: vec![],
             e_act: vec![],
             e_state: None,
-            state_cache: HashMap::new(),
-            edge_cache: HashMap::new(),
-            states: vec![],
-            all: vec![],
+            state_cache: vec![],
+            edge_cache: vec![],
+            states: States::default(),
             groups: None,
             tautology: false,
         }
+    }
+
+    /// State `i` of the graph (see `States`).
+    fn state(&mut self, i: usize) -> StateRef {
+        if let Some(s) = self.states.all.get(i) {
+            return s.clone();
+        }
+        let c = self.checker;
+        if self.states.table.is_empty() {
+            self.states.table = vec![None; state_table_len(c)];
+        }
+        let k = i & (self.states.table.len() - 1);
+        match &self.states.table[k] {
+            Some((j, s)) if *j == i => s.clone(),
+            _ => {
+                let s = c.state_at(i);
+                self.states.table[k] = Some((i, s.clone()));
+                s
+            }
+        }
+    }
+
+    /// Decodes the states up to `limit` that `States::all` does not hold yet, in id order, each sharing
+    /// with its parent (decoded before it) the variables encoded as the parent's: the variables a step
+    /// left untouched, which the search's own states share too. A state the search holds as a value is
+    /// taken as it is. Past the queue's memory budget `all` is given up, and states are decoded as they
+    /// are read. Decoding evaluates nothing.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn extend_states(&mut self, limit: usize) {
+        let c = self.checker;
+        let st = &mut self.states;
+        if st.off {
+            return;
+        }
+        if c.base > 0 {
+            st.off = true;
+            st.all = vec![];
+            return;
+        }
+        let nvars = c.model.vars.len();
+        let budget = c.queue.budget();
+        if limit.saturating_mul(48 + 16 * nvars) > budget {
+            // (they cannot fit: give up before allocating for them)
+            st.off = true;
+            st.all = vec![];
+            return;
+        }
+        st.all.reserve(limit.saturating_sub(st.all.len()));
+        let mut parent_bytes: Option<(usize, Vec<u8>)> = None;
+        for i in st.all.len()..limit {
+            let s = if !c.held_serialized(i) {
+                c.state_at(i)
+            } else {
+                let Some(b) = c.bytes_of_state(i) else {
+                    st.off = true;
+                    st.all = vec![];
+                    return;
+                };
+                match c.parent[i] {
+                    NO_PARENT => {
+                        let s = c.queue.decode(&b, nvars);
+                        st.used = st.used.saturating_add(s.with(|vals| vals.iter().map(crate::stepcache::vsize).sum::<usize>()));
+                        s
+                    }
+                    p => {
+                        let p = p as usize;
+                        if parent_bytes.as_ref().is_none_or(|(q, _)| *q != p) {
+                            let Some(pb) = c.bytes_of_state(p) else {
+                                st.off = true;
+                                st.all = vec![];
+                                return;
+                            };
+                            parent_bytes = Some((p, pb));
+                        }
+                        let (s, decoded) = c.queue.decode_sharing(&b, &parent_bytes.as_ref().unwrap().1, &st.all[p], nvars);
+                        st.used = st.used.saturating_add(decoded);
+                        s
+                    }
+                }
+            };
+            st.used = st.used.saturating_add(48 + 16 * nvars);
+            if st.used > budget {
+                st.off = true;
+                st.all = vec![];
+                return;
+            }
+            st.all.push(s);
+        }
+        st.table = vec![];
     }
 
     fn mk_always(&self, a: L) -> L {
@@ -321,8 +425,35 @@ impl<'a, 'b> Liveness<'a, 'b> {
             return x.clone();
         }
         match &**x {
-            LE::And(xs, _) => mk_junc(true, xs.iter().map(|y| self.simp(y)).collect()),
-            LE::Or(xs, _) => mk_junc(false, xs.iter().map(|y| self.simp(y)).collect()),
+            // As TLC does: []<>p \/ []<>q is []<>(p \/ q), and <>[]p /\ <>[]q is <>[](p /\ q). Without this a
+            // conjunction of n fairness conditions written as disjunctions has 2^n disjuncts in its normal form.
+            LE::And(xs, _) | LE::Or(xs, _) => {
+                let and = matches!(&**x, LE::And(..));
+                let (mut rest, mut bodies) = (vec![], vec![]);
+                for y in xs {
+                    let y = self.simp(y);
+                    let body = match &*y {
+                        LE::Eventually(a) if and => match &**a {
+                            LE::Always(b) if lvl(b) <= 2 => Some(b.clone()),
+                            _ => None,
+                        },
+                        LE::Always(a) if !and => match &**a {
+                            LE::Eventually(b) if lvl(b) <= 2 => Some(b.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match body {
+                        Some(b) => bodies.push(b),
+                        None => rest.push(y),
+                    }
+                }
+                if !bodies.is_empty() {
+                    let b = mk_junc(and, bodies);
+                    rest.push(if and { self.mk_eventually(self.mk_always(b)) } else { self.mk_always(self.mk_eventually(b)) });
+                }
+                mk_junc(and, rest)
+            }
             LE::Always(a0) => {
                 let a = self.simp(a0);
                 match &*a {
@@ -401,23 +532,28 @@ impl<'a, 'b> Liveness<'a, 'b> {
     }
 
     // ---- graph ----
-    fn build_graph(&mut self) {
+    /// The graph of the states `0..limit`: their recorded successors and a stuttering step each. With
+    /// `limit` below the number of states it is the partial graph of a periodic check: the states the
+    /// search has expanded. An edge to a state outside is kept in the arrays, so that edge numbers stay
+    /// the same from one check to the next and the graph is only ever extended (`graph_from` on), and
+    /// is skipped when the graph is walked (`check_group`), as TLC skips a node that is not "done"
+    /// (LiveWorker.checkSccs).
+    fn build_graph(&mut self, limit: usize) {
         let c = self.checker;
-        let s_count = c.count();
+        let s_count = limit;
+        let from = self.s.min(s_count);
         self.s = s_count;
-        self.states = vec![None; state_table_len(c)];
-        #[cfg(not(target_arch = "wasm32"))]
-        self.preload();
-        let mut e_count = s_count;
-        for i in 0..s_count {
+        let mut e_count = s_count - from;
+        for i in from..s_count {
             e_count += c.succ[i].len();
         }
         let with_states = c.succ_state.is_some();
-        let mut e_state: Vec<Option<StateRef>> = vec![];
-        self.e_start = Vec::with_capacity(s_count + 1);
-        self.e_to = Vec::with_capacity(e_count);
-        self.e_act = Vec::with_capacity(e_count);
-        for i in 0..s_count {
+        let mut e_state: Vec<Option<StateRef>> = self.e_state.take().unwrap_or_default();
+        self.e_start.truncate(from);
+        self.e_start.reserve(s_count + 1 - from);
+        self.e_to.reserve(e_count);
+        self.e_act.reserve(e_count);
+        for i in from..s_count {
             self.e_start.push(self.e_to.len() as u32);
             let (su, sa) = (&c.succ[i], &c.succ_act[i]);
             let mut seen: Vec<u32> = Vec::with_capacity(su.len());
@@ -446,8 +582,18 @@ impl<'a, 'b> Liveness<'a, 'b> {
         if with_states {
             self.e_state = Some(e_state);
         }
-        #[cfg(feature = "memstats")]
-        eprintln!("mem build-graph states={} edges={} live={:.1}MB peak={:.1}MB", s_count, self.e_to.len(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.extend_states(s_count);
+        // what earlier checks evaluated stays valid: a state or an edge keeps its number
+        let e_count = self.e_to.len();
+        self.state_cache.resize(self.atoms.len(), vec![]);
+        self.edge_cache.resize(self.atoms.len(), vec![]);
+        for v in self.state_cache.iter_mut().filter(|v| !v.is_empty()) {
+            v.resize(s_count, 0);
+        }
+        for v in self.edge_cache.iter_mut().filter(|v| !v.is_empty()) {
+            v.resize(e_count, 0);
+        }
     }
 
     fn eval_atom(&self, id: usize, s: &StateRef, t: Option<&StateRef>) -> R<bool> {
@@ -475,76 +621,6 @@ impl<'a, 'b> Liveness<'a, 'b> {
         ev.n_assigned.set(0);
     }
 
-    /// State `i`. Most states are held serialized (see `Checker::state_at`), so the states read are kept
-    /// in a table with room for as many as the memory budget of the queue allows: when all of them fit,
-    /// each is decoded once.
-    fn state(&mut self, i: usize) -> StateRef {
-        if let Some(s) = self.all.get(i) {
-            return s.clone();
-        }
-        let k = i & (self.states.len() - 1);
-        match &self.states[k] {
-            Some((j, s)) if *j == i => s.clone(),
-            _ => {
-                let s = self.checker.state_at(i);
-                self.states[k] = Some((i, s.clone()));
-                s
-            }
-        }
-    }
-
-    /// Decodes every state once, in id order, each sharing with its parent (decoded before it) the
-    /// variables encoded as the parent's: the variables a step left untouched, which the search's own
-    /// states share too. A state the search holds as a value is taken as it is. That takes about what the
-    /// states take as values with one worker, a fraction of what each takes decoded alone (the workers'
-    /// states are held serialized), and is given up past the queue's memory budget, as the table is
-    /// sized, which then decodes states as they are read. Decoding evaluates nothing.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn preload(&mut self) {
-        let c = self.checker;
-        let n = c.count();
-        if n == 0 || c.base > 0 {
-            return;
-        }
-        let nvars = c.model.vars.len();
-        let budget = c.queue.budget();
-        if n.saturating_mul(48 + 16 * nvars) > budget {
-            return; // they cannot fit: the loop below would give up, after allocating `all`
-        }
-        let mut used = 0usize;
-        let mut all: Vec<StateRef> = Vec::with_capacity(n);
-        let mut parent_bytes: Option<(usize, Vec<u8>)> = None;
-        for i in 0..n {
-            let s = if !c.held_serialized(i) {
-                c.state_at(i)
-            } else {
-                let Some(b) = c.bytes_of_state(i) else { return };
-                let p = c.parent[i];
-                if p == NO_PARENT {
-                    let s = c.queue.decode(&b, nvars);
-                    used = used.saturating_add(s.with(|vals| vals.iter().map(crate::stepcache::vsize).sum::<usize>()));
-                    s
-                } else {
-                    let p = p as usize;
-                    if parent_bytes.as_ref().is_none_or(|(q, _)| *q != p) {
-                        let Some(pb) = c.bytes_of_state(p) else { return };
-                        parent_bytes = Some((p, pb));
-                    }
-                    let (s, decoded) = c.queue.decode_sharing(&b, &parent_bytes.as_ref().unwrap().1, &all[p], nvars);
-                    used = used.saturating_add(decoded);
-                    s
-                }
-            };
-            used = used.saturating_add(48 + 16 * nvars);
-            if used > budget {
-                return;
-            }
-            all.push(s);
-        }
-        self.all = all;
-        self.states = vec![];
-    }
-
     // Evaluate a non-temporal live expression at a state (and, for action level, along edge `e`).
     fn eval_le(&mut self, x: &LE, s: usize, e: i64) -> R<bool> {
         match x {
@@ -568,22 +644,26 @@ impl<'a, 'b> Liveness<'a, 'b> {
             }
             LE::Atom { id, lvl } => {
                 if *lvl <= 1 {
-                    let n = self.s;
-                    let hit = self.state_cache.entry(*id).or_insert_with(|| vec![0; n])[s];
+                    if self.state_cache[*id].is_empty() {
+                        self.state_cache[*id] = vec![0; self.s];
+                    }
+                    let hit = self.state_cache[*id][s];
                     if hit != 0 {
                         return Ok(hit == 2);
                     }
                     let st = self.state(s);
                     let v = self.eval_atom(*id, &st, None)?;
-                    self.state_cache.get_mut(id).unwrap()[s] = if v { 2 } else { 1 };
+                    self.state_cache[*id][s] = if v { 2 } else { 1 };
                     return Ok(v);
                 }
                 if e < 0 {
                     return config_err("TLC cannot handle a temporal formula with an action in a state-level position.".into());
                 }
                 let e = e as usize;
-                let n = self.e_to.len();
-                let hit = self.edge_cache.entry(*id).or_insert_with(|| vec![0; n])[e];
+                if self.edge_cache[*id].is_empty() {
+                    self.edge_cache[*id] = vec![0; self.e_to.len()];
+                }
+                let hit = self.edge_cache[*id][e];
                 if hit != 0 {
                     return Ok(hit == 2);
                 }
@@ -593,7 +673,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 };
                 let st = self.state(s);
                 let v = self.eval_atom(*id, &st, Some(&next))?;
-                self.edge_cache.get_mut(id).unwrap()[e] = if v { 2 } else { 1 };
+                self.edge_cache[*id][e] = if v { 2 } else { 1 };
                 Ok(v)
             }
             _ => err("error", "temporal operator in evalLE".into()),
@@ -687,23 +767,6 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let n = groups.len();
         self.groups = Some(groups);
         Ok(n)
-    }
-
-    pub fn check(&mut self) -> R<Option<CheckResult>> {
-        if self.groups.is_none() {
-            self.prepare()?;
-        }
-        let groups = self.groups.take().unwrap();
-        if groups.is_empty() {
-            return Ok(None);
-        }
-        self.build_graph();
-        for g in &groups {
-            if let Some(r) = self.check_group(&g.tf, &g.pems)? {
-                return Ok(Some(r));
-            }
-        }
-        Ok(None)
     }
 
     // ---- tableau ----
@@ -860,11 +923,13 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let p_count = tb.parts.len();
         let s_count = self.s;
         // product nodes: reachable (state, particle) pairs
+        // a table when it is small next to the graph, a map for a large tableau
+        let dense = p_count <= 8;
+        let mut node_tab: Vec<u32> = if dense { vec![u32::MAX; s_count * p_count] } else { vec![] };
         let mut node_id: HashMap<u64, u32> = HashMap::new();
         let mut n_state: Vec<u32> = vec![];
         let mut n_part: Vec<u32> = vec![];
-        let mut adj: Vec<Vec<u32>> = vec![];
-        let mut adj_edge: Vec<Vec<u32>> = vec![];
+        let mut adj = Adj::default();
         let mut cons_cache: Vec<u8> = vec![0; s_count * p_count];
         macro_rules! cons {
             ($s:expr, $p:expr) => {{
@@ -884,23 +949,28 @@ impl<'a, 'b> Liveness<'a, 'b> {
         }
         macro_rules! get_node {
             ($s:expr, $p:expr) => {{
-                let k = ($s * p_count + $p) as u64;
-                match node_id.get(&k) {
-                    Some(id) => *id,
-                    None => {
-                        let id = n_state.len() as u32;
-                        node_id.insert(k, id);
-                        n_state.push($s as u32);
-                        n_part.push($p as u32);
-                        adj.push(vec![]);
-                        adj_edge.push(vec![]);
-                        id
+                let k = $s * p_count + $p;
+                let known = if dense { node_tab[k] } else { node_id.get(&(k as u64)).copied().unwrap_or(u32::MAX) };
+                if known != u32::MAX {
+                    known
+                } else {
+                    let id = n_state.len() as u32;
+                    if dense {
+                        node_tab[k] = id;
+                    } else {
+                        node_id.insert(k as u64, id);
                     }
+                    n_state.push($s as u32);
+                    n_part.push($p as u32);
+                    id
                 }
             }};
         }
         let mut init_nodes: Vec<u32> = vec![];
         for &s in &c.inits {
+            if s as usize >= s_count {
+                continue;
+            }
             for &p in &tb.init {
                 if cons!(s as usize, p) {
                     init_nodes.push(get_node!(s as usize, p));
@@ -910,22 +980,27 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let mut n = 0;
         while n < n_state.len() {
             let (s, p) = (n_state[n] as usize, n_part[n] as usize);
+            adj.start.push(adj.to.len());
             for e in self.e_start[s]..self.e_start[s + 1] {
                 let t = self.e_to[e as usize] as usize;
+                if t >= s_count {
+                    continue; // partial graph: a state that has not been expanded yet
+                }
                 for &q in &tb.parts[p].succ {
                     if !cons!(t, q) {
                         continue;
                     }
                     let id = get_node!(t, q);
-                    adj[n].push(id);
-                    adj_edge[n].push(e);
+                    adj.to.push(id);
+                    adj.edge.push(e);
                 }
             }
             n += 1;
         }
+        adj.start.push(adj.to.len());
+        drop(node_tab);
+        drop(node_id);
         let n_count = n_state.len();
-        #[cfg(feature = "memstats")]
-        eprintln!("mem product parts={} nodes={} edges={} live={:.1}MB peak={:.1}MB", p_count, n_count, adj.iter().map(|v| v.len()).sum::<usize>(), crate::memstats::live() as f64 / 1048576.0, crate::memstats::peak() as f64 / 1048576.0);
         // group PEMs by their EA constraints
         let mut by_ea: Vec<(String, Vec<usize>)> = vec![];
         for (pi, pem) in pems.iter().enumerate() {
@@ -963,9 +1038,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                     let n = nn as usize;
                     let mut j = *call_j.last().unwrap();
                     let mut pushed = false;
-                    while j < adj[n].len() {
-                        let w = adj[n][j] as usize;
-                        if !self.edge_ok(ea, &n_state, &adj_edge, n, j)? {
+                    while j < adj.len(n) {
+                        let w = adj.to(n, j) as usize;
+                        if !self.edge_ok(ea, &n_state, &adj, n, j)? {
                             j += 1;
                             continue;
                         }
@@ -1007,7 +1082,7 @@ impl<'a, 'b> Liveness<'a, 'b> {
                                 break;
                             }
                         }
-                        let g = Graph { comp: &comp, cid: ncomp, n_state: &n_state, n_part: &n_part, adj: &adj, adj_edge: &adj_edge, init_nodes: &init_nodes, ea };
+                        let g = Graph { comp: &comp, cid: ncomp, n_state: &n_state, n_part: &n_part, adj: &adj, init_nodes: &init_nodes, ea };
                         let r = self.check_component(&members, pems, pem_ids, &tb, &g)?;
                         ncomp += 1;
                         if r.is_some() {
@@ -1020,9 +1095,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
         Ok(None)
     }
 
-    fn edge_ok(&mut self, ea: &[L], n_state: &[u32], adj_edge: &[Vec<u32>], n: usize, j: usize) -> R<bool> {
+    fn edge_ok(&mut self, ea: &[L], n_state: &[u32], adj: &Adj, n: usize, j: usize) -> R<bool> {
         for x in ea {
-            if !self.eval_le(x, n_state[n] as usize, adj_edge[n][j] as i64)? {
+            if !self.eval_le(x, n_state[n] as usize, adj.edge(n, j) as i64)? {
                 return Ok(false);
             }
         }
@@ -1034,8 +1109,8 @@ impl<'a, 'b> Liveness<'a, 'b> {
         let mut has_edge = false;
         'outer: for &n in members {
             let n = n as usize;
-            for j in 0..g.adj[n].len() {
-                if g.comp[g.adj[n][j] as usize] == g.cid && self.edge_ok(g.ea, g.n_state, g.adj_edge, n, j)? {
+            for j in 0..g.adj.len(n) {
+                if g.comp[g.adj.to(n, j) as usize] == g.cid && self.edge_ok(g.ea, g.n_state, g.adj, n, j)? {
                     has_edge = true;
                     break 'outer;
                 }
@@ -1087,10 +1162,10 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 let mut found: Option<(u32, i64)> = None;
                 'find: for &n in members {
                     let nu = n as usize;
-                    for j in 0..g.adj[nu].len() {
-                        if g.comp[g.adj[nu][j] as usize] == g.cid
-                            && self.edge_ok(g.ea, g.n_state, g.adj_edge, nu, j)?
-                            && self.eval_le(x, g.n_state[nu] as usize, g.adj_edge[nu][j] as i64)?
+                    for j in 0..g.adj.len(nu) {
+                        if g.comp[g.adj.to(nu, j) as usize] == g.cid
+                            && self.edge_ok(g.ea, g.n_state, g.adj, nu, j)?
+                            && self.eval_le(x, g.n_state[nu] as usize, g.adj.edge(nu, j) as i64)?
                         {
                             found = Some((n, j as i64));
                             break 'find;
@@ -1130,14 +1205,14 @@ impl<'a, 'b> Liveness<'a, 'b> {
             // paths of length >= 1: seed with successors
             for &f in from {
                 let fu = f as usize;
-                for j in 0..g.adj[fu].len() {
-                    let w = g.adj[fu][j] as usize;
-                    if inside && (g.comp[w] != g.cid || !self.edge_ok(g.ea, g.n_state, g.adj_edge, fu, j)?) {
+                for j in 0..g.adj.len(fu) {
+                    let w = g.adj.to(fu, j) as usize;
+                    if inside && (g.comp[w] != g.cid || !self.edge_ok(g.ea, g.n_state, g.adj, fu, j)?) {
                         continue;
                     }
                     if prev[w] == -2 {
                         prev[w] = -3 - f as i64;
-                        prev_e[w] = g.adj_edge[fu][j] as i64;
+                        prev_e[w] = g.adj.edge(fu, j) as i64;
                         q.push(w as u32);
                     }
                 }
@@ -1169,14 +1244,14 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 return Ok(Some((nodes, edges)));
             }
             let nu = n as usize;
-            for j in 0..g.adj[nu].len() {
-                let w = g.adj[nu][j] as usize;
-                if inside && (g.comp[w] != g.cid || !self.edge_ok(g.ea, g.n_state, g.adj_edge, nu, j)?) {
+            for j in 0..g.adj.len(nu) {
+                let w = g.adj.to(nu, j) as usize;
+                if inside && (g.comp[w] != g.cid || !self.edge_ok(g.ea, g.n_state, g.adj, nu, j)?) {
                     continue;
                 }
                 if prev[w] == -2 {
                     prev[w] = n as i64;
-                    prev_e[w] = g.adj_edge[nu][j] as i64;
+                    prev_e[w] = g.adj.edge(nu, j) as i64;
                     q.push(w as u32);
                 }
             }
@@ -1209,9 +1284,9 @@ impl<'a, 'b> Liveness<'a, 'b> {
                 cur = tn;
             }
             if te >= 0 {
-                let w = g.adj[cur as usize][te as usize];
+                let w = g.adj.to(cur as usize, te as usize);
                 cyc_nodes.push(w);
-                cyc_edges.push(g.adj_edge[cur as usize][te as usize]);
+                cyc_edges.push(g.adj.edge(cur as usize, te as usize));
                 cur = w;
             }
         }
@@ -1270,31 +1345,27 @@ impl<'a, 'b> Liveness<'a, 'b> {
     }
 }
 
-/// The room for decoded states in `Liveness::states`: a power of two, at least 4096, at most one slot
-/// per state, and no more states than take the queue's memory budget, by the size of a sample of them.
-fn state_table_len(c: &Checker) -> usize {
-    let n = c.count();
-    let all = n.max(1).next_power_of_two();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // no state to sample: the initial states or the constraints left none
-        if n == 0 {
-            return all;
-        }
-        let k = n.min(64);
-        let mut bytes = 0usize;
-        for j in 0..k {
-            let s = c.state_at(j * n / k);
-            bytes = s.with(|vals| vals.iter().map(crate::stepcache::vsize).fold(bytes.saturating_add(48 + 16 * vals.len()), usize::saturating_add));
-        }
-        let fit = c.queue.budget() / (bytes / k).max(1);
-        if fit >= n {
-            return all;
-        }
-        return (1usize << fit.max(1).ilog2()).max(1 << 12).min(all);
+/// The edges of the product graph: those of node `n` are `start[n]..start[n + 1]` in `to` (the node
+/// reached) and `edge` (the edge of the state graph it comes from).
+#[derive(Default)]
+struct Adj {
+    start: Vec<usize>,
+    to: Vec<u32>,
+    edge: Vec<u32>,
+}
+impl Adj {
+    #[inline]
+    fn len(&self, n: usize) -> usize {
+        self.start[n + 1] - self.start[n]
     }
-    #[cfg(target_arch = "wasm32")]
-    all.min(1 << 12)
+    #[inline]
+    fn to(&self, n: usize, j: usize) -> u32 {
+        self.to[self.start[n] + j]
+    }
+    #[inline]
+    fn edge(&self, n: usize, j: usize) -> u32 {
+        self.edge[self.start[n] + j]
+    }
 }
 
 struct Graph<'g> {
@@ -1302,8 +1373,7 @@ struct Graph<'g> {
     cid: i32,
     n_state: &'g [u32],
     n_part: &'g [u32],
-    adj: &'g [Vec<u32>],
-    adj_edge: &'g [Vec<u32>],
+    adj: &'g Adj,
     init_nodes: &'g [u32],
     ea: &'g [L],
 }
@@ -1316,55 +1386,333 @@ fn describe(e: &Fail) -> String {
     }
 }
 
+// ---- Periodic liveness checking (TLC's -lncheck) ----
+//
+// What TLC does (tlc2/tool/ModelChecker.java doPeriodicWork, AbstractChecker.runTLC, liveness/LiveCheck.java
+// doLiveCheck / check / check0 / finalCheck, TLCGlobals.lnCheck):
+//
+// - The main thread waits 3 s after the workers start, then calls doPeriodicWork once every
+//   progressInterval (60 s). With `-lncheck default` (any value but final, seqfinal, off) that stops
+//   the workers and checks the temporal properties on the graph recorded so far, when (a) the graph has
+//   grown by more than 10 % since the last check (livenessThreshold) and (b) liveness checking has used
+//   less than 20 % of the run time so far (livenessRatio). Nodes of states that are not expanded yet
+//   are "undone" and skipped. A violation ends the run with the counterexample and exit status 13.
+// - It prints "Checking temporal properties for the current state space with N total distinct states"
+//   (N = the nodes of the graphs, i.e. expanded states times branches) and "Finished checking temporal
+//   properties in ...". The check at the end says "complete" instead and follows a progress line.
+// - `-lncheck final` / `seqfinal`: only the check at the end. `-lncheck off`: no check at all.
+//
+// Both of TLC's conditions for *when* are wall-clock time: a run shorter than 3 s never has a periodic
+// check, and which states the graph holds at a check depends on the speed of the machine. So TLC's
+// output and counterexample under the default are not reproducible, and neither are its state counts
+// when it finds a violation early. everystate replaces the clock by the size of the graph, which is
+// what the clock stands for:
+//
+// - the first check runs when 65536 states have been expanded (`LNCHECK_FIRST`). TLC's first check, 3 s
+//   after its start, saw between 700 and 320,000 expanded states on the models compared (104,000 on
+//   test/liveness/LnShallow); 65536 is within that range, and above the size of every model with a
+//   liveness violation in the recorded corpora, whose results therefore stay those of TLC's complete
+//   run,
+// - the next ones each time the number of expanded states has grown by the factor `LNCHECK_GROWTH`.
+//   That subsumes TLC's 10 % rule, and a geometric schedule is the deterministic form of its 20 %
+//   budget: the periodic checks before a given one walk at most 1/(GROWTH-1) of its graph, and a check
+//   repeats only the graph work of the one before, not the evaluation of predicates (`Kept`). Measured
+//   in ARCHITECTURE.md, "Liveness checking".
+//
+// A check runs between two expansions, at exactly that count, in the one-thread search and in the merge
+// of the parallel search alike, so the verdict, the counts, the counterexample and the output are a
+// function of the model alone: the same on every machine, every run and with any number of workers. A
+// model with fewer than 65536 states behaves as it did before (and as TLC does when it needs less than
+// 3 s). `EVERYSTATE_LNCHECK_FIRST` moves the first check (test hook).
+//
+// Soundness of a partial check: the graph is a subgraph of the complete one (expanded states, their
+// recorded steps, stuttering), predicates and ENABLED are evaluated on the states themselves, so a
+// lasso found in it is a behaviour of the specification that satisfies the fairness conditions and
+// violates the property. Nothing is concluded from a check that finds none.
+
+// ---- Safety-shaped temporal properties, during the search ----
+//
+// What TLC does (tlc2/tool/liveness/LiveCheck.java, TableauLiveChecker): it builds the graph of (state,
+// tableau node) pairs while the search runs. Worker.run calls addNextState for a state when all its
+// successors are generated (also after reporting a deadlock there), with the stuttering step among the
+// successors. A pair is explored when its state is expanded ("done"). In the recursive addNextState
+// (:869-960), when a tableau successor of the pair is consistent with the state and accepting
+// (TBGraphNode.isAccepting: the empty particle, which only leads to itself) and one of the branch's
+// possible error models has no []<> or <>[] condition (OrderOfSolution.hasEmptyPEM), the pair ends a
+// counterexample: every promise is fulfilled and nothing is left to hold, so the path to it followed by
+// stuttering violates the property. printErrorTrace (:796-860) prints "Temporal property ... was
+// violated", the path with repeated states dropped and no stuttering line, and stops the search; the
+// exit status is that of an invariant violation, 12. `-lncheck` plays no part, `off` included.
+//
+// `Onfly` is the same graph for the branches that can end this way (a tableau with the empty particle,
+// a possible error model without conditions). A pair at a state that is not expanded yet waits in
+// `pend`, unevaluated; when `expanded` is called for the state its predicates are evaluated, and from
+// each pair that holds the graph is followed along the state's recorded steps and the stuttering step,
+// through expanded states as far as it goes. The first pair with the empty particle among its tableau
+// successors is reported. That is sound for the reason above: the path consists of steps of the
+// specification, and stuttering for ever in its last state is always a behaviour.
+
+/// One branch: its tableau and the pairs reached so far.
+struct OnflyGroup {
+    preds: Vec<Vec<L>>,
+    succ: Vec<Vec<u32>>,
+    init: Vec<u32>,
+    /// the empty particle is among the successors
+    to_sink: Vec<bool>,
+    /// 64-bit words per state in `seen`
+    words: usize,
+    /// per state, the particles a pair has been recorded for (as a pair or waiting in `pend`)
+    seen: Vec<u64>,
+    /// per state not expanded yet: (particle, the pair it is reached from)
+    pend: Vec<Vec<(u32, u32)>>,
+    n_state: Vec<u32>,
+    n_parent: Vec<u32>,
+}
+pub struct Onfly {
+    atoms: Vec<Atom>,
+    groups: Vec<OnflyGroup>,
+}
+const NO_PAIR: u32 = u32::MAX;
+
+fn eval_plain(live: &Liveness, x: &LE, s: &StateRef) -> R<bool> {
+    match x {
+        LE::Bool(v) => Ok(*v),
+        LE::Not(a, _) => Ok(!eval_plain(live, a, s)?),
+        LE::And(xs, _) => {
+            for y in xs {
+                if !eval_plain(live, y, s)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        LE::Or(xs, _) => {
+            for y in xs {
+                if eval_plain(live, y, s)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        LE::Atom { id, lvl } if *lvl <= 1 => live.eval_atom(*id, s, None),
+        _ => config_err("TLC cannot handle a temporal formula with an action in a state-level position.".into()),
+    }
+}
+
+impl OnflyGroup {
+    /// Records the pair (state, particle); false if it was recorded before.
+    fn mark(&mut self, s: usize, p: u32) -> bool {
+        let (w, bit) = (s * self.words + p as usize / 64, 1u64 << (p % 64));
+        let new = self.seen[w] & bit == 0;
+        self.seen[w] |= bit;
+        new
+    }
+    fn consistent(&self, live: &Liveness, p: u32, s: &StateRef) -> R<bool> {
+        for x in &self.preds[p as usize] {
+            if !eval_plain(live, x, s)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn add(&mut self, s: usize, parent: u32) -> u32 {
+        self.n_state.push(s as u32);
+        self.n_parent.push(parent);
+        (self.n_state.len() - 1) as u32
+    }
+    /// State `sid` has been expanded. Returns the pair that ends a counterexample, if there is one now.
+    fn step(&mut self, live: &Liveness, ck: &Checker, sid: usize, load: &mut dyn FnMut(&Checker, usize) -> StateRef) -> R<Option<u32>> {
+        let n = ck.count();
+        if self.pend.len() < n {
+            self.pend.resize_with(n, Vec::new);
+            self.seen.resize(n * self.words, 0);
+        }
+        let mut cand = std::mem::take(&mut self.pend[sid]);
+        if ck.parent[sid] == NO_PARENT {
+            for i in 0..self.init.len() {
+                let p = self.init[i];
+                if self.mark(sid, p) {
+                    cand.push((p, NO_PAIR));
+                }
+            }
+        }
+        if cand.is_empty() {
+            return Ok(None);
+        }
+        let s = load(ck, sid);
+        let mut stack: Vec<(u32, u32)> = vec![];
+        for (p, parent) in cand {
+            if self.consistent(live, p, &s)? {
+                let m = self.add(sid, parent);
+                if self.to_sink[p as usize] {
+                    return Ok(Some(m));
+                }
+                stack.push((m, p));
+            }
+        }
+        while let Some((m, p)) = stack.pop() {
+            let t = self.n_state[m as usize] as usize;
+            let steps = ck.succ[t].len();
+            // the recorded steps of t, then the stuttering step
+            for k in 0..=steps {
+                let u = if k < steps { ck.succ[t][k] as usize } else { t };
+                for j in 0..self.succ[p as usize].len() {
+                    let q = self.succ[p as usize][j];
+                    if !self.mark(u, q) {
+                        continue;
+                    }
+                    if u > sid {
+                        self.pend[u].push((q, m));
+                        continue;
+                    }
+                    let us = if u == sid { s.clone() } else { load(ck, u) };
+                    if self.consistent(live, q, &us)? {
+                        let m2 = self.add(u, m);
+                        if self.to_sink[q as usize] {
+                            return Ok(Some(m2));
+                        }
+                        stack.push((m2, q));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// State `sid` has just been expanded (its successors are recorded, `ck.head` is past it). Returns the
+/// result that ends the run: a counterexample to a safety-shaped temporal property that this state
+/// completes, or an error in evaluating one. `load` gives an expanded state by its number.
+pub(crate) fn expanded(ck: &mut Checker, sid: usize, load: &mut dyn FnMut(&Checker, usize) -> StateRef) -> Option<CheckResult> {
+    let mut of = ck.onfly.take()?;
+    let c: &Checker = ck;
+    let mut live = Liveness::new(c.model, c);
+    live.atoms = std::mem::take(&mut of.atoms);
+    let mut found: R<Option<CheckResult>> = Ok(None);
+    for g in of.groups.iter_mut() {
+        match g.step(&live, c, sid, load) {
+            Ok(None) => {}
+            Err(e) => {
+                found = Err(e);
+                break;
+            }
+            Ok(Some(mut m)) => {
+                // the path to the pair, in states, without the repetitions of stuttering
+                let mut ids: Vec<usize> = vec![];
+                loop {
+                    let s = g.n_state[m as usize] as usize;
+                    if ids.last() != Some(&s) {
+                        ids.push(s);
+                    }
+                    m = g.n_parent[m as usize];
+                    if m == NO_PAIR {
+                        break;
+                    }
+                }
+                ids.reverse();
+                let mut steps: Vec<TraceStep> = vec![];
+                for (i, &s) in ids.iter().enumerate() {
+                    let action = if i == 0 { None } else { c.succ[ids[i - 1]].iter().position(|t| *t as usize == s).map(|j| c.succ_act[ids[i - 1]][j] as usize) };
+                    steps.push(TraceStep { state: load(c, s), action, id: s as i64 });
+                }
+                let mut r = c.result("liveness");
+                if c.model.live_props.len() == 1 {
+                    r.name = Some(c.model.live_props[0].name.clone());
+                }
+                r.trace = Some(steps);
+                r.loop_to = Some(-1);
+                r.finite = true;
+                found = Ok(Some(r));
+                break;
+            }
+        }
+    }
+    of.atoms = std::mem::take(&mut live.atoms);
+    drop(live);
+    let r = match found {
+        Ok(r) => r,
+        Err(e) => Some(c.error(c.describe_err(&e, true), None)),
+    };
+    ck.onfly = Some(of);
+    r
+}
+
+/// The factor by which the number of expanded states grows between two periodic checks.
+pub const LNCHECK_GROWTH: usize = 4;
+
+/// A periodic check is due: `ck.head` states have been expanded. Returns the result that ends the run
+/// (a violation, or an error in evaluating a temporal formula).
+pub(crate) fn periodic(ck: &mut Checker, events: &mut dyn Events) -> Option<CheckResult> {
+    let n = ck.head;
+    ck.live_next = n.saturating_mul(LNCHECK_GROWTH).max(n.saturating_add(1));
+    let mut live = match ck.live.take() {
+        Some(l) => l,
+        None => {
+            ck.live_next = usize::MAX;
+            return None;
+        }
+    };
+    events.liveness("current", live.branches, ck.depth, ck.generated, n as u64);
+    let found = live.check_upto(ck.model, ck, n);
+    let branches = live.branches;
+    ck.live = Some(live);
+    match found {
+        Ok(None) => {
+            events.liveness("end", branches, ck.depth, ck.generated, n as u64);
+            None
+        }
+        Ok(Some(r)) => Some(r),
+        Err(e) => Some(ck.error(ck.describe_err(&e, true), None)),
+    }
+}
+
 /// Run safety checking, then (if there are temporal properties) liveness checking, then POSTCONDITIONs.
 pub fn model_check<'a>(model: &'a Model, opts: CheckOptions, events: &mut dyn Events) -> (CheckResult, Checker<'a>) {
     let need_live = !model.live_props.is_empty();
     let record = opts.record_graph || need_live;
-    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, par: opts.par });
+    let lncheck = opts.lncheck;
+    let mut checker = Checker::new(model, CheckOptions { check_deadlock: opts.check_deadlock, record_graph: record, lncheck, par: opts.par, store: opts.store });
     if need_live && (model.view.is_some() || model.symmetry.is_some()) {
         checker.succ_state = Some(vec![]);
     }
     let mut branches = 0;
     // The temporal formulas are normalised before the search starts (errors in them are reported first),
     // on a checker that has no states yet.
-    let mut prepared: Option<(Vec<Atom>, HashMap<(usize, usize), usize>, Vec<Group>)> = None;
-    if need_live {
-        let mut live = Liveness::new(model, &checker);
-        match live.prepare() {
-            Err(e) => {
-                let mut r = checker.error(describe(&e), None);
-                r.print_summary = false;
-                return (r, checker);
-            }
-            Ok(n) => branches = n,
+    let mut prepared: Option<Box<PreparedLiveness>> = None;
+    match PreparedLiveness::new(model, &checker) {
+        Err(r) => return (r, checker),
+        Ok(None) => {}
+        Ok(Some(p)) => {
+            branches = p.branches;
+            checker.onfly = p.onfly(model, &checker);
+            prepared = Some(Box::new(p));
+            events.liveness("branches", branches, checker.depth, checker.generated, checker.count() as u64);
         }
-        if branches == 0 && live.tautology {
-            let mut r = checker.error("Temporal formula is a tautology (its negation is unsatisfiable).".into(), None);
-            r.code = Some(2253);
-            r.print_summary = false;
-            return (r, checker);
-        }
-        prepared = Some((live.atoms, live.atom_ids, live.groups.take().unwrap_or_default()));
-        events.liveness("branches", branches, checker.depth, checker.generated, checker.count() as u64);
+    }
+    if let (LnCheck::Periodic { first }, true) = (lncheck, branches > 0) {
+        checker.live = prepared.take();
+        checker.live_next = first.max(1);
     }
     let mut result = checker.run(events);
+    checker.live_next = usize::MAX;
+    checker.onfly = None;
+    if let Some(p) = checker.live.take() {
+        prepared = Some(p);
+    }
     if result.status == "ok" && branches > 0 {
-        events.liveness("start", branches, checker.depth, checker.generated, checker.count() as u64);
-        let (atoms, atom_ids, groups) = prepared.take().unwrap();
-        let mut live = Liveness::new(model, &checker);
-        live.atoms = atoms;
-        live.atom_ids = atom_ids;
-        live.groups = Some(groups);
-        match live.check() {
-            Ok(Some(r)) => result = r,
-            Ok(None) => {}
-            Err(e) => result = checker.error(checker.describe_err(&e, true), None),
+        if lncheck == LnCheck::Off {
+            events.liveness("off", branches, checker.depth, checker.generated, checker.count() as u64);
+        } else {
+            events.liveness("start", branches, checker.depth, checker.generated, checker.count() as u64);
+            match prepared.take().unwrap().check_upto(model, &checker, checker.count()) {
+                Ok(Some(r)) => result = r,
+                Ok(None) => {}
+                Err(e) => result = checker.error(checker.describe_err(&e, true), None),
+            }
+            if result.status == "ok" {
+                events.liveness("end", branches, checker.depth, checker.generated, checker.count() as u64);
+            }
         }
-        if result.status == "ok" {
-            events.liveness("end", branches, checker.depth, checker.generated, checker.count() as u64);
-        }
-        #[cfg(feature = "memstats")]
-        checker.mem_report("after-liveness");
     }
     if result.status == "ok" {
         if let Some(r) = check_postconditions(model, &checker) {
@@ -1418,6 +1766,20 @@ pub struct PreparedLiveness {
     atom_ids: HashMap<(usize, usize), usize>,
     groups: Vec<Group>,
     pub branches: usize,
+    /// what `check_upto` keeps from one check of a growing graph to the next: the graph and the values
+    /// of the predicates on its states and edges
+    kept: Kept,
+}
+#[derive(Default)]
+struct Kept {
+    s: usize,
+    e_start: Vec<u32>,
+    e_to: Vec<u32>,
+    e_act: Vec<i32>,
+    e_state: Option<Vec<Option<StateRef>>>,
+    state_cache: Vec<Vec<u8>>,
+    edge_cache: Vec<Vec<u8>>,
+    states: States,
 }
 
 impl PreparedLiveness {
@@ -1441,18 +1803,72 @@ impl PreparedLiveness {
             r.print_summary = false;
             return Err(r);
         }
-        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), branches }))
+        Ok(Some(PreparedLiveness { atoms: live.atoms, atom_ids: live.atom_ids, groups: live.groups.take().unwrap_or_default(), branches, kept: Kept::default() }))
     }
 
-    /// Checks the graph recorded in `checker` (states, successors, initial states).
+    /// The branches whose counterexamples can end in a finite prefix (see `Onfly`); None if there are none.
+    pub(crate) fn onfly<'a>(&self, model: &'a Model, checker: &Checker<'a>) -> Option<Box<Onfly>> {
+        let live = Liveness::new(model, checker);
+        let mut groups = vec![];
+        for g in &self.groups {
+            if matches!(&*g.tf, LE::Bool(_)) || !g.pems.iter().any(|p| p.ae_state.is_empty() && p.ae_action.is_empty() && p.ea.is_empty()) {
+                continue;
+            }
+            let tb = match live.build_tableau(&g.tf) {
+                Ok(tb) => tb,
+                Err(_) => continue, // reported by the check of the graph
+            };
+            let sink: Vec<bool> = tb.parts.iter().map(|p| p.set.is_empty()).collect();
+            if !sink.iter().any(|x| *x) {
+                continue;
+            }
+            groups.push(OnflyGroup {
+                preds: tb.parts.iter().map(|p| p.preds.clone()).collect(),
+                succ: tb.parts.iter().map(|p| p.succ.iter().map(|q| *q as u32).collect()).collect(),
+                init: tb.init.iter().map(|q| *q as u32).collect(),
+                to_sink: tb.parts.iter().map(|p| p.succ.iter().any(|q| sink[*q])).collect(),
+                words: tb.parts.len().div_ceil(64),
+                seen: vec![],
+                pend: vec![],
+                n_state: vec![],
+                n_parent: vec![],
+            });
+        }
+        if groups.is_empty() {
+            return None;
+        }
+        Some(Box::new(Onfly { atoms: self.atoms.clone(), groups }))
+    }
+
+    /// Checks the graph recorded in `checker` (states, successors, initial states). Nothing is carried
+    /// over from an earlier call: simulation calls this with a new graph every time.
     pub fn check<'a>(&mut self, model: &'a Model, checker: &Checker<'a>) -> R<Option<CheckResult>> {
+        self.kept = Kept::default();
+        let r = self.check_upto(model, checker, checker.count());
+        self.kept = Kept::default();
+        r
+    }
+
+    /// Checks the graph of the first `limit` states of `checker`, which must be the graph of the last
+    /// call with more states added (the search expands states in the order of their numbers, and an
+    /// expanded state's successors do not change).
+    pub fn check_upto<'a>(&mut self, model: &'a Model, checker: &Checker<'a>, limit: usize) -> R<Option<CheckResult>> {
         if self.groups.is_empty() {
             return Ok(None);
         }
         let mut live = Liveness::new(model, checker);
         live.atoms = std::mem::take(&mut self.atoms);
         live.atom_ids = std::mem::take(&mut self.atom_ids);
-        live.build_graph();
+        let k = std::mem::take(&mut self.kept);
+        live.s = k.s;
+        live.e_start = k.e_start;
+        live.e_to = k.e_to;
+        live.e_act = k.e_act;
+        live.e_state = k.e_state;
+        live.state_cache = k.state_cache;
+        live.edge_cache = k.edge_cache;
+        live.states = k.states;
+        live.build_graph(limit);
         let mut found = Ok(None);
         for g in &self.groups {
             match live.check_group(&g.tf, &g.pems) {
@@ -1465,6 +1881,34 @@ impl PreparedLiveness {
         }
         self.atoms = live.atoms;
         self.atom_ids = live.atom_ids;
+        self.kept = Kept { s: live.s, e_start: live.e_start, e_to: live.e_to, e_act: live.e_act, e_state: live.e_state, state_cache: live.state_cache, edge_cache: live.edge_cache, states: live.states };
         found
     }
+}
+
+/// The room for decoded states in `States::table`: a power of two, at least 4096, at most one slot per
+/// state, and no more states than take the queue's memory budget, by the size of a sample of them.
+fn state_table_len(c: &Checker) -> usize {
+    let n = c.count();
+    let all = n.max(1).next_power_of_two();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // no state to sample: the initial states or the constraints left none
+        if n == 0 || c.base >= n {
+            return all;
+        }
+        let k = (n - c.base).min(64);
+        let mut bytes = 0usize;
+        for j in 0..k {
+            let s = c.state_at(c.base + j * (n - c.base) / k);
+            bytes = s.with(|vals| vals.iter().map(crate::stepcache::vsize).fold(bytes.saturating_add(48 + 16 * vals.len()), usize::saturating_add));
+        }
+        let fit = c.queue.budget() / (bytes / k).max(1);
+        if fit >= n {
+            return all;
+        }
+        (1usize << fit.max(1).ilog2()).max(1 << 12).min(all)
+    }
+    #[cfg(target_arch = "wasm32")]
+    all.min(1 << 12)
 }

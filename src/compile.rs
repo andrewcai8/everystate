@@ -22,7 +22,7 @@ use crate::ast::*;
 use crate::eval::*;
 use crate::intern::*;
 use crate::modules::{for_children, level_of, tail_fn, BFn, Builtin, Def};
-use crate::stepcache::{self as sc_, DOp, Entry, Leaf, Loc, Table, Tmpl, Write};
+use crate::stepcache::{self as sc_, DOp, Loc, Table, Write};
 use crate::value::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
@@ -43,6 +43,198 @@ pub struct Cx<'a> {
     pub rec: &'a RefCell<Rec>,
     pub cache_always: bool,
     pub meas: &'a Meas,
+    /// the ids of the current state's variables (`hashcons`; `NOT_INTERNED` for a value that is not
+    /// interned), for the step cache; empty when not known
+    pub cur_ids: &'a [crate::hashcons::Id],
+    /// where successors go as rows of ids, when the caller collects them so (a step-cache hit then adds
+    /// its rows directly instead of handing each successor to the continuation)
+    pub out: Option<&'a RefCell<sc_::Rows>>,
+    /// when the action runs on ids (`Skel`): builds the current state's values in `cur` and sets the
+    /// evaluator's state, the first time something needs them
+    pub vals: Option<&'a dyn Fn()>,
+    /// a successor found from a step-cache entry is fingerprinted there, and dropped when it is a known
+    /// state
+    pub fpx: Option<&'a FpCtx<'a>>,
+}
+/// What fingerprinting a successor from its parent's ids needs (see `Checker::row_fingerprint`).
+pub struct FpCtx<'a> {
+    pub seen: &'a crate::checker::FpSet,
+    pub ids: crate::hashcons::Local,
+    /// the parent's word and term per variable, and the sum of the terms
+    pub words: &'a [u64],
+    pub terms: &'a [u64],
+    pub sum: u64,
+    /// EVERYSTATE_VERIFY_DELTAS (see `verify_delta`)
+    pub verify: bool,
+}
+
+/// The top of an action as it runs on ids (RFD0002): disjunctions, existential quantifiers over one
+/// variable, LETs and inlined definitions above the units. A state whose units all hit is expanded
+/// without building any of its values.
+enum Skel {
+    Or(Vec<Skel>),
+    Exists {
+        slot: usize,
+        dom: Dom,
+        body: Box<Skel>,
+        /// the quantifier as compiled, for a domain that cannot be taken on ids
+        run: Rc<AE>,
+    },
+    /// entering a LET or an inlined definition: what is done on values before its body
+    Pre { ops: Vec<PreOp>, body: Box<Skel> },
+    Unit(Rc<UnitNode>),
+}
+/// Where an existential quantifier of a skeleton takes its values from.
+enum Dom {
+    /// a set that does not depend on the state or on any bound variable: evaluated once (`vals`), and its
+    /// elements' ids taken again in each epoch of the table of values (`hashcons::epoch`), whose ids a
+    /// level boundary may renumber (`Checker::compact`)
+    Const { set: Rc<CE>, vals: OnceCell<Option<Rc<[Value]>>>, ids: RefCell<(u64, Option<Rc<[crate::hashcons::Id]>>)> },
+    /// `DOMAIN v`, `v` a variable
+    Domain(usize),
+}
+/// A unit (see `Comp::unit`): what it depends on besides the state, and its compiled code.
+struct UnitNode {
+    id: u32,
+    /// the slots of the variables bound by the quantifiers above it
+    bound: Vec<usize>,
+    /// slots of by-name bindings, computed again inside it when it is recorded
+    clear: Vec<usize>,
+    inner: AE,
+    stat: Rc<UnitStat>,
+    n: N,
+}
+/// A step of the way from the top of a skeleton to a unit, replayed on values when the unit needs them.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Bind(usize, crate::hashcons::Id),
+    Pre(&'a [PreOp]),
+}
+/// The steps from the top of a skeleton to where it is being run. (A skeleton deeper than this has none.)
+const PATH_MAX: usize = 24;
+struct Path<'a> {
+    n: usize,
+    /// (the first `n` are set: an action runs its skeleton once per state, and this is not cleared)
+    a: [std::mem::MaybeUninit<Step<'a>>; PATH_MAX],
+}
+impl<'a> Path<'a> {
+    #[inline]
+    fn new() -> Path<'a> {
+        Path { n: 0, a: [std::mem::MaybeUninit::uninit(); PATH_MAX] }
+    }
+    #[inline]
+    fn push(&mut self, s: Step<'a>) {
+        self.a[self.n].write(s);
+        self.n += 1;
+    }
+    #[inline]
+    fn pop(&mut self) {
+        self.n -= 1;
+    }
+    #[inline]
+    fn steps(&self) -> impl Iterator<Item = &Step<'a>> {
+        // SAFETY: the first `n` steps were written by `push`
+        self.a[..self.n].iter().map(|s| unsafe { s.assume_init_ref() })
+    }
+}
+impl Skel {
+    fn depth(&self) -> usize {
+        match self {
+            Skel::Or(items) => items.iter().map(Skel::depth).max().unwrap_or(0),
+            Skel::Exists { body, .. } | Skel::Pre { body, .. } => 1 + body.depth(),
+            Skel::Unit(_) => 0,
+        }
+    }
+}
+
+/// Runs a skeleton on the current state's ids (see `Plans::run_skel`).
+fn skel_run<'s>(sk: &'s Skel, cx: &Cx, path: &mut Path<'s>, bids: &mut SmallIds, k: &mut dyn FnMut() -> R<()>) -> R<()> {
+    match sk {
+        Skel::Or(items) => {
+            for it in items {
+                skel_run(it, cx, path, bids, k)?;
+            }
+            Ok(())
+        }
+        Skel::Pre { ops, body } => {
+            path.push(Step::Pre(ops));
+            let r = skel_run(body, cx, path, bids, k);
+            path.pop();
+            r
+        }
+        Skel::Exists { slot, dom, body, run } => {
+            use crate::hashcons as hc;
+            let n0 = bids.n;
+            let each = |x: crate::hashcons::Id, path: &mut Path<'s>, bids: &mut SmallIds, k: &mut dyn FnMut() -> R<()>| -> R<()> {
+                // (a skeleton has at most PATH_MAX steps, so its bound variables fit)
+                bids.push(x);
+                path.push(Step::Bind(*slot, x));
+                let r = skel_run(body, cx, path, bids, k);
+                path.pop();
+                bids.n = n0;
+                r
+            };
+            match dom {
+                Dom::Domain(var) => {
+                    let d = cx.cache.and_then(|t| t.borrow().domain_ids(cx.cur_ids[*var]));
+                    if let Some(d) = d {
+                        for &x in d.iter() {
+                            each(x, path, bids, k)?;
+                        }
+                        return Ok(());
+                    }
+                }
+                Dom::Const { set, vals, ids } => {
+                    let got = vals.get_or_init(|| {
+                        on_values(cx, path);
+                        let s = as_set(set(cx).ok()?).ok()?;
+                        if let SetK::Interval(lo, hi) = &s.k {
+                            return Some((*lo..=*hi).map(Value::Int).collect());
+                        }
+                        Some(s.elems().ok()?.iter().cloned().collect())
+                    });
+                    let got = got.as_ref().and_then(|vs| {
+                        let mut c = ids.borrow_mut();
+                        let epoch = hc::epoch();
+                        if c.0 != epoch {
+                            *c = (epoch, vs.iter().map(hc::id).collect::<Option<Vec<_>>>().map(Rc::from));
+                        }
+                        c.1.clone()
+                    });
+                    if let Some(xs) = got {
+                        for &x in xs.iter() {
+                            each(x, path, bids, k)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            // (the quantifier as compiled says what this domain is, or what is wrong with it)
+            on_values(cx, path);
+            run(cx, k)
+        }
+        Skel::Unit(u) => {
+            let table = cx.cache.expect("a skeleton runs with the step cache on");
+            if !use_cache(cx, &u.stat) {
+                on_values(cx, path);
+                return (u.inner)(cx, k);
+            }
+            unit_cached(cx, k, table, u, bids.as_slice(), &|| on_values(cx, path))
+        }
+    }
+}
+/// The state's values in `cur`, the evaluator's state set, and the frame as the closures above the
+/// current point of the skeleton would have left it.
+fn on_values(cx: &Cx, path: &Path) {
+    if let Some(v) = cx.vals {
+        v();
+    }
+    for st in path.steps() {
+        match st {
+            Step::Bind(slot, x) => cx.f.set(*slot, crate::hashcons::value(*x)),
+            Step::Pre(ops) => run_pre(ops, cx),
+        }
+    }
 }
 /// What the evaluation of a unit read and did, noted for the step cache.
 #[derive(Default)]
@@ -112,6 +304,9 @@ fn uses_at(n: N) -> bool {
     r
 }
 type CE = Box<dyn Fn(&Cx) -> R<Value>>;
+/// The most copies a bag added to a variable's bag may have for the step cache to record the addition as
+/// changes (`Comp::builtin`, B (+) C).
+const BAG_DELTA_MAX: i64 = 64;
 type AE = Box<dyn Fn(&Cx, &mut dyn FnMut() -> R<()>) -> R<()>>;
 
 #[cold]
@@ -188,7 +383,7 @@ fn build(sc: &Rc<Sc>, cx: &Cx, share: bool) -> R<C> {
                                 if cn.name == d.name {
                                     if let Bind::LetLazy { v: cell, st, .. } = &cn.val {
                                         *cell.borrow_mut() = v;
-                                        st.set(cx.cur.id);
+                                        st.set(cx.cur.id());
                                     }
                                     break;
                                 }
@@ -216,10 +411,7 @@ fn primeless(n: N, seen: &mut HashSet<usize>) -> bool {
     match &n.e {
         E::Op(K::Prime | K::Enabled | K::Unchanged | K::Cdot | K::BoxAct | K::AngleAct | K::Always | K::Eventually | K::LeadsTo | K::Wf | K::Sf | K::Guarantee, _) => return false,
         E::TQuant { .. } | E::StepRef | E::AssumeProve => return false,
-        E::App { r, sel, .. } => {
-            if sel.is_some() {
-                return false;
-            }
+        E::App { r, .. } => {
             let d = match r.get() {
                 Res::Def(d) => Some(d),
                 Res::Decl(d) => d.subst.get(),
@@ -328,11 +520,15 @@ fn pure_builtin(d: &'static Def) -> bool {
 fn impure(n: N, seen: &mut HashSet<usize>) -> bool {
     let r = impure0(n, seen);
     if r && std::env::var_os("EVERYSTATE_EVAL_DEBUG").is_some() {
-        if let E::App { name, r, sel, .. } = &n.e {
-            eprintln!("  (may have an effect, or is not understood: {}{}{} at line {})", name, if sel.is_some() { " with a selector" } else { "" }, match r.get() { Res::Def(d) => format!(" of module {}{}", d.module, if d.inst.is_some() { " (instance)" } else { "" }), Res::Decl(_) => " (substituted declaration)".into(), _ => String::new() }, n.loc[0]);
+        if let E::App { name, r, .. } = &n.e {
+            eprintln!("  (may have an effect, or is not understood: {}{} at line {})", name, match r.get() { Res::Def(d) => format!(" of module {}{}", d.module, if d.inst.is_some() { " (instance)" } else { "" }), Res::Decl(_) => " (substituted declaration)".into(), _ => String::new() }, n.loc[0]);
         }
     }
     r
+}
+/// May evaluating `n` have an effect that a later evaluation could see (TLCSet, Print, a file, ...)?
+pub(crate) fn may_have_effect(n: N) -> bool {
+    impure(n, &mut HashSet::new())
 }
 fn impure_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
     let d = d.over.get().unwrap_or(d);
@@ -353,10 +549,7 @@ fn impure_def(d: &'static Def, seen: &mut HashSet<usize>) -> bool {
     }
 }
 fn impure0(n: N, seen: &mut HashSet<usize>) -> bool {
-    if let E::App { r, sel, .. } = &n.e {
-        if sel.is_some() {
-            return true;
-        }
+    if let E::App { r, .. } = &n.e {
         match r.get() {
             Res::Def(d) => {
                 if impure_def(d, seen) {
@@ -418,6 +611,10 @@ struct Comp {
     units: u32,
     unit_stats: Vec<Rc<UnitStat>>,
     plan_id: u32,
+    /// the skeleton of what `act_inner` just compiled, when it can run on ids (see `Skel`); `skel_out`:
+    /// the one a structural node of `act_inner1` leaves for `act_inner0` to pass on
+    skel: Option<Skel>,
+    skel_out: Option<Skel>,
 }
 pub struct UnitStat {
     loc: Loc4,
@@ -450,6 +647,19 @@ pub struct UnitStat {
     mark_s: Cell<u64>,
 }
 type Loc4 = [u32; 4];
+/// What the measurements of one unit of the step cache concluded (`Plans::verdicts`), with where the
+/// unit is (the plans of one model on two threads have the same units in the same order).
+#[derive(Clone, Copy, Debug)]
+pub struct Verdict {
+    loc: Loc4,
+    kind: VerdictKind,
+}
+#[derive(Clone, Copy, Debug)]
+enum VerdictKind {
+    Unknown,
+    Pays,
+    DoesNotPay { penalty: u64, skip: u64 },
+}
 
 /// The expression just compiled is `{e}` or `SetToBag({e})`, possibly behind inlined definitions:
 /// `elem` computes `e` after the slots in `clear` are reset. Consumers (`S \cup {e}`, `S \ {e}`,
@@ -517,6 +727,10 @@ fn set_one(s: &Rc<SetV>, e: &Value, add: bool) -> Option<Value> {
     let (i, found) = locate(es, e)?;
     if found == add {
         return Some(Value::Set(s.clone()));
+    }
+    if add && es.len() >= SET_BOUND {
+        // (the union refuses a set past TLC's bound)
+        return None;
     }
     let mut out = Vec::with_capacity(if add { es.len() + 1 } else { es.len() - 1 });
     out.extend_from_slice(&es[..i]);
@@ -638,8 +852,30 @@ fn one_bound(b: &'static Bound) -> Option<(Name, N)> {
         _ => None,
     }
 }
+/// `n` does not depend on the state, on a bound variable, a parameter or a LET definition: its value is
+/// the same wherever it is evaluated. (A conservative test: an expression that binds names of its own is
+/// not taken.)
+fn closed_const(n: N) -> bool {
+    fn walk(n: N) -> bool {
+        match &n.e {
+            E::Num(_) | E::Str(..) | E::Bool(_) => true,
+            E::Op(_, a) => a.iter().all(walk),
+            E::App { args, sel: None, r, .. } => {
+                args.iter().all(walk)
+                    && match r.get() {
+                        Res::Decl(d) => !d.is_var,
+                        Res::Def(d) => d.over.get().unwrap_or(d).inst.is_none(),
+                        _ => false,
+                    }
+            }
+            E::Rec(fields, _) => fields.iter().all(|(_, x)| walk(x)),
+            _ => false,
+        }
+    }
+    walk(n) && crate::modules::level_of(n) == 0
+}
 fn var_of(n: N) -> Option<usize> {
-    if let E::App { args, sel: None, r, .. } = &n.e {
+    if let E::App { args, r, .. } = &n.e {
         if let Res::Decl(d) = r.get() {
             if d.is_var && d.idx.get() >= 0 && args.is_empty() {
                 return Some(d.idx.get() as usize);
@@ -651,7 +887,7 @@ fn var_of(n: N) -> Option<usize> {
 
 impl Comp {
     fn new(cache: bool, plan_id: u32) -> Comp {
-        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id }
+        Comp { nslots: 0, stack: vec![], budget: 20_000, unstable: false, shape: None, shape_ok: false, dshape: None, dshape_ok: false, cache, top: false, descend: false, cache_slots: vec![], top_slots: vec![], units: 0, unit_stats: vec![], plan_id, skel: None, skel_out: None }
     }
     /// The compiled bounds of a quantifier and the scope of its body. None when a bound has no set.
     fn bounds(&mut self, bounds: &'static [Bound], sc: &Rc<Sc>) -> Option<(Bnds, Rc<Sc>)> {
@@ -715,7 +951,7 @@ impl Comp {
                     // a value that cannot change during the call is kept in a slot after its first use
                     // (not worth it for a string or a name that is itself a slot or a constant)
                     let trivial = matches!(a.e, E::Str(..))
-                        || matches!(&a.e, E::App { name, args, sel: None, r, .. } if args.is_empty() && matches!(r.get(), Res::Local) && matches!(lookup(sc, *name), Found::Slot(_) | Found::Const(_)));
+                        || matches!(&a.e, E::App { name, args, r, .. } if args.is_empty() && matches!(r.get(), Res::Local) && matches!(lookup(sc, *name), Found::Slot(_) | Found::Const(_)));
                     if matches!(a.e, E::Str(..)) {
                         clear.push(PreOp::Intern(a));
                     }
@@ -807,7 +1043,7 @@ impl Comp {
             return false;
         }
         match &f.e {
-            E::App { name, args, sel: None, r, .. } if args.is_empty() => match r.get() {
+            E::App { name, args, r, .. } if args.is_empty() => match r.get() {
                 Res::Local => match lookup(sc, *name) {
                     Found::Slot(_) | Found::Const(_) => true,
                     Found::Arg(a) => match &a.k {
@@ -882,10 +1118,7 @@ impl Comp {
                 Some(slot) => Box::new(move |cx| Ok(cx.f.get(slot))),
                 None => self.fallback(n, sc),
             },
-            E::App { name, args, sel, r, .. } => {
-                if sel.is_some() {
-                    return self.fallback(n, sc);
-                }
+            E::App { name, args, r, .. } => {
                 match r.get() {
                     Res::Local => match lookup(sc, *name) {
                         Found::Slot(slot) if args.is_empty() => Box::new(move |cx| Ok(cx.f.get(slot))),
@@ -1076,6 +1309,10 @@ impl Comp {
                     for x in s.elems()? {
                         cx.f.set(slot, x.clone());
                         if truth(pred(cx)?)? {
+                            // (TLC builds the filtered set an element at a time, see `SET_BOUND`)
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
                             out.push(x.clone());
                         }
                     }
@@ -1094,7 +1331,13 @@ impl Comp {
                         return Box::new(move |cx| {
                             let mut out: Vec<Value> = Vec::new();
                             b.each(cx, &mut || {
-                                out.push(e(cx)?);
+                                // (TLC adds every element it computes, duplicates too, after it computes it: see
+                                // `SET_BOUND`)
+                                let v = e(cx)?;
+                                if out.len() == SET_BOUND {
+                                    return too_many();
+                                }
+                                out.push(v);
                                 Ok(false)
                             })?;
                             mk_set(out)
@@ -1107,15 +1350,24 @@ impl Comp {
                 Box::new(move |cx| {
                     let s = as_set(set(cx)?)?;
                     let mut out: Vec<Value> = Vec::new();
+                    // (TLC adds every element it computes, duplicates too, after it computes it: see `SET_BOUND`)
                     if let SetK::Interval(lo, hi) = &s.k {
                         for i in *lo..=*hi {
                             cx.f.set(slot, Value::Int(i));
-                            out.push(e(cx)?);
+                            let v = e(cx)?;
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
+                            out.push(v);
                         }
                     } else {
                         for x in s.elems()? {
                             cx.f.set(slot, x.clone());
-                            out.push(e(cx)?);
+                            let v = e(cx)?;
+                            if out.len() == SET_BOUND {
+                                return too_many();
+                            }
+                            out.push(v);
                         }
                     }
                     mk_set(out)
@@ -1422,7 +1674,7 @@ impl Comp {
                     let b = cx.cur.get(idx);
                     let r = cx.ev.call_builtin(bi, &[x.clone(), b])?;
                     if cx.rec_on.get() {
-                        cx.rec.borrow_mut().reads.push((Loc::Member(idx as u32, x), r.clone()));
+                        cx.rec.borrow_mut().reads.push((Loc::BagIn(idx as u32, x), r.clone()));
                     }
                     Ok(r)
                 });
@@ -1470,6 +1722,45 @@ impl Comp {
                         cx.ev.call_builtin(bi, &[bv, y])
                     });
                 }
+            }
+            if let (Some(d), true) = (first_d, opname.as_ref() == "\\oplus") {
+                // B (+) C, C any bag: for the step cache, C's elements added to B one at a time (what
+                // `bag_one` does), so that B is not read whole; C must be a small proper bag
+                let mut it = ces.into_iter();
+                let (b, c) = (it.next().unwrap(), Rc::new(it.next().unwrap()));
+                let c2 = c.clone();
+                self.dshape = Some(DShape {
+                    var: d.var,
+                    direct: false,
+                    prog: Rc::new(move |cx, ops| {
+                        if !(d.prog)(cx, ops)? {
+                            return Ok(false);
+                        }
+                        let cv = c2(cx)?;
+                        if !crate::value::is_fcn(&cv) {
+                            return Ok(false);
+                        }
+                        let (es, ns) = (crate::value::domain_elems(&cv)?, crate::value::fcn_values(&cv)?);
+                        let mut total = 0;
+                        for (e, k) in es.iter().zip(ns) {
+                            let Value::Int(k) = k else { return Ok(false) };
+                            total += *k;
+                            if *k < 1 || total > BAG_DELTA_MAX {
+                                return Ok(false);
+                            }
+                            for _ in 0..*k {
+                                ops.push(DOp::Bag { e: e.clone(), plus: true });
+                            }
+                        }
+                        Ok(true)
+                    }),
+                });
+                self.dshape_ok = true;
+                return Box::new(move |cx| {
+                    let bv = b(cx)?;
+                    let cv = c(cx)?;
+                    cx.ev.call_builtin(bi, &[bv, cv])
+                });
             }
         }
         if bi.arith != 0 && ces.len() == 2 {
@@ -1603,7 +1894,7 @@ impl Comp {
                         let x = x(cx)?;
                         let r = as_set(cx.cur.get(idx))?.contains(&x)?;
                         if cx.rec_on.get() {
-                            cx.rec.borrow_mut().reads.push((Loc::Member(idx as u32, x), Value::Bool(r)));
+                            cx.rec.borrow_mut().reads.push((Loc::In(idx as u32, x), Value::Bool(r)));
                         }
                         Ok(Value::Bool(r == want))
                     });
@@ -1688,6 +1979,9 @@ impl Comp {
                         let mut out = Vec::new();
                         for e in x.elems()? {
                             if !y.contains(e)? {
+                                if out.len() == SET_BOUND {
+                                    return too_many();
+                                }
                                 out.push(e.clone());
                             }
                         }
@@ -1754,7 +2048,7 @@ impl Comp {
         }
         match &e.e {
             E::Op(K::Tuple, items) => items.iter().all(|x| self.unchanged_vars(x, out, depth + 1)),
-            E::App { args, sel: None, r, .. } if args.is_empty() => match r.get() {
+            E::App { args, r, .. } if args.is_empty() => match r.get() {
                 Res::Def(d) => {
                     let d = d.over.get().unwrap_or(d);
                     match d.body.get() {
@@ -1795,11 +2089,13 @@ impl Comp {
     fn act_inner(&mut self, n: N, sc: &Rc<Sc>) -> AE {
         let top = std::mem::replace(&mut self.top, false);
         if !top || !self.cache {
-            return self.act_inner0(n, sc);
+            let r = self.act_inner0(n, sc);
+            self.skel = None;
+            return r;
         }
         let structural = match &n.e {
             E::Op(K::Or, _) | E::Let { .. } | E::Quant { forall: false, .. } => true,
-            E::App { sel: None, r, .. } => matches!(r.get(), Res::Def(d) if d.over.get().unwrap_or(d).builtin.get().is_none()),
+            E::App { r, .. } => matches!(r.get(), Res::Def(d) if d.over.get().unwrap_or(d).builtin.get().is_none()),
             _ => false,
         };
         if structural {
@@ -1822,9 +2118,20 @@ impl Comp {
         self.units += 1;
         let stat = Rc::new(UnitStat { loc: n.loc, lookups: Cell::new(0), hits: Cell::new(0), off: Cell::new(false), skip: Cell::new(0), penalty: Cell::new(0), phase: Cell::new(PH_WARM), count: Cell::new(0), acc: Default::default(), seen: Cell::new(0), arm: Cell::new(false), last: Cell::new((0.0, 0.0)), trials: Cell::new(0), again: Cell::new(1 << 20), held: Cell::new(false), mark: Cell::new(0), mark_l: Cell::new(0), stored: Cell::new(0), mark_s: Cell::new(0) });
         self.unit_stats.push(stat.clone());
-        Box::new(move |cx, k| unit_run(cx, k, id, &bound, &clear, &inner, &stat, n))
+        let node = Rc::new(UnitNode { id, bound, clear, inner, stat, n });
+        self.skel = Some(Skel::Unit(node.clone()));
+        Box::new(move |cx, k| unit_run(cx, k, &node))
     }
+    /// Compiles `n` above the units (`desc`), leaving its skeleton in `self.skel` when it has one.
     fn act_inner0(&mut self, n: N, sc: &Rc<Sc>) -> AE {
+        let desc = self.descend;
+        self.skel_out = None;
+        let r = self.act_inner1(n, sc);
+        let out = self.skel_out.take();
+        self.skel = if desc { out } else { None };
+        r
+    }
+    fn act_inner1(&mut self, n: N, sc: &Rc<Sc>) -> AE {
         let desc = std::mem::replace(&mut self.descend, false);
         self.budget -= 1;
         if self.budget < 0 {
@@ -1847,13 +2154,20 @@ impl Comp {
                     Box::new(move |cx, k| conj(&items, 0, cx, k))
                 }
                 K::Or => {
+                    let mut sks = Some(vec![]);
                     let items: Vec<AE> = a
                         .iter()
                         .map(|x| {
                             self.top = desc;
-                            self.act_inner(x, sc)
+                            let it = self.act_inner(x, sc);
+                            match (self.skel.take(), &mut sks) {
+                                (Some(s), Some(v)) => v.push(s),
+                                _ => sks = None,
+                            }
+                            it
                         })
                         .collect();
+                    self.skel_out = sks.map(Skel::Or);
                     Box::new(move |cx, k| {
                         for it in &items {
                             it(cx, k)?;
@@ -1888,6 +2202,16 @@ impl Comp {
                                     // recording for the step cache: the new value as changes to the old one
                                     let mut ops = vec![];
                                     if prog(cx, &mut ops)? {
+                                        // what a change puts in the value is settled, as an assigned value is; what it
+                                        // takes out is only compared with the elements there, as the evaluation of
+                                        // the difference does, so a filter there is never enumerated for nothing
+                                        for op in ops.iter_mut() {
+                                            match op {
+                                                DOp::Bag { e, plus: true } | DOp::Set { e, add: true } => *e = ev.settle(std::mem::replace(e, Value::Undef))?,
+                                                DOp::Bag { plus: false, .. } | DOp::Set { add: false, .. } => {}
+                                                DOp::Exc { v, .. } => *v = ev.settle(std::mem::replace(v, Value::Undef))?,
+                                            }
+                                        }
                                         if let Some(v) = apply_ops(cx, &cx.cur.get(idx), &ops, n) {
                                             cx.nxt.set(idx, v);
                                             cx.rec.borrow_mut().delta[idx] = Some(ops);
@@ -1901,7 +2225,7 @@ impl Comp {
                                     }
                                 }
                                 if is_eq {
-                                    let v = rhs(cx)?;
+                                    let v = ev.settle(rhs(cx)?)?;
                                     cx.nxt.set(idx, v);
                                     ev.n_assigned.set(ev.n_assigned.get() + 1);
                                     let r = k();
@@ -1914,7 +2238,7 @@ impl Comp {
                                 ev.n_assigned.set(ev.n_assigned.get() + 1);
                                 let mut r = Ok(());
                                 for x in es {
-                                    cx.nxt.set(idx, x.clone());
+                                    cx.nxt.set(idx, ev.settle(x.clone())?);
                                     r = k();
                                     if r.is_err() {
                                         break;
@@ -1928,9 +2252,9 @@ impl Comp {
                         None => match &a[0].e {
                             // the left side may still denote a primed variable (a parameter, a definition)
                             E::Op(K::Prime, _) | E::Let { .. } => fb_act(n, sc),
-                            E::App { name, args, sel, r, .. } if args.is_empty() => match r.get() {
-                                Res::Local if sel.is_none() && matches!(lookup(sc, *name), Found::Slot(_) | Found::Const(_)) => self.guard(n, sc),
-                                Res::Decl(d) if sel.is_none() && d.subst.get().is_none() => self.guard(n, sc),
+                            E::App { name, args, r, .. } if args.is_empty() => match r.get() {
+                                Res::Local if matches!(lookup(sc, *name), Found::Slot(_) | Found::Const(_)) => self.guard(n, sc),
+                                Res::Decl(d) if d.subst.get().is_none() => self.guard(n, sc),
                                 _ => fb_act(n, sc),
                             },
                             _ => self.guard(n, sc),
@@ -2048,17 +2372,20 @@ impl Comp {
                         });
                     }
                 };
-                let set = self.expr(set, sc);
+                let set_n = set;
+                let set: Rc<CE> = Rc::new(self.expr(set, sc));
                 let slot = self.slot();
                 self.top = desc;
                 if desc {
                     self.top_slots.push(slot);
                 }
                 let body = self.act_inner(body, &push(sc, ScK::Slot { name: nm, slot }));
+                let body_skel = self.skel.take();
                 if desc {
                     self.top_slots.pop();
                 }
-                Box::new(move |cx, k| {
+                let set2 = set.clone();
+                let run: Rc<AE> = Rc::new(Box::new(move |cx, k| {
                     let s = as_set(set(cx)?)?;
                     if let SetK::Interval(lo, hi) = &s.k {
                         for i in *lo..=*hi {
@@ -2072,7 +2399,16 @@ impl Comp {
                         body(cx, k)?;
                     }
                     Ok(())
-                })
+                }));
+                if let (true, Some(b)) = (desc, body_skel) {
+                    let dom = match &set_n.e {
+                        E::Op(K::Domain, a) if a.len() == 1 && var_of(&a[0]).is_some() => Some(Dom::Domain(var_of(&a[0]).unwrap())),
+                        _ if closed_const(set_n) => Some(Dom::Const { set: set2, vals: OnceCell::new(), ids: RefCell::new((0, None)) }),
+                        _ => None,
+                    };
+                    self.skel_out = dom.map(|dom| Skel::Exists { slot, dom, body: Box::new(b), run: run.clone() });
+                }
+                Box::new(move |cx, k| run(cx, k))
             }
             E::Quant { .. } => fb_act(n, sc),
             E::Case { arms, other } => {
@@ -2094,6 +2430,9 @@ impl Comp {
                 Some((inner, clear)) => {
                     self.top = desc;
                     let body = self.act_inner(body, &inner);
+                    if let (true, Some(b)) = (desc, self.skel.take()) {
+                        self.skel_out = Some(Skel::Pre { ops: clear.clone(), body: Box::new(b) });
+                    }
                     Box::new(move |cx, k| {
                         run_pre(&clear, cx);
                         body(cx, k)
@@ -2101,10 +2440,7 @@ impl Comp {
                 }
                 None => fb_act(n, sc),
             },
-            E::App { name, args, sel, r, .. } => {
-                if sel.is_some() {
-                    return fb_act(n, sc);
-                }
+            E::App { name, args, r, .. } => {
                 match r.get() {
                     Res::Def(d) => {
                         let d = d.over.get().unwrap_or(d);
@@ -2126,6 +2462,9 @@ impl Comp {
                                 self.top = desc;
                                 let b = self.act_inner(body, &inner);
                                 self.stack.pop();
+                                if let (true, Some(s)) = (desc, self.skel.take()) {
+                                    self.skel_out = Some(Skel::Pre { ops: clear.clone(), body: Box::new(s) });
+                                }
                                 Box::new(move |cx, k| {
                                     run_pre(&clear, cx);
                                     b(cx, k)
@@ -2158,18 +2497,40 @@ impl Comp {
     }
 }
 
-const LEAF: u64 = 0x1EAF_1EAF_1EAF_1EAF;
-fn bound_eq(vals: &[Value], cx: &Cx, bound: &[usize]) -> bool {
-    vals.len() == bound.len() && vals.iter().zip(bound).all(|(v, &s)| sc_::same(v, &cx.f.get(s)))
-}
 /// A unit with the step cache on: the stored successors when an entry matches the state, else an
 /// evaluation that is recorded and stored.
-#[allow(clippy::too_many_arguments)]
-fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], clear: &[usize], inner: &AE, stat: &Rc<UnitStat>, n: N) -> R<()> {
+fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, u: &UnitNode) -> R<()> {
     let table = match cx.cache {
         Some(t) if !cx.rec_on.get() && cx.ev.n_assigned.get() == 0 => t,
-        _ => return inner(cx, k),
+        _ => return (u.inner)(cx, k),
     };
+    if !use_cache(cx, &u.stat) {
+        return (u.inner)(cx, k);
+    }
+    let nv = cx.nv as usize;
+    if cx.cur_ids.len() < nv {
+        return (u.inner)(cx, k);
+    }
+    let mut bids: SmallIds = SmallIds::new();
+    let all = cx.f.with(|fv| u.bound.iter().all(|&s| matches!(fv.get(s).and_then(crate::hashcons::id), Some(x) if bids.push(x))));
+    if !all {
+        return (u.inner)(cx, k);
+    }
+    unit_cached(cx, k, table, u, bids.as_slice(), &|| {})
+}
+/// Whether this evaluation of the unit goes through the cache (and the bookkeeping of that decision).
+#[inline(always)]
+fn use_cache(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
+    // (the common case: a unit that has the cache, between two looks at how it does)
+    let c = stat.count.get() + 1;
+    if stat.phase.get() == PH_ON && c % 4096 != 0 && !cx.cache_always {
+        stat.count.set(c);
+        return true;
+    }
+    use_cache_slow(cx, stat)
+}
+#[inline(never)]
+fn use_cache_slow(cx: &Cx, stat: &Rc<UnitStat>) -> bool {
     // Whether the cache pays is measured, not assumed, and measured on the whole work per state rather
     // than on the unit alone (a successor built from an entry shares its new values with its parent and
     // with the other successors built from that entry, which saves time after the unit, in fingerprinting
@@ -2188,7 +2549,7 @@ fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], cle
     // fails again (up to 4 million evaluations; at once 4 million when it is far from paying).
     if cx.cache_always {
         // EVERYSTATE_STEP_CACHE=always (for testing): every unit uses the cache, whether or not it pays
-        return unit_cached(cx, k, table, id, bound, clear, inner, stat, n);
+        return true;
     }
     let c = stat.count.get() + 1;
     stat.count.set(c);
@@ -2197,7 +2558,7 @@ fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], cle
             if c >= stat.skip.get() {
                 stat.enter(PH_WARM);
             }
-            inner(cx, k)
+            false
         }
         PH_WARM => {
             if c == 1 {
@@ -2217,7 +2578,7 @@ fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], cle
                     stat.begin_trial(cx.meas);
                 }
             }
-            unit_cached(cx, k, table, id, bound, clear, inner, stat, n)
+            true
         }
         PH_TRIAL => {
             let e = cx.meas.exp.get();
@@ -2226,11 +2587,7 @@ fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], cle
                 stat.arm.set((sc_::mix(e, 0x7A11) >> 17) & 1 == 1);
                 cx.meas.touched.borrow_mut().push(stat.clone());
             }
-            if stat.arm.get() {
-                unit_cached(cx, k, table, id, bound, clear, inner, stat, n)
-            } else {
-                inner(cx, k)
-            }
+            stat.arm.get()
         }
         _ => {
             if c % 4096 == 0 {
@@ -2242,7 +2599,7 @@ fn unit_run(cx: &Cx, k: &mut dyn FnMut() -> R<()>, id: u32, bound: &[usize], cle
                     stat.mark_l.set(stat.lookups.get());
                 }
             }
-            unit_cached(cx, k, table, id, bound, clear, inner, stat, n)
+            true
         }
     }
 }
@@ -2378,73 +2735,46 @@ impl UnitStat {
         self.enter(PH_OFF);
     }
 }
-#[allow(clippy::too_many_arguments)]
-fn unit_cached(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Table>, id: u32, bound: &[usize], clear: &[usize], inner: &AE, stat: &UnitStat, n: N) -> R<()> {
-    let nv = cx.nv as usize;
-    let mut h0 = sc_::mix(0x5EED, id as u64);
-    for &s in bound {
-        match value_word(&cx.f.get(s)) {
-            Ok(w) => h0 = sc_::mix(h0, w),
-            Err(_) => return inner(cx, k),
-        }
-    }
+/// A unit through the cache, with these bound values: the stored successors when an entry matches the
+/// state, else an evaluation that is recorded and stored. `before` is called before anything is evaluated
+/// on values (the skeleton builds them then).
+#[inline(always)]
+fn unit_cached(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Table>, u: &UnitNode, bids: &[crate::hashcons::Id], before: &dyn Fn()) -> R<()> {
+    let stat = &u.stat;
     stat.lookups.set(stat.lookups.get() + 1);
-    // 1. an entry whose unit, bound values and reads all match this state
-    let hit: Option<Vec<Value>> = cx.cur.with(|cv| {
+    // 1. an entry whose unit, bound values and located values all match this state (successors collected
+    // as ids: the rows go straight there)
+    if let Some(out) = cx.out {
         let t = table.borrow();
-        let tm = match t.get(h0) {
-            Some(Entry::Tmpl(tm)) if tm.unit == id && bound_eq(&tm.bound, cx, bound) => tm,
-            _ => return None,
-        };
-        let mut h1 = h0;
-        for loc in &tm.locs {
-            h1 = sc_::mix(h1, sc_::word_at(cv, loc)?);
+        let mut o = out.borrow_mut();
+        let mark = o.mark();
+        let o = &mut *o;
+        if cached_rows(&t, cx, u.id, bids, u.n, &mut o.ids, Some(&mut o.meta)).is_some() {
+            // (the table's counts of lookups and hits are those of its units: see `Plans::report`)
+            stat.hits.set(stat.hits.get() + 1);
+            return Ok(());
         }
-        let leaf = match t.get(sc_::mix(h1, LEAF)) {
-            Some(Entry::Leaf(l)) if l.unit == id && bound_eq(&l.bound, cx, bound) => l,
-            _ => return None,
-        };
-        if !leaf.reads.iter().all(|(loc, v)| sc_::holds(cv, loc, v)) {
-            return None;
-        }
-        // every successor is built before any is handed on: if a change cannot be applied, this is a miss
-        let mut rows = Vec::with_capacity(leaf.succs.len() * nv);
-        for s in &leaf.succs {
-            for (i, w) in s.iter().enumerate() {
-                rows.push(match w {
-                    Write::Val(v) => v.clone(),
-                    Write::Delta(ops) if ops.is_empty() => cv[i].clone(),
-                    Write::Delta(ops) => apply_ops(cx, &cv[i], ops, n)?,
-                });
-            }
-        }
-        Some(rows)
-    });
+        o.truncate(mark);
+    }
+    unit_cached_values(cx, k, table, u, bids, before)
+}
+/// `unit_cached` past an entry for the ids: successors as values, or a miss.
+#[inline(never)]
+fn unit_cached_values(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Table>, u: &UnitNode, bids: &[crate::hashcons::Id], before: &dyn Fn()) -> R<()> {
+    let nv = cx.nv as usize;
+    let stat = &u.stat;
     let ev = cx.ev;
-    if let Some(rows) = hit {
-        stat.hits.set(stat.hits.get() + 1);
-        {
-            let mut t = table.borrow_mut();
-            t.n.lookups += 1;
-            t.n.hits += 1;
+    if cx.out.is_none() {
+        let mut rows = vec![];
+        let hit = cached_rows(&table.borrow(), cx, u.id, bids, u.n, &mut rows, None);
+        if hit.is_some() {
+            stat.hits.set(stat.hits.get() + 1);
+            return emit_values(cx, k, ev, &rows, nv);
         }
-        let mut rows = rows.into_iter();
-        while rows.len() > 0 {
-            for i in 0..nv {
-                cx.nxt.set(i, rows.next().unwrap());
-            }
-            ev.n_assigned.set(nv as i64);
-            let r = k();
-            for i in 0..nv {
-                cx.nxt.clear(i);
-            }
-            ev.n_assigned.set(0);
-            r?;
-        }
-        return Ok(());
     }
     // 2. evaluate, noting what is read and how each variable gets its value
-    for &s in clear {
+    before();
+    for &s in &u.clear {
         cx.f.clear(s);
     }
     {
@@ -2457,7 +2787,7 @@ fn unit_cached(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Table>, id
     }
     let f0 = cx.fallbacks.get();
     cx.rec_on.set(true);
-    let r = inner(cx, &mut || {
+    let r = (u.inner)(cx, &mut || {
         cx.nxt.with(|nx| {
             let mut rec = cx.rec.borrow_mut();
             let mut ws = Vec::with_capacity(nv);
@@ -2479,51 +2809,163 @@ fn unit_cached(cx: &Cx, k: &mut dyn FnMut() -> R<()>, table: &RefCell<Table>, id
     });
     cx.rec_on.set(false);
     let mut t = table.borrow_mut();
-    t.n.lookups += 1;
-    let mut rec = cx.rec.borrow_mut();
-    let mut stored = false;
-    if r.is_ok() && !rec.bad && cx.fallbacks.get() == f0 {
-        stored = cx.cur.with(|cv| {
-            let bvals: Vec<Value> = bound.iter().map(|&s| cx.f.get(s)).collect();
-            // the locations whose values pick the entry: those of earlier evaluations of this unit with
-            // these bound values, and any new ones
-            let mut locs: Vec<Loc> = match t.get(h0) {
-                Some(Entry::Tmpl(tm)) if tm.unit == id && bound_eq(&tm.bound, cx, bound) => tm.locs.clone(),
-                _ => vec![],
-            };
-            let had = locs.len();
-            let fresh = !matches!(t.get(h0), Some(Entry::Tmpl(tm)) if tm.unit == id && bound_eq(&tm.bound, cx, bound));
-            for (loc, _) in &rec.reads {
-                if !locs.iter().any(|l| sc_::same_loc(l, loc)) {
-                    locs.push(loc.clone());
-                }
-            }
-            // A large value read whole makes a poor key: it rarely recurs, and comparing it costs as much
-            // as the evaluation saved. Such an evaluation is not stored (and its unit soon backs off).
-            if locs.len() > 24 || rec.reads.iter().any(|(_, v)| sc_::vsize(v) > 512) {
-                return false;
-            }
-            let mut h1 = h0;
-            for loc in &locs {
-                match sc_::word_at(cv, loc) {
-                    Some(w) => h1 = sc_::mix(h1, w),
-                    None => return false,
-                }
-            }
-            if fresh || locs.len() != had {
-                t.put(h0, Entry::Tmpl(Tmpl { unit: id, bound: bvals.clone(), locs }));
-            }
-            let leaf = Leaf { unit: id, bound: bvals, reads: std::mem::take(&mut rec.reads), succs: std::mem::take(&mut rec.succs) };
-            t.put(sc_::mix(h1, LEAF), Entry::Leaf(leaf));
-            true
-        });
-    }
+    let rec = cx.rec.borrow();
+    let stored = r.is_ok() && !rec.bad && cx.fallbacks.get() == f0 && sc_::store(&mut t, cx.cur_ids, sc_::Recorded { unit: u.id, bound: bids, reads: &rec.reads, succs: &rec.succs });
     if !stored {
         t.n.uncacheable += 1;
     } else {
         stat.stored.set(stat.stored.get() + 1);
     }
     r
+}
+
+/// Up to 24 ids on the stack (the bound values of a unit, or the located values of a template).
+struct SmallIds {
+    n: usize,
+    a: [crate::hashcons::Id; 24],
+}
+impl SmallIds {
+    #[inline]
+    fn new() -> SmallIds {
+        SmallIds { n: 0, a: [0; 24] }
+    }
+    /// False when full.
+    #[inline]
+    fn push(&mut self, x: crate::hashcons::Id) -> bool {
+        if self.n == self.a.len() {
+            return false;
+        }
+        self.a[self.n] = x;
+        self.n += 1;
+        true
+    }
+    #[inline]
+    fn as_slice(&self) -> &[crate::hashcons::Id] {
+        &self.a[..self.n]
+    }
+}
+
+/// The successors an entry gives for this state; how many. Without `meta` they are appended to `ids` as
+/// rows of `nv` ids. With it each is noted there; with `cx.fpx` too, a successor whose fingerprint can
+/// be told from the changes is noted as a recipe, to be built only if it is a new state (most are
+/// not), and the rest as rows with their fingerprints. None: no entry matches, or a change cannot be
+/// applied (part of a row may then have been added).
+fn cached_rows(t: &Table, cx: &Cx, unit: u32, bids: &[crate::hashcons::Id], n: N, ids: &mut Vec<crate::hashcons::Id>, mut meta: Option<&mut sc_::RowMeta>) -> Option<usize> {
+    let cur = cx.cur_ids;
+    let tm = t.template(sc_::template_hash(unit, bids), unit, bids)?;
+    let mut key = SmallIds::new();
+    let mut h = sc_::leaf_hash_start(tm.version);
+    for &loc in tm.locs.iter() {
+        let x = t.locate(cur, loc)?;
+        key.push(x);
+        h = sc_::mix(h, x as u64);
+    }
+    let (slot, leaf) = t.leaf_slot(h, tm.version, key.as_slice())?;
+    let nv = cx.nv as usize;
+    for (si, s) in leaf.succs.iter().enumerate() {
+        if let (Some(m), Some(fx)) = (&mut meta, cx.fpx) {
+            if let Some(fp) = delta_fingerprint(t, fx, cur, s) {
+                if fx.verify {
+                    verify_delta(t, cx, fx, cur, s, n, fp);
+                }
+                // (the search looks it up in the seen set soon: the load starts now)
+                fx.seen.prefetch(fp);
+                m.recipe(fp, sc_::Recipe { slot: slot.clone(), succ: si as u32, n });
+                continue;
+            }
+        }
+        let base = ids.len();
+        ids.extend_from_slice(&cur[..nv]);
+        build_puts(t, cx, cur, s, n, &mut ids[base..base + nv])?;
+        let Some(m) = &mut meta else {
+            continue;
+        };
+        let Some(fx) = cx.fpx else {
+            m.added(0);
+            continue;
+        };
+        // the parent's fingerprint with the terms of the changed variables replaced
+        let mut sum = fx.sum;
+        for (var, _) in s.iter() {
+            let i = *var as usize;
+            let x = ids[base + i];
+            if x != cur[i] {
+                sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term(i, fx.ids.word(x)));
+            }
+        }
+        m.added(crate::checker::fp_finish(sum));
+    }
+    Some(leaf.succs.len())
+}
+/// `row` (a copy of the parent's, `cur`) with the changes `s` made. None when a change cannot be applied.
+#[inline]
+fn build_puts(t: &Table, cx: &Cx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)], n: N, row: &mut [crate::hashcons::Id]) -> Option<()> {
+    for (var, put) in s.iter() {
+        let i = *var as usize;
+        row[i] = match put {
+            sc_::Put::Id { id, .. } => *id,
+            sc_::Put::Delta { id, ops, .. } => t.applied(cur[i], *id, |parent| apply_ops(cx, parent, ops, n))?,
+        };
+    }
+    Some(())
+}
+/// Checks that the successor the changes `s` give has the fingerprint `fp`, and that they apply.
+#[cold]
+fn verify_delta(t: &Table, cx: &Cx, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)], n: N, fp: u64) {
+    let nv = cx.nv as usize;
+    let mut row = cur[..nv].to_vec();
+    build_puts(t, cx, cur, s, n, &mut row).expect("changes whose fingerprint is known apply");
+    let mut sum = fx.sum;
+    for k in 0..nv {
+        if row[k] != cur[k] {
+            sum = sum.wrapping_sub(fx.terms[k]).wrapping_add(crate::checker::var_term(k, crate::value::value_word(&crate::hashcons::value(row[k])).unwrap()));
+        }
+    }
+    assert_eq!(crate::checker::fp_finish(sum), fp, "the fingerprint of a successor from its changes");
+}
+/// EVERYSTATE_VERIFY_DELTAS=1: every fingerprint computed from changes is checked against the one of the
+/// successor built (for testing).
+pub fn verify_deltas() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("EVERYSTATE_VERIFY_DELTAS").is_some())
+}
+/// The fingerprint of the successor of the state with ids `cur` that the changes `s` give, from the
+/// parent's terms, without building it. None when a change has to be applied to tell.
+#[inline]
+fn delta_fingerprint(t: &Table, fx: &FpCtx, cur: &[crate::hashcons::Id], s: &[(u32, sc_::Put)]) -> Option<u64> {
+    let mut sum = fx.sum;
+    for (var, put) in s.iter() {
+        let i = *var as usize;
+        let w = match put {
+            sc_::Put::Id { id, .. } if *id == cur[i] => continue,
+            sc_::Put::Id { word, .. } => *word,
+            sc_::Put::Delta { shift: Some(d), .. } => fx.words[i].wrapping_add(*d),
+            sc_::Put::Delta { iops: Some(ops), id, .. } => t.delta_word(fx.ids, cur[i], *id, ops)?,
+            sc_::Put::Delta { iops: None, .. } => return None,
+        };
+        sum = sum.wrapping_sub(fx.terms[i]).wrapping_add(crate::checker::var_term(i, w));
+    }
+    Some(crate::checker::fp_finish(sum))
+}
+
+/// Hands on the successors of a hit, given as rows of ids, as values in the next state, one successor at
+/// a time.
+fn emit_values(cx: &Cx, k: &mut dyn FnMut() -> R<()>, ev: &Evaluator, rows: &[crate::hashcons::Id], nv: usize) -> R<()> {
+    for row in rows.chunks_exact(nv) {
+        cx.cur.with(|cv| {
+            for i in 0..nv {
+                cx.nxt.set(i, if row[i] == cx.cur_ids[i] { cv[i].clone() } else { crate::hashcons::value(row[i]) });
+            }
+        });
+        ev.n_assigned.set(nv as i64);
+        let r = k();
+        for i in 0..nv {
+            cx.nxt.clear(i);
+        }
+        ev.n_assigned.set(0);
+        r?;
+    }
+    Ok(())
 }
 fn with_clear(clear: Vec<PreOp>, body: CE) -> CE {
     if clear.is_empty() {
@@ -2573,6 +3015,8 @@ pub struct ActPlan {
     run: AE,
     frame: StateRef,
     use_: Usage,
+    /// the top of the action on ids, when it has one (`Plans::run_skel`)
+    skel: Option<Skel>,
 }
 pub struct PredPlan {
     run: CE,
@@ -2648,8 +3092,9 @@ pub fn enabled() -> bool {
     !matches!(std::env::var("EVERYSTATE_EVAL").as_deref(), Ok("tree")) || cache_enabled()
 }
 
-pub fn compile(model: &crate::model::Model) -> Plans {
-    let mut cache_on = cache_enabled();
+/// `cache`: with the step cache, unless the environment turns it off (`cache_enabled`).
+pub fn compile(model: &crate::model::Model, cache: bool) -> Plans {
+    let mut cache_on = cache && cache_enabled();
     let mut plan_id: u32 = 0;
     let mut units = vec![];
     let mut actions = vec![];
@@ -2671,6 +3116,10 @@ pub fn compile(model: &crate::model::Model) -> Plans {
         c.top = true;
         let body = c.act(a.e, &root);
         units.append(&mut c.unit_stats);
+        let skel = c.skel.take().filter(|_| model.vars.len() > 0).map(|sk| if clear.is_empty() { sk } else { Skel::Pre { ops: clear.clone(), body: Box::new(sk) } }).filter(|sk| sk.depth() <= PATH_MAX);
+        if std::env::var_os("EVERYSTATE_EVAL_DEBUG").is_some() {
+            eprintln!("action {}: {}", a.name, if skel.is_some() { "runs on ids" } else { "runs on values" });
+        }
         let run: AE = if clear.is_empty() {
             body
         } else {
@@ -2679,7 +3128,7 @@ pub fn compile(model: &crate::model::Model) -> Plans {
                 body(cx, k)
             })
         };
-        actions.push(Some(ActPlan { run, frame: StateData::blank(c.nslots.max(1)), use_: Usage::default() }));
+        actions.push(Some(ActPlan { run, frame: StateData::blank(c.nslots.max(1)), use_: Usage::default(), skel }));
     }
     let with_cache = cache_on;
     cache_on = false; // (invariants are not cached)
@@ -2717,7 +3166,8 @@ impl Plans {
     /// Runs the compiled form of action `ai` (the evaluator's current and next state are set as for
     /// `enumerate`). None: the action is not compiled. Some(Err): the attempt failed and must be redone
     /// by the tree-walker after discarding what it produced.
-    pub fn run_action(&self, ev: &Evaluator, ai: usize, cur: &StateData, nxt: &StateData, nv: usize, k: &mut dyn FnMut() -> R<()>) -> Option<R<()>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_action(&self, ev: &Evaluator, ai: usize, cur: &StateData, cur_ids: &[crate::hashcons::Id], nxt: &StateData, nv: usize, out: Option<&RefCell<sc_::Rows>>, fpx: Option<&FpCtx>, k: &mut dyn FnMut() -> R<()>) -> Option<R<()>> {
         let p = match &self.actions[ai] {
             Some(p) if !p.use_.off.get() => p,
             _ => {
@@ -2725,9 +3175,52 @@ impl Plans {
                 return None;
             }
         };
-        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas };
+        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out, vals: None, fpx };
         let f0 = self.n.fallbacks.get();
         let r = (p.run)(&cx, k);
+        self.rec_on.set(false);
+        p.use_.note(self.n.fallbacks.get() - f0);
+        if r.is_err() {
+            self.n.redone.set(self.n.redone.get() + 1);
+        } else {
+            self.n.compiled.set(self.n.compiled.get() + 1);
+        }
+        Some(r)
+    }
+    /// The row of a successor noted as a recipe (`cached_rows`): the parent's, `cur`, with its changes
+    /// made; `verify` (EVERYSTATE_VERIFY_DELTAS) checks that it has the fingerprint `fp` it was noted
+    /// with. False when a change cannot be applied after all (the caller then expands the parent again
+    /// without recipes).
+    pub fn build_recipe(&self, ev: &Evaluator, r: &sc_::Recipe, cur: &[crate::hashcons::Id], nv: usize, row: &mut Vec<crate::hashcons::Id>) -> bool {
+        let Some(t) = &self.cache else { return false };
+        let t = t.borrow();
+        let cx = Cx { ev, f: &self.blank, cur: &self.blank, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: cur, out: None, vals: None, fpx: None };
+        row.clear();
+        row.extend_from_slice(&cur[..nv]);
+        build_puts(&t, &cx, cur, r.puts(), r.n, row).is_some()
+    }
+    /// Whether action `ai` can run on ids (`run_skel`).
+    pub fn has_skel(&self, ai: usize) -> bool {
+        self.cache.is_some() && matches!(&self.actions[ai], Some(p) if p.skel.is_some() && !p.use_.off.get())
+    }
+    /// Runs action `ai` on the ids of the current state (its skeleton, RFD0002): successors go to `out`.
+    /// `cur` gets the state's values only when `vals` is called, which happens when something has to be
+    /// evaluated on values. None: the action has no skeleton. Some(Err): as for `run_action`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_skel(&self, ev: &Evaluator, ai: usize, cur: &StateData, cur_ids: &[crate::hashcons::Id], nxt: &StateData, nv: usize, out: &RefCell<sc_::Rows>, fpx: Option<&FpCtx>, vals: &dyn Fn(), k: &mut dyn FnMut() -> R<()>) -> Option<R<()>> {
+        let p = match &self.actions[ai] {
+            Some(p) if !p.use_.off.get() => p,
+            _ => return None,
+        };
+        let sk = p.skel.as_ref()?;
+        if self.cache.is_none() || cur_ids.len() < nv {
+            return None;
+        }
+        let cx = Cx { ev, f: &p.frame, cur, nxt, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: self.cache.as_ref(), rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids, out: Some(out), vals: Some(vals), fpx };
+        let f0 = self.n.fallbacks.get();
+        let mut path = Path::new();
+        let mut bids = SmallIds::new();
+        let r = skel_run(sk, &cx, &mut path, &mut bids, k);
         self.rec_on.set(false);
         p.use_.note(self.n.fallbacks.get() - f0);
         if r.is_err() {
@@ -2746,7 +3239,7 @@ impl Plans {
                 return None;
             }
         };
-        let cx = Cx { ev, f: &p.frame, cur: s, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas };
+        let cx = Cx { ev, f: &p.frame, cur: s, nxt: &self.blank, nv: nv as i64, fallbacks: &self.n.fallbacks, cache: None, rec_on: &self.rec_on, rec: &self.rec, cache_always: self.cache_always, meas: &self.meas, cur_ids: &[], out: None, vals: None, fpx: None };
         let f0 = self.n.fallbacks.get();
         let r = (p.run)(&cx);
         p.use_.note(self.n.fallbacks.get() - f0);
@@ -2761,6 +3254,70 @@ impl Plans {
             }
         }
     }
+    /// Whether the step cache is on (it needs the ids of the current state).
+    #[inline]
+    pub fn caching(&self) -> bool {
+        self.cache.is_some()
+    }
+    /// Empties the step cache: its entries hold ids of the table of values, which a level boundary may
+    /// renumber (`Checker::compact`).
+    pub fn clear_cache(&self) {
+        if let Some(c) = &self.cache {
+            let budget = c.borrow().budget;
+            *c.borrow_mut() = Table::new(budget);
+        }
+    }
+    /// The bytes the step cache charges for its entries (0 when it is off).
+    pub fn cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, |t| t.borrow().used)
+    }
+    /// The step cache is on and some unit uses it at the moment (the others were measured as not paying).
+    pub fn caching_now(&self) -> bool {
+        self.cache.is_some() && self.units.iter().any(|u| !u.off.get())
+    }
+    /// What the measurements of the units concluded so far, for `adopt` by the plans of another thread.
+    pub fn verdicts(&self) -> Vec<Verdict> {
+        self.units
+            .iter()
+            .map(|u| Verdict {
+                loc: u.loc,
+                kind: match u.phase.get() {
+                    PH_ON => VerdictKind::Pays,
+                    PH_OFF => VerdictKind::DoesNotPay { penalty: u.penalty.get(), skip: u.skip.get() },
+                    _ => VerdictKind::Unknown,
+                },
+            })
+            .collect()
+    }
+    /// Takes the verdicts of the plans of the same model on another thread (`verdicts`) for the units
+    /// that are still warming up here: a worker of the parallel search need not measure again what the
+    /// sequential search measured before it. (They decide how fast, not what: an entry gives the
+    /// successors the evaluation would.)
+    pub fn adopt(&self, vs: &[Verdict]) {
+        if vs.len() != self.units.len() {
+            return;
+        }
+        for (u, v) in self.units.iter().zip(vs) {
+            if u.phase.get() != PH_WARM || v.loc != u.loc {
+                continue;
+            }
+            match v.kind {
+                VerdictKind::Pays => {
+                    u.mark.set(u.hits.get());
+                    u.mark_l.set(u.lookups.get());
+                    u.off.set(false);
+                    u.enter(PH_ON);
+                }
+                VerdictKind::DoesNotPay { penalty, skip } => {
+                    u.penalty.set(penalty);
+                    u.skip.set(skip);
+                    u.off.set(true);
+                    u.enter(PH_OFF);
+                }
+                VerdictKind::Unknown => {}
+            }
+        }
+    }
     /// To be called before each state is expanded (the step cache measures the time between such calls).
     #[inline]
     pub fn tick(&self) {
@@ -2772,20 +3329,25 @@ impl Plans {
         if let Some(t) = &self.cache {
             let t = t.borrow();
             let off = self.units.iter().filter(|u| u.off.get()).count();
+            let m: [u64; 4] = std::array::from_fn(|i| t.memo[i].get());
             cache = format!(
-                "step cache: budget {:.1} MB, in use {:.1} MB (peak {:.1} MB); {} units, {} measured as not paying; {} lookups, {} hits ({:.2}%), {} stored, {} replaced, {} not stored for size, {} evaluations not cacheable\n",
+                "step cache: budget {:.1} MB, in use {:.1} MB (peak {:.1} MB); {} units, {} measured as not paying; {} lookups, {} hits ({:.2}%), {} stored, {} replaced, {} not stored for size, {} evaluations not cacheable; changes applied {} times, {} computed; locations looked up {} times, {} computed\n",
                 t.budget as f64 / 1048576.0,
                 t.used as f64 / 1048576.0,
                 t.peak as f64 / 1048576.0,
                 self.units.len(),
                 off,
-                t.n.lookups,
-                t.n.hits,
-                100.0 * t.n.hits as f64 / t.n.lookups.max(1) as f64,
+                self.units.iter().map(|u| u.lookups.get()).sum::<u64>(),
+                self.units.iter().map(|u| u.hits.get()).sum::<u64>(),
+                100.0 * self.units.iter().map(|u| u.hits.get()).sum::<u64>() as f64 / self.units.iter().map(|u| u.lookups.get()).sum::<u64>().max(1) as f64,
                 t.n.stored,
                 t.n.replaced,
                 t.n.too_big,
-                t.n.uncacheable
+                t.n.uncacheable,
+                m[0],
+                m[1],
+                m[2],
+                m[3]
             );
             if std::env::var_os("EVERYSTATE_EVAL_DEBUG").is_some() {
                 for u in &self.units {

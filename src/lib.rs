@@ -4,11 +4,13 @@ pub mod ast;
 pub mod bundled;
 pub mod cfg;
 pub mod checker;
+pub mod codec;
 pub mod cli;
 pub mod community;
 pub mod compile;
 pub mod conform;
 pub mod eval;
+pub mod hashcons;
 pub mod host;
 pub mod intern;
 pub mod lexer;
@@ -22,12 +24,11 @@ pub mod par;
 pub mod parser;
 pub mod pcal;
 pub mod pprint;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod queue;
 pub mod simulate;
 pub mod stdlib;
 pub mod stepcache;
-pub mod stepstats;
+pub mod store;
 pub mod tshash;
 pub mod value;
 #[cfg(target_arch = "wasm32")]

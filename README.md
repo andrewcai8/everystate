@@ -1,7 +1,9 @@
 # everystate
 
-A TLA+ model checker with no Java dependency, written in Rust. It reads ordinary `.tla` specs and
-TLC `.cfg` files, checks every reachable state, and reports results in TLC's format.
+A lightning-fast TLA+ model checker. It reads `.tla` specs and TLC `.cfg` files, checks every
+reachable state, and reports results in TLC's format. No Java needed.
+
+Find race conditions, deadlocks and lost updates in your design before they reach your code.
 
 ```text
 > use everystate's formal verification skill to find race conditions in my amazing software
@@ -29,6 +31,7 @@ TLC `.cfg` files, checks every reachable state, and reports results in TLC's for
 - Random simulation (`-simulate`) for models too large to enumerate, with seeded, reproducible runs.
 - Trace conformance (`everystate conform`): check a log of the real system against the spec.
 - Parallel search (`-workers N`) with results identical to one worker.
+- States in memory, or in a SQLite database (`-store sqlite:FILE`; from JavaScript, a Durable Object's storage).
 - A PlusCal translator (`everystate pcal`) with the Java translator's output, byte for byte.
 - The standard and community modules are built in.
 - One native binary, or WebAssembly for Node, Bun and workers.
@@ -123,22 +126,73 @@ operators.
 ## Multiple workers
 
 `-workers N` (or `-workers auto`, one per core) searches on N threads in the native binary. State
-counts, depth and verdict are the same as with one worker, and the counterexample is printed from the
-states the workers found, as everystate 0.4.1 printed it with as many workers. TLC's workers, and
-those of everystate 0.4.1, can print another counterexample from one run to the next, since which
-worker gets where first decides it. As with 0.4.1, a specification whose evaluation depends on what
-each thread has cached can be searched otherwise by workers than by one worker: steps that read how a
-set is written (ToString or PrintT of `1..3` against `{1, 2, 3}`), each worker having its own step
-cache, or a definition holding a set filter that reads `TLCGet("level")`, evaluated first at another
-level in each thread. Where a counterexample's states were dropped and not archived (see Memory), it
-is printed by a new search with one worker, when that search finds the same kind of violation of the
-same property with the same counts at the same point of the search's output; otherwise the verdict
-and counts printed are the workers' search's, without the counterexample, and a line on standard
-error says so: no verdict but the search's is printed, and no line twice. Operators
-whose effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
+counts, depth, verdict and the counterexample are the same as with one worker. Operators whose
+effect depends on exploration order (`Print`, `TLCSet`/`TLCGet` registers, `RandomElement`,
 IOUtils, ...) are evaluated by the sequential search; if they occur repeatedly the run continues
 with one worker and says so. Liveness checking, simulation and `conform` run on one thread, and
 the WebAssembly build is single-threaded.
+
+## Memory
+
+A state is held only until it has been expanded. The states still to be expanded are held within a
+memory budget (`-frontier-mb N`, by default a quarter of the memory available) and spill to temporary
+files past it; each state expanded is written to an archive file, from which a counterexample is printed
+(as the very states the search found). What stays in memory for every state is its fingerprint, its
+parent and its action, about 30 to 50 bytes. The table of values the search on value ids interns is
+compacted at the start of a level past its own budget (`EVERYSTATE_TABLE_MB`, by default a quarter of
+the memory available). Temporal properties and `-dump` keep every state (as bytes, spilled past the
+budget), since they read the whole graph. Verdicts, counts, depth and counterexamples are those of a
+search that keeps every state.
+
+## Keeping the states in SQLite
+
+A state store keeps the states in a SQLite database instead; verdict, counts, depth and counterexample
+are the same.
+
+```sh
+cargo build --release --features sqlite      # the SQLite store is an optional cargo feature
+everystate -store sqlite:states.db Spec.tla
+```
+
+- What stays in memory is 50 to 70 bytes per state (the fingerprints and a few numbers), not the states.
+  On MCLamportMutex (724,274 states) peak memory goes from 607 MB to 70 MB for 3 % more time,
+  with 98 MB on disk.
+- It pays where states are large and mostly different. Where the default search already keeps a state
+  in a few bytes (models whose states share most of their values, such as actors exchanging
+  messages), a store saves little and the check runs several times slower, because with a store
+  the search cannot use value ids or the step cache.
+- One worker (`-workers` is noted and not used). Temporal properties and `-dump` work, with the state
+  graph still in memory. `-simulate` and `conform` keep no states and use no store.
+- The database is the working storage of one run, in one table (`everystate_chunks`) that a check
+  empties when it starts: give it a file of its own. Nothing else can read it, a check cannot be continued
+  from it, and the fingerprint set is in memory, so the number of states is still bounded by memory
+  (about 15 to 20 million per GB).
+- The prebuilt binaries of the npm package and the Homebrew formula are built without the feature.
+
+From JavaScript, pass the storage as `store`: anything with a synchronous `exec(query, ...bindings)`
+that returns the rows of the result. A Durable Object's SQLite storage is one, so a check in a
+Cloudflare Worker can keep its states there instead of in the isolate's 128 MB:
+
+```ts
+import { DurableObject } from 'cloudflare:workers';
+import { check, init } from 'everystate';
+import wasm from 'everystate/everystate.wasm';   // in a Worker this import is a compiled WebAssembly.Module
+
+export class Checker extends DurableObject {
+  async fetch(request: Request) {
+    const { root, modules, config } = await request.json();
+    await init(wasm);
+    const { result } = check({ root, modules, config, store: this.ctx.storage.sql });
+    return Response.json(result);
+  }
+}
+```
+
+This example has not been run on Cloudflare. What is tested is the same three statements against Node's
+built-in `node:sqlite` behind the same `exec` interface (`test/store.test.ts`). The check is one
+synchronous call, so it has to fit in the CPU time of one request. A row holds about 64 kB of states
+(more by the state that crossed that mark and 4 bytes per state), so one state must fit in a row of the
+storage.
 
 ## Simulation
 
@@ -226,7 +280,18 @@ everystate [options] SPEC[.tla]
   -json            one JSON result object
   -tool            TLC's machine-readable message framing
   -dump dot,actionlabels FILE   write the state graph
+  -workers N|auto  search with N threads
+  -store sqlite:FILE   keep the states in a SQLite database (a build with --features sqlite)
+  -frontier-mb N   memory for the states still to be expanded (default: a quarter of the available memory)
+  -no-trace        a violation's verdict and counts, without its behaviour
 ```
+
+`-no-trace` prints a violation's verdict and counts without the behaviour that leads to it: the
+output is the one without `-no-trace` less the behaviour's lines (`The behavior up to this point is:`
+or the counter-example of a temporal property, and the states after it; in `-json`, `trace` and
+`loopTo`), with nothing on standard error, and nothing of the specification is evaluated to print one
+(an ALIAS). An initial state that violates an invariant or a property is still printed, as part of the
+verdict. For a run that only needs to know that a model violates its properties, such as a mutant's.
 
 Exit status: 0 success, 10 assumption, 11 deadlock, 12 safety, 13 liveness, 150 parse error,
 151 config error.
@@ -243,69 +308,44 @@ Real TLC is the reference (details in [CONFORMANCE.md](CONFORMANCE.md)):
 
 - [tlaplus/Examples](https://github.com/tlaplus/Examples), models up to 5 s: 122 of 122 match on
   result and exact state counts.
-- TLC's own `test-model` suite, run side by side with `tla2tools.jar`: 383 of 414 match.
+- TLC's own `test-model` suite, run side by side with `tla2tools.jar`: 389 of 414 match.
 - pstack `statechart` corpus: 33 of 33 outputs byte-identical.
 
 ## Speed
 
-Wall-clock seconds for the whole process on a 4-core Linux machine, median of 3, against Java TLC
-and [tla-ts](https://github.com/aidenybai/tla-ts) 0.0.10 (run by Node). The first three models are
-tla-ts's own benchmarks. All three checkers report the same state counts.
+Wall-clock seconds for the whole process on a 4-core Linux machine, median of 3, against
+[tlc-rs](https://github.com/polvi/tlc-rs) (a Rust port of TLC's safety checking),
+[tla-ts](https://github.com/aidenybai/tla-ts) 0.0.10 (run by Node) and Java TLC. The first three
+models are tla-ts's own benchmarks. A dash means the checker does not support the model or the worker
+option. Every checker that completes a model reports the same state counts.
 
-| Model | Distinct states | everystate | tla-ts | TLC |
-|---|---:|---:|---:|---:|
-| Commit | 282,251 | 3.49 | 5.83 | 6.69 |
-| Philosophers | 128,889 | 0.79 | 1.75 | 2.01 |
-| Queue | 44,044 | 0.08 | 0.52 | 0.89 |
-| Paxos | 1,207 | 0.72 | 4.31 | 1.81 |
-| MCBakery | 655,200 | 7.29 | 16.34 | 10.65 |
-| MCLamportMutex | 724,274 | 10.48 | 21.57 | 14.18 |
-| MCbtree | 374,727 | 10.43 | 13.41 | 30.75 |
-| MCLamportMutex, 4 workers | 724,274 | 3.28 | 20.87 | 9.08 |
-| MCbtree, 4 workers | 374,727 | 3.88 | 14.30 | 11.71 |
-| 122 tlaplus/Examples models | | 43.1 | 151.1 | 179.6 |
+| Model | Distinct states | everystate | tlc-rs | tla-ts | TLC |
+|---|---:|---:|---:|---:|---:|
+| Commit | 282,251 | 4.14 | 13.44 | 6.76 | 7.20 |
+| Philosophers | 128,889 | 0.83 | 3.64 | 2.12 | 2.33 |
+| Queue | 44,044 | 0.08 | 0.27 | 0.55 | 0.94 |
+| Paxos | 1,207 | 0.95 | - | 6.47 | 2.25 |
+| MCBakery | 655,200 | 8.29 | - | 20.86 | 13.26 |
+| MCLamportMutex | 724,274 | 13.78 | 41.26 | 27.80 | 17.31 |
+| MCbtree | 374,727 | 12.47 | - | 17.95 | 34.86 |
+| MCLamportMutex, 4 workers | 724,274 | 3.66 | - | 25.15 | 10.70 |
+| MCbtree, 4 workers | 374,727 | 4.34 | - | 17.43 | 12.78 |
+| 122 tlaplus/Examples models: total seconds | | 46.8 | - | 180.1 | 203.3 |
+| 122 tlaplus/Examples models: correct | | 122 | 39 | 116 | 122 |
 
-With one worker everystate is 1.3x to 6.7x faster than tla-ts and 1.2x to 11.6x faster than TLC on
-the 14 models that run long enough to measure, and uses less memory than TLC on all of them. All 15
-models, four-worker results, memory and the method are in [BENCHMARK.md](BENCHMARK.md).
-
-## Memory
-
-As TLC does, everystate keeps a fingerprint and a parent link for each state it has expanded, not
-the state. The states still to be expanded are held within `-frontier-mb N` (by default a quarter
-of the available memory), and past it in temporary files in `TMPDIR` (where that is a tmpfs, they
-take memory too). A model with 141 million states runs in 8 GB. Liveness checking and `-dump` keep
-every state, serialized and spilled past the budget.
-
-While the states found take less than a sixteenth of that budget (at most 256 MB), none is dropped,
-and a counterexample among them is printed from them. From then on every state found is also written,
-serialized, to a temporary file in `TMPDIR` (the archive: a few dozen to a few hundred bytes a state,
-nothing in memory), and a counterexample is printed from the states the search found, held or read
-back from it. The archive is given up past a quarter of the available memory (`EVERYSTATE_ARCHIVE_MB`;
-0 for none), or if a state holds a value that cannot be serialized; a counterexample some of whose
-states were then dropped is printed by a new run of the same binary, which takes the process over:
-one worker, every state held from the start, as everystate 0.4.1 held them, up to the violation. It
-takes about as long again as the search did to get there and as much memory as 0.4.1 takes. The new
-run's report is printed only once it has ended and said it printed one for the violation the search
-found. If the search ran a command or wrote a file anywhere (in a constant, an ASSUME, a step, a
-temporal property) or read the clock, which a new run would do again, or the new run fails, finds
-another result, or runs out of memory or time (it is stopped at nine tenths of the available memory,
-`EVERYSTATE_TRACE_MB`, or after `EVERYSTATE_TRACE_TIMEOUT` seconds), the verdict and counts are
-printed without the counterexample and a line on standard error says why. The WebAssembly build
-keeps every state. See [MEMORY.md](MEMORY.md).
-
-`-no-trace` prints a violation's verdict and counts without the behaviour that leads to it: the
-output is the one without `-no-trace` less the behaviour's lines (`The behavior up to this point is:`
-or the counter-example of a temporal property, and the states after it; in `-json`, `trace` and
-`loopTo`), with nothing on standard error. An initial state that violates an invariant or a property
-is still printed, as part of the verdict. With it no state is archived and no new run is started, so
-a violation costs only the search: for a run that only needs to know that a model violates its
-properties, such as a mutant's.
+With one worker everystate is the fastest of the four on every model that runs long enough to measure:
+3.0x to 11.4x faster than tlc-rs, 1.4x to 6.8x faster than tla-ts and 1.2x to 11.3x faster than TLC.
+tlc-rs uses the least memory on the models it supports. All 15 models, four-worker results, memory and
+the method are in [BENCHMARK.md](BENCHMARK.md).
 
 ## Not supported
 
-Java module overrides, labels and subexpression selectors, and TLAPS proof checking (proofs
-are parsed and skipped).
+A fingerprint set outside memory and continuing an interrupted check (the states themselves can be kept
+in SQLite, see above; the fingerprints, 24 to 48 bytes per state, cannot yet), Java module overrides, and TLAPS proof checking (proofs
+are parsed and skipped). Labels and subexpression selectors (`Op!lab(x)`, `Op!2`, `Op!<<`, `Op!@`, `Op!(x)`) work
+except in a few rare forms, which are reported as errors: a selector applied to an operator defined in a LET or
+in a standard module, the left operand of `a /\ b /\ c` written without parentheses, the argument tuple of
+`f[a, b]`, and the body of a recursive function definition (`docs/TLC_NOTES.md`, section 12).
 
 ## Development
 
@@ -313,6 +353,8 @@ are parsed and skipped).
 npm run build      # native binary and wasm/everystate.wasm
 npm test           # WASM API, pretty-printer and community-module tests
 ```
+
+How the code is organised, the rules that keep it sound and how to debug it: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Releases use [changesets](.changeset/README.md): add one with `npx changeset` in your pull request,
 then merge the "Version Packages" pull request that appears. That bumps `package.json` and

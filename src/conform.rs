@@ -796,11 +796,14 @@ struct Advance {
 
 fn state_hash(s: &StateRef, n: usize) -> R<u64> {
     let mut h = Hasher::new();
-    s.with(|vals| -> R<()> {
-        for v in &vals[..n] {
-            h.value(v)?;
-        }
-        Ok(())
+    // (not a fingerprint of TLC's)
+    crate::value::unconverted(|| {
+        s.with(|vals| -> R<()> {
+            for v in &vals[..n] {
+                h.value(v)?;
+            }
+            Ok(())
+        })
     })?;
     Ok(h.finish())
 }
@@ -1142,7 +1145,7 @@ pub fn check_trace(model: &Model, trace: &str, opts: &ConformOptions) -> Report 
         r.ignored = ignored;
         return r;
     }
-    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, par: None });
+    let ck = Checker::new(model, CheckOptions { check_deadlock: false, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None });
     let mut eng = Engine { model, ck, opts: opts.clone(), obs, nodes: vec![], cut: 0, cut_name: None };
     let total = eng.obs.len();
     let mut rep = match run(&mut eng) {

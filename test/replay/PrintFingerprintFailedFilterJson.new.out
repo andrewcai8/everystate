@@ -1,0 +1,4 @@
+{"status":"error","message":"Attempted to check equality of the integer 1 with the string \"boom\"","generated":2,"distinct":1,"queue":0,"depth":1,"trace":[{"action":null,"state":{"x":"0","y":"{}"}},{"action":"Next","state":{"x":"1","y":"SUBSET {x \\in {{}, {1}} : ...}"}}]}
+exit 255
+side.log:
+ran

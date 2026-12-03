@@ -28,7 +28,10 @@
 // the behaviour's lines (`noTrace`), with nothing on standard error; a case whose behaviour has effects of
 // its own (an ALIAS that runs a command) has the output it expects in <Case>.notrace.out.
 //
-// usage: node test/replay.mjs [--bin path/to/everystate] [--update] [--case Name]...
+// The modes run are those of --modes (slugs, comma-separated; by default all ten).
+// The version in the banner is read as 0.4.1's.
+//
+// usage: node test/replay.mjs [--bin path/to/everystate] [--modes 1w,mb0,3w,...] [--update] [--case Name]...
 //   --update writes the .out files from one plain run each: run it with the 0.4.1 binary.
 //   --update --mode M --ext E writes <Case>.E from a run in mode M instead.
 //   --case runs (or writes) only the cases named.
@@ -45,7 +48,8 @@ const cases = path.join(here, 'replay');
 const only = args.flatMap((a, i) => (a === '--case' ? [args[i + 1]] : []));
 const par = { EVERYSTATE_PAR_MIN: '1', EVERYSTATE_PAR_CHUNK: '1' };
 const noArchive = { EVERYSTATE_ARCHIVE_MB: '0' };
-const runs = [
+// every mode, by its slug
+const ALL = [
   ['1 worker', '1w', [], {}],
   ['-frontier-mb 0', 'mb0', ['-frontier-mb', '0'], {}],
   ['3 workers', '3w', ['-workers', '3'], par],
@@ -57,12 +61,16 @@ const runs = [
   ['3 workers -no-trace', '3w-notrace', ['-no-trace', '-workers', '3'], par],
   ['3 workers -frontier-mb 0 -no-trace', '3w-mb0-notrace', ['-no-trace', '-workers', '3', '-frontier-mb', '0'], par],
 ];
+const MODES = opt('--modes', ALL.map(r => r[1]).join(',')).split(',');
+const runs = MODES.map(m => ALL.find(r => r[1] === m) ?? (() => { throw new Error(`unknown mode ${m}`); })());
 // -no-trace: an output less its behaviour, from `The behavior up to this point is:` or a temporal
 // property's counter-example to the end of its last state, `trace` and `loopTo` in -json, and the line
 // saying why a behaviour is not printed
+// (a temporal counterexample found during the search ends at the counts: no stuttering line and no
+// `Finished checking temporal properties`; one a deadlocked state completes follows the deadlock's behaviour)
 const noTrace = s => s
-  .replace(/^Error: The behavior up to this point is:\n[\s\S]*?(?=^\d+ states generated|^Error: The error occurred when TLC|^Finished in)/m, '')
-  .replace(/^Error: The following behavior constitutes a counter-example:\n\n[\s\S]*?(?=^Finished checking temporal properties)/m, '')
+  .replace(/^Error: The behavior up to this point is:\n[\s\S]*?(?=^\d+ states generated|^Error: The error occurred when TLC|^Error: Temporal properties were violated|^Finished in)/m, '')
+  .replace(/^Error: The following behavior constitutes a counter-example:\n\n[\s\S]*?(?=^Finished checking temporal properties|^\d+ states generated)/m, '')
   .replace(/^everystate: the behavior is not printed: .*\n/m, '')
   .replace(/,"loopTo":-?\d+/, '').replace(/,"trace":\[.*\]\}$/m, '}');
 // the case's own directory, so that a module it instantiates and the file it reads are found (copied
@@ -71,7 +79,8 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'replay-test-'));
 const copy = () => { for (const f of fs.readdirSync(cases)) if (/\.(tla|cfg)$/.test(f)) fs.copyFileSync(path.join(cases, f), path.join(dir, f)); };
 const norm = s => s.split(dir).join('DIR').replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T').replace(/with \d+ workers? on \d+ cores/, 'with W')
   .replace(/Finished in \d+\w*( \d+\w+)?/, 'Finished in').replace(/\(([\d,]+) s\/min\)|\(([\d,]+) ds\/min\)/g, '(R)')
-  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T');
+  .replace(/^The search continues with 1 worker instead of \d+: .*\n/m, '').replace(/clock = \d+/g, 'clock = T')
+  .replace(/\(everystate \d+\.\d+\.\d+/g, '(everystate 0.4.1'); // the version in the banner: the expected outputs are 0.4.1's
 const own = (name, ext) => { const f = path.join(cases, `${name}.${ext}`); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : undefined; };
 async function run(name, flags, env) {
   copy();
@@ -106,7 +115,7 @@ async function run(name, flags, env) {
 let failed = 0;
 for (const name of fs.readdirSync(cases).filter(f => f.endsWith('.cfg')).map(f => f.slice(0, -4)).filter(n => !only.length || only.includes(n)).sort()) {
   if (update) {
-    const [, slug, flags, env] = runs.find(r => r[1] === opt('--mode', '1w'));
+    const [, slug, flags, env] = ALL.find(r => r[1] === opt('--mode', '1w'));
     const ext = opt('--ext', 'out');
     fs.writeFileSync(path.join(cases, `${name}.${ext}`), await run(name, flags, env));
     console.log(`wrote ${name}.${ext} (${slug})`);
